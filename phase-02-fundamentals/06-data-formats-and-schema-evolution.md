@@ -1,0 +1,129 @@
+# 2.6 Data formats and schema evolution
+
+## Quick Reference
+
+| | |
+|---|---|
+| JSON | Human-readable, self-describing, no schema enforcement, larger on the wire |
+| Protobuf | Binary, compact, schema-defined with field numbers, strong tooling (codegen), not human-readable |
+| Avro | Binary, schema travels with (or alongside) the data, popular for data pipelines (Kafka, Hadoop) |
+| Backward compatible | New code can read old data |
+| Forward compatible | Old code can read new data |
+
+## What Is This?
+
+A data format defines how structured data is represented on the wire or on disk: as text (JSON) or as binary (Protobuf, Avro). Schema evolution is the separate but related problem of changing that structure over time — adding a field, removing one, renaming one — without breaking producers or consumers that haven't upgraded yet.
+
+## Why Does It Exist?
+
+Different formats trade human-readability and tooling simplicity against size and speed. JSON's self-describing text is easy to debug by eye and needs no shared schema to parse, which is why REST APIs default to it. But at scale, that same self-description (repeating field names every message) costs bandwidth and CPU that a binary, schema-defined format avoids. Schema evolution exists because real systems can't upgrade every producer and consumer atomically — a message written by an old version must still be readable by a new one, and vice versa, during the rollout window.
+
+**Check yourself:** Why can't a company just redeploy every service that reads a given message format at the exact same instant?
+
+## How It Works
+
+### JSON vs Protobuf vs Avro
+
+| | JSON | Protobuf | Avro |
+|---|---|---|---|
+| Encoding | Text | Binary | Binary |
+| Schema | None enforced (though JSON Schema can validate separately) | Required `.proto` definition | Required schema, often shipped with the data |
+| Size | Largest (field names repeated per message) | Compact (field numbers instead of names) | Compact |
+| Human-readable | Yes | No (needs the schema to decode) | No |
+| Typical use | Public REST APIs, config, logs | Internal RPC (gRPC), high-throughput services | Data pipelines, Kafka messages, Hadoop/data lake storage |
+| Tooling | Universal, no codegen needed | Strong codegen (typed client/server stubs) | Schema registry-centric, strong in streaming/batch pipelines |
+
+Protobuf and Avro both need a schema to make sense of the binary bytes — Protobuf typically bakes field numbers into the message so a `.proto` file is needed at decode time; Avro often embeds or references the writer's schema so a reader can reconcile it with its own.
+
+### Field numbers and defaults (Protobuf)
+
+A Protobuf field is identified by number, not name:
+
+```protobuf
+message User {
+  int64 id = 1;
+  string name = 2;
+  string email = 3;
+}
+```
+
+The wire format encodes `1`, `2`, `3` plus the value — not the strings "id", "name", "email" — which is most of where the size savings come from. Fields have defaults (zero, empty string) rather than requiring every field to be present, which is what makes forward/backward compatibility tractable: an old reader that doesn't know about field 4 simply skips it; a new reader reading an old message that's missing field 4 gets its default value.
+
+### Backward and forward compatibility
+
+- **Backward compatible** change: new code can still read data written by old code. Adding a new optional field is backward compatible — new code just sees the default if an old message doesn't have it.
+- **Forward compatible** change: old code can still read data written by new code. Adding a new field is also forward compatible in Protobuf/Avro, because unrecognized fields are simply skipped by the old reader.
+
+Both directions matter during a rolling deploy: for a window, old and new code run side by side, both producing and consuming messages.
+
+```mermaid
+graph LR
+  P1[Old producer] --> Q[Message bus]
+  P2[New producer] --> Q
+  Q --> C1[Old consumer]
+  Q --> C2[New consumer]
+```
+
+Every arrow in that diagram needs to keep working during the rollout, which is why schema changes are restricted to safe operations: add a new optional field, don't remove or renumber an existing one, don't change a field's type in place.
+
+### Schema registries
+
+In streaming systems (Kafka with Avro, commonly), a **schema registry** stores every version of every schema centrally, and producers/consumers reference a schema ID rather than embedding the full schema with every message — keeping messages small while still letting any consumer fetch the exact schema a given message was written with, to check compatibility rules automatically before a new schema version is allowed to be registered.
+
+### Versioning events on a queue
+
+For event-driven systems, the same compatibility rules apply to events on a queue (5.11) or topic (5.12): a consumer deployed before a producer's schema change must not break. The safe pattern is additive change plus a registry or contract test that rejects breaking schema changes before they ship.
+
+**Check yourself:** Why does Protobuf encode field numbers instead of field names on the wire, and what compatibility property does that enable?
+
+## Trade-offs
+
+JSON costs bandwidth and parsing CPU at scale but needs zero shared tooling and is debuggable by reading it. Protobuf and Avro cost tooling investment (schemas, codegen, registries) but pay that back in size and speed for high-throughput internal traffic. Most systems use both: JSON at public-facing edges where human-readability and client simplicity matter, binary formats internally where throughput matters.
+
+## Numbers to Know
+
+No fixed figures — the relevant comparison is relative: Protobuf messages are commonly several times smaller than the equivalent JSON, and encode/decode is correspondingly faster, which matters at high request volumes but is often not worth the complexity below that scale.
+
+## Gotchas
+
+- Reusing or renumbering a Protobuf field: if field 3 (`email`) is deleted and a new field is later given number 3 again, old messages encoded with the original field 3 get misinterpreted as the new field's type — Protobuf convention is to reserve retired field numbers, never reuse them.
+- Assuming every consumer upgrades at the same time as the producer — in any system with independent deploys, there's always a window where old and new versions coexist, and a non-additive schema change breaks whichever side hasn't upgraded yet.
+
+**Check yourself:** If you delete field 3 from a Protobuf message and don't reserve its number, what can go wrong months later?
+
+## Interview Questions
+
+**Q (High): Why would you choose Protobuf or Avro over JSON for a high-throughput internal service, and what do you give up?**
+
+Answer: Binary formats are smaller on the wire (field numbers instead of repeated field name strings) and faster to encode/decode, which matters at high request volume or large message sizes. You give up human-readability (can't eyeball a raw message in logs without decoding it) and the zero-tooling simplicity of JSON — you now need a shared schema, codegen, and usually a registry to manage schema versions across services.
+
+The trap: picking a binary format for a low-traffic internal API where the tooling overhead isn't paid back by any meaningful size or speed win.
+
+**Q (Medium): What makes a schema change backward compatible versus forward compatible, and why do you need both during a rollout?**
+
+Answer: Backward compatible means new code can read data written by old code (e.g. a new reader handles a message missing a newly-added field by using its default). Forward compatible means old code can read data written by new code (e.g. an old reader simply ignores a field it doesn't recognize). During a rolling deploy, producers and consumers upgrade at different times, so messages written by old producers must still work with new consumers (backward) and messages written by new producers must still work with old consumers still running (forward) — missing either breaks part of the fleet for the duration of the rollout.
+
+The trap: checking compatibility in only one direction and assuming that's sufficient, when a rolling deploy needs both simultaneously.
+
+**Q (Medium): Why is reusing a retired Protobuf field number dangerous?**
+
+Answer: The wire format identifies fields by number, not name. If field 3 was `email: string` and is later deleted, then reassigned to a new field `verified: bool`, any message still encoded by an old producer that wrote `email` into field 3 will be misinterpreted by a new consumer as a boolean `verified` value — silent data corruption, not a decode error. The convention is to mark retired field numbers as reserved so they're never reassigned.
+
+The trap: deleting a field and immediately reusing its number for something new, assuming the old field is simply "gone" rather than still potentially present in old, unread, or replayed messages.
+
+**Q (Low): What problem does a schema registry solve that embedding the full schema in every message would also solve, just less efficiently?**
+
+Answer: Both let a consumer know the exact structure a message was written with. A schema registry lets producers send just a small schema ID instead of the full schema text with every message, keeping messages compact, while still letting any consumer fetch the full schema for that ID centrally — and lets the registry enforce compatibility rules on new schema versions before they're allowed to be registered at all.
+
+The trap: assuming a registry is only a lookup convenience — it's also the enforcement point that can reject a breaking schema change before it ever reaches production traffic.
+
+## Self-Assessment
+
+- [ ] I can explain why Protobuf's field numbers (not names) matter for compatibility.
+- [ ] I can distinguish backward and forward compatibility and say why a rolling deploy needs both.
+- [ ] I can explain why field-number reuse is a real production hazard, not a style nitpick.
+
+## Links
+
+- **Builds on:** 2.5
+- **Next:** 2.7

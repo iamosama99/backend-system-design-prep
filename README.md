@@ -28,15 +28,15 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 2.1 | [2.1 What happens when you type a URL](phase-02-fundamentals/01-what-happens-when-you-type-a-url.md) | High | DNS lookup and its caches, TCP and TLS handshakes, CDN, load balancer, reverse proxy, app server, cache and database, the response path,… |
-| [ ] | 2.2 | [2.2 TCP vs UDP](phase-02-fundamentals/02-tcp-vs-udp.md) | Medium | connection setup, reliability and ordering, flow and congestion control, head-of-line blocking, where UDP fits (DNS, calls, games, QUIC),… |
-| [ ] | 2.3 | [2.3 HTTP versions and TLS](phase-02-fundamentals/03-http-versions-and-tls.md) | Medium | methods and status codes (safe and idempotent methods), keep-alive, HTTP/2 multiplexing, HTTP/3 and QUIC (0-RTT, connection migration), the… |
-| [ ] | 2.4 | [2.4 Forward and reverse proxies](phase-02-fundamentals/04-forward-and-reverse-proxies.md) | Medium | forward vs reverse proxy, what a reverse proxy does (TLS termination, caching, compression, routing), Nginx, Envoy and HAProxy, sidecars,… |
-| [ ] | 2.5 | [2.5 RPC and abstractions](phase-02-fundamentals/05-rpc-and-abstractions.md) | Medium | why abstractions matter, how RPC works (stubs, serialization, interface definitions), why remote calls differ from local ones (latency,… |
-| [ ] | 2.6 | [2.6 Data formats and schema evolution](phase-02-fundamentals/06-data-formats-and-schema-evolution.md) | Low | JSON vs Protobuf vs Avro (size, speed, tooling), backward and forward compatibility, field numbers and defaults, schema registries,… |
-| [ ] | 2.7 | [2.7 Threads, event loops and connection pools](phase-02-fundamentals/07-threads-event-loops-connection-pools.md) | Medium | thread-per-request vs event loop, blocking vs non-blocking I/O, CPU-bound vs I/O-bound work, database connection limits and pooling… |
-| [ ] | 2.8 | [2.8 Consistency models](phase-02-fundamentals/08-consistency-models.md) | High | linearizability, sequential, causal and eventual consistency; session guarantees (read-your-writes, monotonic reads, consistent prefix);… |
-| [ ] | 2.9 | [2.9 Failure models](phase-02-fundamentals/09-failure-models.md) | Medium | crash, omission, timing and Byzantine failures; partial failure; network partitions; why slow and dead look the same; gray failures |
+| [x] | 2.1 | [2.1 What happens when you type a URL](phase-02-fundamentals/01-what-happens-when-you-type-a-url.md) | High | DNS lookup and its caches, TCP and TLS handshakes, CDN, load balancer, reverse proxy, app server, cache and database, the response path,… |
+| [x] | 2.2 | [2.2 TCP vs UDP](phase-02-fundamentals/02-tcp-vs-udp.md) | Medium | connection setup, reliability and ordering, flow and congestion control, head-of-line blocking, where UDP fits (DNS, calls, games, QUIC),… |
+| [x] | 2.3 | [2.3 HTTP versions and TLS](phase-02-fundamentals/03-http-versions-and-tls.md) | Medium | methods and status codes (safe and idempotent methods), keep-alive, HTTP/2 multiplexing, HTTP/3 and QUIC (0-RTT, connection migration), the… |
+| [x] | 2.4 | [2.4 Forward and reverse proxies](phase-02-fundamentals/04-forward-and-reverse-proxies.md) | Medium | forward vs reverse proxy, what a reverse proxy does (TLS termination, caching, compression, routing), Nginx, Envoy and HAProxy, sidecars,… |
+| [x] | 2.5 | [2.5 RPC and abstractions](phase-02-fundamentals/05-rpc-and-abstractions.md) | Medium | why abstractions matter, how RPC works (stubs, serialization, interface definitions), why remote calls differ from local ones (latency,… |
+| [x] | 2.6 | [2.6 Data formats and schema evolution](phase-02-fundamentals/06-data-formats-and-schema-evolution.md) | Low | JSON vs Protobuf vs Avro (size, speed, tooling), backward and forward compatibility, field numbers and defaults, schema registries,… |
+| [x] | 2.7 | [2.7 Threads, event loops and connection pools](phase-02-fundamentals/07-threads-event-loops-connection-pools.md) | Medium | thread-per-request vs event loop, blocking vs non-blocking I/O, CPU-bound vs I/O-bound work, database connection limits and pooling… |
+| [x] | 2.8 | [2.8 Consistency models](phase-02-fundamentals/08-consistency-models.md) | High | linearizability, sequential, causal and eventual consistency; session guarantees (read-your-writes, monotonic reads, consistent prefix);… |
+| [x] | 2.9 | [2.9 Failure models](phase-02-fundamentals/09-failure-models.md) | Medium | crash, omission, timing and Byzantine failures; partial failure; network partitions; why slow and dead look the same; gray failures |
 
 ## Phase 3: Non-functional characteristics
 

@@ -1,0 +1,133 @@
+# 2.7 Threads, event loops and connection pools
+
+## Quick Reference
+
+| | |
+|---|---|
+| Thread-per-request | One OS/application thread handles one request start to finish; blocking I/O just blocks that thread |
+| Event loop | A single (or few) thread(s) handle many requests, switching between them at I/O waits instead of blocking |
+| CPU-bound work | Limited by processor speed; more threads than cores doesn't help past saturation |
+| I/O-bound work | Limited by waiting on network/disk; many concurrent waits are cheap, especially with an event loop |
+| Connection pool | A fixed, reused set of database connections, sized to the database's actual capacity, not the app's request volume |
+
+## What Is This?
+
+This is about how a server handles many requests at once at the process level, and the specific, common way that choice interacts badly with a shared downstream resource: the database connection limit. Two concurrency models — thread-per-request and the event loop — and one sizing tool — Little's Law — tie it together.
+
+## Why Does It Exist?
+
+A server needs to handle many requests concurrently, but how it does that has real consequences: threads cost memory and OS scheduling overhead per thread; blocking I/O on a thread-per-request model wastes a whole thread sitting idle waiting for a network response. The database, meanwhile, can only sustain a limited number of concurrent connections — far fewer than the number of concurrent requests a fleet of app servers might be handling. Connection pooling and correct sizing exist because an app tier that scales up without bound can quietly overwhelm a database that can't.
+
+**Check yourself:** If a thread is blocked waiting on a network call, is the CPU doing any useful work during that wait?
+
+## How It Works
+
+### Thread-per-request vs event loop
+
+**Thread-per-request**: each incoming request gets its own thread (often from a pool), which runs the request's logic start to finish, including blocking on I/O (a database query, an external API call) by simply pausing that thread until the response arrives. Simple to reason about — code reads top to bottom — but each blocked thread holds its stack and OS resources while doing nothing useful, and threads aren't free: typically a megabyte or so of stack each, plus context-switch overhead, so there's a practical ceiling on how many you can run concurrently (often thousands, not millions).
+
+**Event loop**: a single thread (or a small, fixed pool of them) runs a loop that dispatches work and, instead of blocking on I/O, registers a callback/continuation and moves on to other ready work, resuming the original request only when its I/O completes. This means one thread can have many requests "in flight" at once — none of them consuming a thread while waiting — at the cost of code that's harder to read linearly (callbacks, async/await, promises) and the risk that any accidentally blocking call on that thread stalls everything else sharing it.
+
+```mermaid
+graph TB
+  subgraph "Thread-per-request"
+    T1[Thread 1: Req A - blocked on DB]
+    T2[Thread 2: Req B - blocked on DB]
+    T3[Thread 3: Req C - running]
+  end
+  subgraph "Event loop"
+    E[Single thread]
+    E -->|dispatches| R1[Req A: waiting on DB, not blocking thread]
+    E -->|dispatches| R2[Req B: waiting on DB, not blocking thread]
+    E -->|dispatches| R3[Req C: running]
+  end
+```
+
+### CPU-bound vs I/O-bound work
+
+- **CPU-bound**: the bottleneck is processor time — image resizing, encryption, heavy computation. Adding more threads than available cores doesn't help once cores are saturated; it just adds context-switching overhead.
+- **I/O-bound**: the bottleneck is waiting on something external — a database query, a network call, disk access. The CPU is mostly idle during that wait, which is exactly where an event loop or many lightweight threads can pack in far more concurrent work than the number of CPU cores would suggest, because the work isn't actually using the CPU most of the time.
+
+The trap is applying the wrong intuition to the wrong workload: adding threads to a CPU-bound task past the core count buys nothing (there's no idle CPU time to fill), while being stingy with concurrency on an I/O-bound task leaves the CPU idle when it could be juggling far more in-flight requests.
+
+### Database connection limits and pooling
+
+A database can only sustain a limited number of concurrent connections — each connection costs the database memory and, for Postgres specifically, typically a whole backend process, which doesn't scale to tens of thousands of connections even on powerful hardware. A naive app server opens a new connection per request (or per thread), and if the app tier autoscales to many instances, the total connection count across the fleet can exceed what the database can handle — new connection attempts then queue, fail, or push the database into memory pressure, even though neither the app servers nor the database individually looks overloaded by CPU.
+
+A **connection pool** fixes this by keeping a bounded, reused set of already-open connections per app instance; a request borrows a connection from the pool, uses it, and returns it rather than opening a new one. **PgBouncer** (for Postgres) takes this further as an external pooler sitting between many app connections and a smaller number of actual database connections, letting far more app-side concurrency share a database connection budget the database can actually sustain.
+
+```mermaid
+graph LR
+  A1[App instance 1] --> PB[PgBouncer pool]
+  A2[App instance 2] --> PB
+  A3[App instance 3] --> PB
+  PB --> DB[(Database: bounded connections)]
+```
+
+### Sizing with Little's Law
+
+Little's Law: **L = λ × W** — the average number of requests in a system (L) equals the arrival rate (λ) times the average time each spends in the system (W). Applied to a connection pool: if requests arrive at 1000/sec and each holds a database connection for 20ms (0.02s) on average, the expected number of connections in use at once is 1000 × 0.02 = 20. That's the number to size the pool around (with headroom for variance), not a guess, and not "however many the app servers happen to request."
+
+**Check yourself:** If request rate doubles but each request holds a connection for half as long, does the needed pool size change?
+
+## Trade-offs
+
+| | Thread-per-request | Event loop |
+|---|---|---|
+| Code style | Linear, easy to read | Callback/async, harder to trace |
+| Memory per in-flight request | Higher (thread stack) | Lower (no dedicated thread) |
+| Max practical concurrency | Thousands | Can be much higher for I/O-bound work |
+| Risk | Thread pool exhaustion under load | One blocking call stalls the whole loop |
+
+Neither model changes how many database connections are *safe* to hold — that limit comes from the database, not the app tier's concurrency model, which is why pooling matters regardless of which model the app server uses.
+
+## Numbers to Know
+
+- A thread's stack is commonly ~1 MB by default (platform/runtime dependent) — thousands of threads is a real memory cost, not just a design nicety.
+- Postgres default `max_connections` is commonly in the low hundreds — far below what an autoscaled app fleet can collectively attempt without a pooler.
+- Little's Law: L = λ × W — always worth deriving live rather than memorizing a specific pool size.
+
+## Gotchas
+
+- Adding threads to a CPU-bound workload past the core count — there's no idle CPU time for extra threads to use, so this just adds scheduling overhead for no throughput gain.
+- Autoscaled app servers exhausting database connections: each new app instance opens its own set of connections, and nothing about horizontal app scaling increases what the database can sustain — a pooler (PgBouncer) or a hard per-instance connection cap is required.
+- Sizing a connection pool by guesswork ("just set it to 100") instead of deriving it from Little's Law using real request rate and hold time.
+
+**Check yourself:** An app tier autoscales from 10 to 50 instances overnight. What happens to the database if each instance holds a fixed-size local connection pool, and why?
+
+## Interview Questions
+
+**Q (High): Why can an app tier that autoscales smoothly still take down the database?**
+
+Answer: Horizontal scaling of stateless app servers increases request-handling capacity, but each new instance also opens its own set of database connections. The database has a hard, largely fixed ceiling on concurrent connections (memory, and for Postgres, per-connection backend processes), unrelated to how many app servers exist. If the app tier scales without a shared cap on total database connections — typically via a pooler like PgBouncer sitting between the app fleet and the database — the fleet can collectively request more connections than the database can sustain, even though no individual app server is overloaded.
+
+The trap: treating "add more app servers" as a scaling fix without checking whether the database's connection limit scales with it — it doesn't, unless something in front of the database (a pooler) absorbs the difference.
+
+**Q (Medium): When does an event loop outperform thread-per-request, and when does it not help at all?**
+
+Answer: An event loop shines for I/O-bound work — many requests mostly waiting on network or disk calls — because one thread can juggle many of those waits without the memory and scheduling cost of a dedicated thread per request. It does not help CPU-bound work: if a request is actually consuming CPU (not waiting on I/O), an event loop still has to run that computation on some thread, and a single-threaded event loop running CPU-heavy work blocks every other request sharing that thread until it finishes.
+
+The trap: assuming an event loop is a general concurrency upgrade rather than a specific fit for I/O-bound workloads — a CPU-heavy task on an event loop thread can be worse than thread-per-request, because it stalls everything else on that thread.
+
+**Q (Medium): How would you size a database connection pool, given a request rate and average query time?**
+
+Answer: Using Little's Law, L = λ × W: multiply the request arrival rate by the average time a request holds a connection. At 500 requests/sec each holding a connection for 10ms (0.01s), the expected concurrent connections in use is 500 × 0.01 = 5 — size the pool around that, with some headroom for variance in arrival rate and query time, not an arbitrary round number.
+
+The trap: picking a pool size without reference to actual request rate or hold time — an oversized pool can overwhelm the database just as surely as an undersized one starves the app of connections.
+
+**Q (Low): Why does a blocking call on an event-loop thread cause problems that the same call wouldn't cause in a thread-per-request model?**
+
+Answer: In thread-per-request, a blocking call only blocks the one thread handling that one request — other requests on other threads proceed unaffected. In an event loop, a small number of threads (often one) serve *all* in-flight requests by switching between them at I/O waits; a call that blocks instead of yielding occupies that shared thread entirely, stalling every other request waiting on it, not just the one that made the call.
+
+The trap: porting blocking library calls into an event-loop-based service without checking whether they actually yield — an accidental blocking call there has a much larger blast radius than the equivalent in a thread-per-request server.
+
+## Self-Assessment
+
+- [ ] I can explain why CPU-bound and I/O-bound workloads need opposite intuitions about adding concurrency.
+- [ ] I can state why horizontal app scaling doesn't automatically scale database connection capacity.
+- [ ] I can size a connection pool from a request rate and hold time using Little's Law, not a guess.
+
+## Links
+
+- **Deeper in:** 3.1 (scalability), 3.4 (latency/throughput and queueing)
+- **Next:** 2.8

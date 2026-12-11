@@ -226,52 +226,52 @@ How to run the interview itself. Short pages, but they decide how everything els
 
 Grokking's preliminary concepts, plus the networking and concurrency basics interviewers assume.
 
-### ⬜ 2.1 What happens when you type a URL · High
+### ✅ 2.1 What happens when you type a URL · High
 `phase-02-fundamentals/01-what-happens-when-you-type-a-url.md`
 - **Covers:** DNS lookup and its caches, TCP and TLS handshakes, CDN, load balancer, reverse proxy, app server, cache and database, the response path, where the time goes, and a map of where later topics fit
 - **Traps:** forgetting the round trips DNS and TLS add before the first byte; treating "the server" as one machine
 
-### ⬜ 2.2 TCP vs UDP · Medium
+### ✅ 2.2 TCP vs UDP · Medium
 `phase-02-fundamentals/02-tcp-vs-udp.md`
 - **Covers:** connection setup, reliability and ordering, flow and congestion control, head-of-line blocking, where UDP fits (DNS, calls, games, QUIC), connection costs at scale (handshakes, TIME_WAIT, port exhaustion, keep-alive)
 - **Traps:** "UDP is always faster"; forgetting that QUIC runs over UDP; ignoring connection setup cost at scale
 - **Builds on:** 2.1
 
-### ⬜ 2.3 HTTP versions and TLS · Medium
+### ✅ 2.3 HTTP versions and TLS · Medium
 `phase-02-fundamentals/03-http-versions-and-tls.md`
 - **Covers:** methods and status codes (safe and idempotent methods), keep-alive, HTTP/2 multiplexing, HTTP/3 and QUIC (0-RTT, connection migration), the TLS 1.3 handshake, where TLS terminates
 - **Traps:** "HTTP/2 removed head-of-line blocking" (TCP still has it); 0-RTT on non-idempotent requests, which can be replayed; not saying where TLS terminates
 - **Builds on:** 2.2
 
-### ⬜ 2.4 Forward and reverse proxies · Medium
+### ✅ 2.4 Forward and reverse proxies · Medium
 `phase-02-fundamentals/04-forward-and-reverse-proxies.md`
 - **Covers:** forward vs reverse proxy, what a reverse proxy does (TLS termination, caching, compression, routing), Nginx, Envoy and HAProxy, sidecars, how proxies relate to load balancers and API gateways
 - **Traps:** mixing up reverse proxy, load balancer and API gateway; a single proxy instance as a single point of failure
 - **Builds on:** 2.3
 
-### ⬜ 2.5 RPC and abstractions · Medium
+### ✅ 2.5 RPC and abstractions · Medium
 `phase-02-fundamentals/05-rpc-and-abstractions.md`
 - **Covers:** why abstractions matter, how RPC works (stubs, serialization, interface definitions), why remote calls differ from local ones (latency, partial failure, timeouts), the fallacies of distributed computing, sync vs async calls
 - **Traps:** treating a remote call like a local function call; retrying non-idempotent calls blindly; calls with no timeout
 - **Builds on:** 2.3
 
-### ⬜ 2.6 Data formats and schema evolution · Low
+### ✅ 2.6 Data formats and schema evolution · Low
 `phase-02-fundamentals/06-data-formats-and-schema-evolution.md`
 - **Covers:** JSON vs Protobuf vs Avro (size, speed, tooling), backward and forward compatibility, field numbers and defaults, schema registries, versioning events on a queue
 - **Traps:** reusing or renumbering a Protobuf field; assuming every consumer upgrades at the same time
 - **Builds on:** 2.5
 
-### ⬜ 2.7 Threads, event loops and connection pools · Medium
+### ✅ 2.7 Threads, event loops and connection pools · Medium
 `phase-02-fundamentals/07-threads-event-loops-connection-pools.md`
 - **Covers:** thread-per-request vs event loop, blocking vs non-blocking I/O, CPU-bound vs I/O-bound work, database connection limits and pooling (PgBouncer), sizing with Little's Law
 - **Traps:** adding threads to a CPU-bound workload; autoscaled app servers exhausting database connections; sizing pools by guesswork
 
-### ⬜ 2.8 Consistency models · High
+### ✅ 2.8 Consistency models · High
 `phase-02-fundamentals/08-consistency-models.md`
 - **Covers:** linearizability, sequential, causal and eventual consistency; session guarantees (read-your-writes, monotonic reads, consistent prefix); what each looks like to a user; choosing per feature (a balance vs a like count)
 - **Traps:** confusing CAP's C (linearizability) with ACID's C; saying "eventually consistent" without saying what the user sees; strong consistency everywhere "to be safe"
 
-### ⬜ 2.9 Failure models · Medium
+### ✅ 2.9 Failure models · Medium
 `phase-02-fundamentals/09-failure-models.md`
 - **Covers:** crash, omission, timing and Byzantine failures; partial failure; network partitions; why slow and dead look the same; gray failures
 - **Traps:** treating a timeout as proof the request failed (it may have succeeded); designing only for clean crashes; ignoring servers that are slow but alive
