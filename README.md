@@ -42,14 +42,14 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 3.1 | [3.1 Scalability](phase-03-non-functional/01-scalability.md) | High | vertical vs horizontal scaling, stateless services and where state goes, scaling for load, data size and geography, the scale cube,… |
-| [ ] | 3.2 | [3.2 Availability](phase-03-non-functional/02-availability.md) | High | the nines as downtime per year, availability of components in series and in parallel, redundancy, active-active vs active-passive, failover… |
-| [ ] | 3.3 | [3.3 Reliability and durability](phase-03-non-functional/03-reliability-and-durability.md) | High | reliability (MTBF, MTTR, faults vs failures), durability (replication, fsync, backups, erasure coding), how both differ from availability |
-| [ ] | 3.4 | [3.4 Latency and throughput](phase-03-non-functional/04-latency-and-throughput.md) | High | percentiles (p50, p99, p999), why averages hide problems, tail latency amplification under fan-out, latency budgets, queueing and why… |
-| [ ] | 3.5 | [3.5 CAP and PACELC](phase-03-non-functional/05-cap-and-pacelc.md) | High | what C, A and P actually mean, why partition tolerance isn't optional, CP vs AP examples, PACELC's latency vs consistency trade-off when… |
-| [ ] | 3.6 | [3.6 Fault tolerance and disaster recovery](phase-03-non-functional/06-fault-tolerance-and-disaster-recovery.md) | Medium | redundancy by server, rack, zone and region; RPO and RTO; backups and point-in-time recovery; DR tiers (backup and restore, pilot light,… |
-| [ ] | 3.7 | [3.7 SLIs, SLOs and SLAs](phase-03-non-functional/07-slis-slos-slas.md) | Medium | choosing SLIs (availability, latency, freshness, correctness), setting SLOs, error budgets, SLAs and penalties, burn-rate alerts, using the… |
-| [ ] | 3.8 | [3.8 Maintainability and cost](phase-03-non-functional/08-maintainability-and-cost.md) | Low | operability, simplicity, evolvability, cost as a requirement (storage tiers, egress, over-provisioning) |
+| [x] | 3.1 | [3.1 Scalability](phase-03-non-functional/01-scalability.md) | High | vertical vs horizontal scaling, stateless services and where state goes, scaling for load, data size and geography, the scale cube,… |
+| [x] | 3.2 | [3.2 Availability](phase-03-non-functional/02-availability.md) | High | the nines as downtime per year, availability of components in series and in parallel, redundancy, active-active vs active-passive, failover… |
+| [x] | 3.3 | [3.3 Reliability and durability](phase-03-non-functional/03-reliability-and-durability.md) | High | reliability (MTBF, MTTR, faults vs failures), durability (replication, fsync, backups, erasure coding), how both differ from availability |
+| [x] | 3.4 | [3.4 Latency and throughput](phase-03-non-functional/04-latency-and-throughput.md) | High | percentiles (p50, p99, p999), why averages hide problems, tail latency amplification under fan-out, latency budgets, queueing and why… |
+| [x] | 3.5 | [3.5 CAP and PACELC](phase-03-non-functional/05-cap-and-pacelc.md) | High | what C, A and P actually mean, why partition tolerance isn't optional, CP vs AP examples, PACELC's latency vs consistency trade-off when… |
+| [x] | 3.6 | [3.6 Fault tolerance and disaster recovery](phase-03-non-functional/06-fault-tolerance-and-disaster-recovery.md) | Medium | redundancy by server, rack, zone and region; RPO and RTO; backups and point-in-time recovery; DR tiers (backup and restore, pilot light,… |
+| [x] | 3.7 | [3.7 SLIs, SLOs and SLAs](phase-03-non-functional/07-slis-slos-slas.md) | Medium | choosing SLIs (availability, latency, freshness, correctness), setting SLOs, error budgets, SLAs and penalties, burn-rate alerts, using the… |
+| [x] | 3.8 | [3.8 Maintainability and cost](phase-03-non-functional/08-maintainability-and-cost.md) | Low | operability, simplicity, evolvability, cost as a requirement (storage tiers, egress, over-provisioning) |
 
 ## Phase 4: Estimation
 

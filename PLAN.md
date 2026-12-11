@@ -283,49 +283,49 @@ Grokking's preliminary concepts, plus the networking and concurrency basics inte
 
 Grokking's non-functional characteristics, plus latency, SLOs and cost.
 
-### ⬜ 3.1 Scalability · High
+### ✅ 3.1 Scalability · High
 `phase-03-non-functional/01-scalability.md`
 - **Covers:** vertical vs horizontal scaling, stateless services and where state goes, scaling for load, data size and geography, the scale cube, coordination limits
 - **Traps:** "just add servers" while state still lives on them; scaling the app tier while the database is the bottleneck; treating scalability as throughput only
 - **Builds on:** 2.7
 
-### ⬜ 3.2 Availability · High
+### ✅ 3.2 Availability · High
 `phase-03-non-functional/02-availability.md`
 - **Covers:** the nines as downtime per year, availability of components in series and in parallel, redundancy, active-active vs active-passive, failover time, removing single points of failure, measuring availability
 - **Traps:** adding a dependency without noticing that availabilities multiply; promising five nines without counting failover time; assuming failover works when it's never been tested
 - **Builds on:** 2.9
 
-### ⬜ 3.3 Reliability and durability · High
+### ✅ 3.3 Reliability and durability · High
 `phase-03-non-functional/03-reliability-and-durability.md`
 - **Covers:** reliability (MTBF, MTTR, faults vs failures), durability (replication, fsync, backups, erasure coding), how both differ from availability
 - **Traps:** treating availability and durability as the same thing; acknowledging a write before it's durable; "we replicate, so we don't need backups" (replication copies deletes and corruption too)
 - **Builds on:** 3.2
 
-### ⬜ 3.4 Latency and throughput · High
+### ✅ 3.4 Latency and throughput · High
 `phase-03-non-functional/04-latency-and-throughput.md`
 - **Covers:** percentiles (p50, p99, p999), why averages hide problems, tail latency amplification under fan-out, latency budgets, queueing and why latency climbs steeply near full utilization, hedged requests
 - **Traps:** quoting averages; ignoring tail amplification when one request fans out to many servers; running servers near full utilization and expecting stable latency
 - **Builds on:** 2.7
 
-### ⬜ 3.5 CAP and PACELC · High
+### ✅ 3.5 CAP and PACELC · High
 `phase-03-non-functional/05-cap-and-pacelc.md`
 - **Covers:** what C, A and P actually mean, why partition tolerance isn't optional, CP vs AP examples, PACELC's latency vs consistency trade-off when there's no partition, where real databases sit (Spanner, Cassandra, DynamoDB, MongoDB)
 - **Traps:** "pick two of three"; calling a distributed system CA; labelling a tunable database as simply CP or AP
 - **Builds on:** 2.8, 2.9
 
-### ⬜ 3.6 Fault tolerance and disaster recovery · Medium
+### ✅ 3.6 Fault tolerance and disaster recovery · Medium
 `phase-03-non-functional/06-fault-tolerance-and-disaster-recovery.md`
 - **Covers:** redundancy by server, rack, zone and region; RPO and RTO; backups and point-in-time recovery; DR tiers (backup and restore, pilot light, warm standby, active-active); failover drills and chaos engineering
 - **Traps:** backups that have never been restored; RPO and RTO targets the architecture can't meet; a recovery plan that depends on the failed region
 - **Builds on:** 3.2, 3.3
 
-### ⬜ 3.7 SLIs, SLOs and SLAs · Medium
+### ✅ 3.7 SLIs, SLOs and SLAs · Medium
 `phase-03-non-functional/07-slis-slos-slas.md`
 - **Covers:** choosing SLIs (availability, latency, freshness, correctness), setting SLOs, error budgets, SLAs and penalties, burn-rate alerts, using the budget to decide on releases
 - **Traps:** a 100% target; SLOs on CPU or other internals users don't feel; mixing up SLOs and SLAs
 - **Builds on:** 3.2, 3.4
 
-### ⬜ 3.8 Maintainability and cost · Low
+### ✅ 3.8 Maintainability and cost · Low
 `phase-03-non-functional/08-maintainability-and-cost.md`
 - **Covers:** operability, simplicity, evolvability, cost as a requirement (storage tiers, egress, over-provisioning)
 - **Traps:** a design that needs its own team to run; ignoring egress and storage costs at scale; adding a new technology for a single feature

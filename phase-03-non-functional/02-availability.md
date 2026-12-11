@@ -1,0 +1,138 @@
+# 3.2 Availability
+
+## Quick Reference
+
+| Nines | Downtime per year |
+|---|---|
+| 99% (two nines) | ~3.65 days |
+| 99.9% (three nines) | ~8.76 hours |
+| 99.99% (four nines) | ~52.6 minutes |
+| 99.999% (five nines) | ~5.26 minutes |
+
+| | |
+|---|---|
+| Series | Availabilities multiply — a chain is only as available as its weakest link, times every other link |
+| Parallel | 1 − (product of each component's unavailability) — redundancy raises availability |
+| Active-active | All redundant instances serve traffic now |
+| Active-passive | A standby takes over only on failure — failover time matters |
+
+## What Is This?
+
+Availability is the fraction of time a system is able to serve requests correctly. It's usually quoted as a percentage of "the nines," but the number alone is meaningless without knowing what counts as downtime, over what window, and whether failover (if any) was ever actually tested.
+
+## Why Does It Exist?
+
+Users and businesses need to know how much downtime to expect and plan around — an SLA (3.7) promising 99.9% means something concrete (about 8.76 hours of allowed downtime a year) that can be measured and, if missed, penalized. Availability as a formal topic exists because intuitions about redundancy are often wrong: adding a dependency can *lower* overall availability even though the dependency itself is highly available, which is a trap worth being able to compute your way out of, not just sense.
+
+**Check yourself:** If a request has to succeed through five different services, each 99.9% available, is the overall request path also 99.9% available?
+
+## How It Works
+
+### The nines as downtime per year
+
+| Nines | Availability | Downtime/year | Downtime/month |
+|---|---|---|---|
+| Two | 99% | ~3.65 days | ~7.3 hours |
+| Three | 99.9% | ~8.76 hours | ~43.8 minutes |
+| Four | 99.99% | ~52.6 minutes | ~4.4 minutes |
+| Five | 99.999% | ~5.26 minutes | ~26 seconds |
+
+Each additional nine is roughly an order-of-magnitude reduction in allowed downtime — getting from three nines to four nines is a much bigger engineering lift than the percentages alone suggest.
+
+### Availability in series and in parallel
+
+**In series** (a chain, every component needed): availabilities multiply. If a request must pass through component A (99.9%) and component B (99.9%), the combined availability is 0.999 × 0.999 ≈ 99.8% — *worse* than either component alone, because either one failing fails the whole chain.
+
+```mermaid
+graph LR
+  A[Component A: 99.9%] --> B[Component B: 99.9%]
+  B --> C["Combined: ~99.8%"]
+```
+
+**In parallel** (redundant, only one needs to work): unavailability multiplies instead. Two components each 99% available (1% unavailable), running redundantly, have combined unavailability of 0.01 × 0.01 = 0.0001 — combined availability of 99.99%, *better* than either alone, because both need to fail simultaneously for the whole thing to fail.
+
+```mermaid
+graph LR
+  R[Request] --> A[Replica A: 99%]
+  R --> B[Replica B: 99%]
+  A --> C["Combined: ~99.99%"]
+  B --> C
+```
+
+This is the whole mathematical case for redundancy: parallel paths raise availability; serial dependencies lower it. A system's overall availability is the product of all its serial stages, each of which may internally be a parallel (redundant) group.
+
+### Redundancy, active-active vs active-passive
+
+**Redundancy** means having more than one instance capable of serving a given role, so one failing doesn't fail the role.
+
+- **Active-active**: all redundant instances serve real traffic simultaneously. A failure just means the load balancer stops sending traffic to the failed instance — no failover delay, and the remaining instances already have warm caches/connections.
+- **Active-passive**: one instance (or set) serves traffic; the other stands by, ready to take over if the active one fails. Simpler to reason about (no concurrent-write conflicts to resolve), but failover isn't instantaneous — detecting the failure and promoting the standby takes real time, during which the system is down.
+
+### Failover time
+
+The gap between a failure happening and traffic successfully flowing to a working replacement. This includes detecting the failure (health checks aren't instant — they poll at some interval and typically require multiple failed checks to avoid false positives), and then the mechanics of promoting a standby or rerouting traffic (DNS changes, if involved, are slowed further by TTLs — 5.2). A design that claims "automatic failover" but takes two minutes to actually complete it has, for those two minutes, zero availability for that component — which has to be budgeted into the overall availability number.
+
+### Removing single points of failure
+
+A single point of failure (SPOF) is any component whose failure takes down the whole system, with no redundant alternative. Finding SPOFs means tracing every component a request depends on and asking "if this one thing died right now, does anything still work?" Common overlooked SPOFs: a single load balancer instance, a single DNS provider, a single region, or a dependency assumed to "never fail" because it hasn't yet.
+
+### Measuring availability
+
+Availability is normally measured as successful requests (or successful uptime checks) divided by total attempted, over some window — which means it depends entirely on what's counted as "attempted" and "successful." A system that silently drops requests before they're even logged can report misleadingly high availability, because the dropped requests never got counted as failed attempts in the first place.
+
+**Check yourself:** Two redundant database replicas are each 99.9% available. What's the combined availability of using either one (whichever responds)?
+
+## Trade-offs
+
+Active-active gives better availability (no failover gap) and better resource utilization (all instances do real work) but is harder to build correctly, since concurrent writes to multiple active instances need a consistency strategy (2.8). Active-passive is simpler to reason about but pays a real failover-time cost that has to be measured, not assumed to be zero. More redundancy raises availability but costs more to run and adds coordination overhead (3.1) — availability, like consistency, is a dial to be set per component based on what failing actually costs, not maximized everywhere by default.
+
+## Numbers to Know
+
+- 99.9% ≈ 8.76 hours/year downtime; 99.99% ≈ 52.6 minutes/year; 99.999% ≈ 5.26 minutes/year — worth deriving live: 525,600 minutes/year × (1 − availability).
+- Series: multiply availabilities. Parallel: 1 − (product of unavailabilities).
+
+## Gotchas
+
+- Adding a dependency without noticing that availabilities multiply in series — every new hard dependency in the request path *lowers* the ceiling on overall availability, even if that dependency itself is highly available.
+- Promising five nines without counting failover time — if failover genuinely takes two minutes and happens even once a year, that alone is most or all of a five-nines budget (5.26 minutes/year).
+- Assuming failover works when it's never been tested — an untested failover path is a hypothesis, not a capability; it commonly fails in ways that are only discovered during a real incident.
+
+**Check yourself:** A service adds a call to a third-party fraud-check API (99.9% available) on every request, with no fallback. What happens to the service's own maximum possible availability?
+
+## Interview Questions
+
+**Q (High): Why can adding a highly-available dependency make your overall system less available?**
+
+Answer: If the dependency is in the request's critical path (the request can't succeed without it) and there's no fallback, availabilities multiply in series. A system at 99.95% adding a required 99.9%-available dependency with no fallback drops to roughly 99.85% combined — every additional hard, serial dependency lowers the ceiling, regardless of how reliable that dependency is in isolation. This is true even for very reliable dependencies; it's a mathematical consequence of being serial, not a reflection of the dependency being badly built.
+
+The trap: evaluating a new dependency only by its own advertised availability, without asking whether it's on the critical path and whether a fallback exists if it fails.
+
+**Q (High): What's the difference between active-active and active-passive redundancy, and what does each cost in availability terms?**
+
+Answer: Active-active runs all redundant instances serving real traffic simultaneously — a failure just removes one from rotation, with no gap, because the others are already warm and already handling load. Active-passive keeps a standby idle until a failure is detected and it's promoted — which takes real time (health-check detection plus promotion/rerouting mechanics), during which the system has effectively zero availability for that component. Active-active gives better availability at the cost of needing a consistency strategy for concurrent writes to multiple active instances; active-passive is simpler but its "failover time" has to be measured and counted against the overall availability budget, not assumed to be instant.
+
+The trap: claiming a design has automatic failover without quantifying how long that failover actually takes, then promising an availability number the measured failover time can't support.
+
+**Q (Medium): How do you compute the combined availability of two redundant (parallel) components, each 99% available?**
+
+Answer: Combined unavailability is the product of each component's unavailability (since both must fail simultaneously for the combined system to fail): 0.01 × 0.01 = 0.0001, i.e. combined availability of 99.99%. This is better than either component alone, which is the mathematical justification for redundancy — in contrast to series, where combining components makes availability worse, not better.
+
+The trap: averaging the two availabilities (getting 99%) instead of correctly combining unavailabilities multiplicatively — averaging badly understates how much redundancy actually helps.
+
+**Q (Low): Why might a system report misleadingly high measured availability despite real user-facing problems?**
+
+Answer: If availability is measured as successful requests over attempted requests, and some failures happen before a request is even logged (e.g. a connection refused at a network layer that never reaches the logging code, or a client giving up before the server records anything), those failures never enter the "attempted" denominator at all — inflating the reported percentage. Accurate measurement requires capturing failures as close to the user's actual experience as possible, including client-side failures, not just server-side logs of requests that made it that far.
+
+The trap: trusting a server-side-only availability metric as the full picture, when failures upstream of the server (DNS, network, load balancer rejecting a connection) never show up in it.
+
+## Self-Assessment
+
+- [ ] I can compute downtime-per-year for a given nines figure without memorizing the table.
+- [ ] I can correctly combine availabilities in series and in parallel.
+- [ ] I can explain why active-passive failover time has to be measured, not assumed.
+- [ ] I can name at least two commonly-overlooked single points of failure in a typical architecture.
+
+## Links
+
+- **Builds on:** 2.9
+- **Next:** 3.3
