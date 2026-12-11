@@ -1,0 +1,127 @@
+# 4.5 Worked examples
+
+## Quick Reference
+
+| Example | What the numbers drove |
+|---|---|
+| URL shortener | Key space size; whether a single database can hold it; read-heavy caching strategy |
+| Twitter timeline | Why fan-out-on-write beats fan-out-on-read for most users; the celebrity exception |
+| YouTube storage | Why multiple video resolutions multiply storage; CDN as a cost necessity, not a luxury |
+| Chat service | Why message storage and online-presence have very different scaling needs |
+
+## What Is This?
+
+Four full, start-to-finish estimates, each applying 4.1–4.4's tools to a concrete problem, with the emphasis on what each number actually *decided* — not the number for its own sake. An estimate that doesn't change any design decision wasn't worth doing; these four are chosen because each one's numbers directly justify a specific, otherwise-arguable design choice.
+
+## Why Does It Exist?
+
+Reading the individual estimation topics (latency numbers, traffic, storage, server count) in isolation doesn't build the muscle of actually running one end-to-end under time pressure, deciding what to round, and connecting the final number back to a design choice. These worked examples are the rehearsal for that — each shows the full chain from a vague prompt ("design a URL shortener") to a specific number that settles a specific, otherwise-debatable question.
+
+**Check yourself:** Before reading on, what's the one number you'd want first if asked to design a URL shortener — and what design question would it answer?
+
+## How It Works
+
+### URL shortener
+
+**Question the numbers need to answer**: how big does the short-code key space need to be, and does a single database suffice?
+
+- Assume 100 million new URLs shortened per day, retained for 5 years.
+- Total URLs over 5 years: 100,000,000 × 365 × 5 ≈ 182.5 billion.
+- A base62 code (a-z, A-Z, 0-9) of length 7 gives 62^7 ≈ 3.5 trillion possible codes — comfortably more than 182.5 billion needed, with huge headroom for collisions/retries (5.8 covers ID generation strategies in depth).
+- Storage: each record is small (short code + long URL + metadata, say ~500 bytes) → 182.5 billion × 500 bytes ≈ ~91 TB raw, ×3 replication ≈ ~273 TB. This is large but very feasible to shard (6.7) across commodity database instances, or even to keep on one large instance with good indexing for a while before sharding becomes necessary.
+- Traffic: reads (redirects) vastly outnumber writes (shortenings) — likely 100:1 or more — which is what justifies putting a cache (5.10) in front of the redirect path specifically, since that's where nearly all the request volume lives.
+
+**What the numbers drove**: a 7-character base62 code is enough (no need to over-engineer a longer one), the dataset is shardable but not urgently so at this scale, and the read-heavy ratio justifies a cache on the hot redirect path over optimizing the write path.
+
+### Twitter-style timeline
+
+**Question the numbers need to answer**: should a user's timeline be assembled at write time (fan-out-on-write) or read time (fan-out-on-read)?
+
+- Assume 200 million daily active users, average 200 followers each, average 2 posts/user/day.
+- Posts/day: 200,000,000 × 2 = 400,000,000.
+- Fan-out-on-write: each post is pushed into every follower's timeline cache at write time. Total fan-out writes/day ≈ 400,000,000 posts × 200 followers ≈ 80 billion timeline insertions/day — large, but each is cheap (an append to a cache/list), and spread across the whole day it's manageable, and it makes *reads* (loading a timeline) extremely fast — just read a pre-built list.
+- The celebrity exception: a user with 50 million followers posting means that single post triggers 50 million fan-out writes at once — a massive spike concentrated on one event, which can overwhelm the fan-out system. The common fix is a hybrid: fan-out-on-write for ordinary users, fan-out-on-read (merge the celebrity's posts into a follower's timeline only when that follower actually loads their timeline) for accounts above a follower-count threshold.
+
+**What the numbers drove**: fan-out-on-write is the right default given the follower count distribution (most users have modest follower counts, so the per-post fan-out cost is small), but the numbers also reveal exactly why a pure fan-out-on-write design breaks for celebrity accounts, justifying the hybrid approach rather than treating it as premature optimization.
+
+### YouTube storage
+
+**Question the numbers need to answer**: how much storage is actually needed, once multiple resolutions and replication are accounted for, and does that change the CDN decision?
+
+- Assume 500 hours of video uploaded per minute (a commonly cited real-world-scale figure for illustration), average bitrate for original quality ~5 Mbps.
+- Storage for original uploads per day: 500 hours/min × 60 min/hour × 24 hours/day = 720,000 hours/day of video; at 5 Mbps ≈ 0.625 MB/sec → 0.625 × 3600 ≈ 2.25 GB/hour of video → 720,000 × 2.25 GB ≈ ~1.62 PB/day just for original-quality uploads.
+- Multiple resolutions: serving viewers at different qualities (240p through 4K) means transcoding into several versions, each stored — commonly 5-6 resolution variants, which can roughly double to triple total stored bytes per video beyond the original (lower resolutions are smaller, but they add up, and the original plus several derived versions together exceed any single version alone).
+- Replication and redundancy multiply this further (3x or via erasure coding, 3.3) — so the raw daily figure above easily multiplies several-fold again before it's the actual provisioned storage number.
+
+**What the numbers drove**: the sheer absolute scale (petabytes per day) immediately rules out a single-datacenter storage design and makes a CDN (5.7) not an optional performance nicety but a cost and bandwidth necessity — serving this volume of egress traffic directly from origin storage, repeatedly, for every view, would be far more expensive than caching popular videos at edge locations closer to viewers.
+
+### Chat service
+
+**Question the numbers need to answer**: do message storage and "who's online right now" need the same kind of system, or different ones?
+
+- Assume 50 million daily active users, each sending an average of 40 messages/day, average message size ~100 bytes.
+- Messages/day: 50,000,000 × 40 = 2,000,000,000; storage/day: 2,000,000,000 × 100 bytes = 200 GB/day raw, growing linearly — a write-heavy but individually small workload, well suited to a database optimized for high write throughput of small records (a wide-column or log-structured store), not unlike 5.6's key-value/LSM discussion.
+- Presence (who's online right now): a much smaller total dataset (one small record per currently-connected user, not per message — maybe tens of millions of live connections at peak, each needing only a boolean/timestamp-sized piece of state), but with an extremely high *update* rate (every connect, disconnect, and periodic heartbeat updates presence) and a requirement for very low-latency reads, since "is my friend online" needs to feel instant.
+
+**What the numbers drove**: message storage and presence have almost opposite profiles — message storage is large, append-heavy, and durability-critical (losing messages is unacceptable), while presence is small, extremely update-heavy, and tolerant of being wrong for a few seconds (session/connection state, not a system of record). The numbers justify architecting them as two separate subsystems (e.g. a durable message store plus an in-memory, possibly eventually-consistent presence service) rather than forcing one data store to serve both well.
+
+**Check yourself:** In the Twitter timeline example, what specific number (not just "lots of followers") is what actually breaks a pure fan-out-on-write design?
+
+## Trade-offs
+
+Every one of these examples could be estimated with different assumed inputs (different DAU, different retention, different average payload sizes) and get a different absolute number — that's expected and fine. What should stay stable across reasonable input assumptions is which *design decision* the estimate points toward (shard or not yet, fan-out-on-write or hybrid, CDN-necessary or optional, unified or split data stores). An estimate whose conclusion flips wildly with small input changes is a sign the underlying design decision wasn't actually robust, and deserves a second look rather than just re-running the numbers.
+
+## Numbers to Know
+
+No new figures beyond 4.1-4.4 — this topic is entirely about combining them correctly within a time-boxed exercise.
+
+## Gotchas
+
+- Estimates that don't change any decision — if the final number doesn't make an otherwise-open design question concrete (shard or not? cache or not? one store or two?), the estimate wasn't worth the time spent on it in an interview.
+- Spending more than about five minutes — a back-of-the-envelope estimate is meant to be fast and rough; grinding on precision past the point of diminishing returns burns interview time that's needed for the actual design discussion the estimate was meant to inform.
+- Refusing to round — insisting on exact multiplication/division instead of convenient round numbers (e.g. treating 86,400 as ~100,000, or 1024 as 1000) slows down the arithmetic for a precision gain that essentially never changes the resulting design decision.
+
+**Check yourself:** If two different reasonable sets of input assumptions for the same estimate lead to wildly different design conclusions, what does that suggest about the design itself?
+
+## Interview Questions
+
+**Q (High): Walk through estimating whether a URL shortener's short codes need to be 6, 7, or 8 characters, and what that choice depends on.**
+
+Answer: Estimate total URLs needed over the system's planned retention window (e.g. 100 million/day × 365 × 5 years ≈ 182.5 billion), then compare against the key space each code length provides: base62 at length 6 gives ~56.8 billion (too small, given collision/retry overhead needed on top), length 7 gives ~3.5 trillion (comfortably larger, with large headroom), length 8 gives ~218 trillion (needlessly large for this scale). 7 characters is the right choice here — long enough to comfortably exceed total demand with headroom for retries on collision, short enough not to waste space needlessly.
+
+The trap: picking a code length by intuition ("8 feels safe") instead of deriving it from an actual total-URL estimate and the key space each length actually provides.
+
+**Q (High): Why does a pure fan-out-on-write design break down for a celebrity account, and what number exposes this?**
+
+Answer: Fan-out-on-write pushes each post into every follower's timeline at write time — for an average user with a few hundred followers, that's a small, manageable number of writes per post. A celebrity account with tens of millions of followers turns a single post into tens of millions of fan-out writes concentrated in one burst — a spike orders of magnitude larger than the system's typical per-post fan-out cost, which can overwhelm the fan-out pipeline even if it handles ordinary posts fine. The number that exposes this is simply the follower count itself, multiplied against the per-post fan-out cost — once that product crosses some threshold, a hybrid approach (fan-out-on-read for high-follower accounts) becomes necessary.
+
+The trap: dismissing the celebrity case as a rare edge case not worth designing for, when it's actually a predictable, numerically-identifiable threshold that a real system will hit regularly given enough users.
+
+**Q (Medium): For a video platform, why does storing multiple resolutions of every video matter more to the total storage estimate than it might first appear?**
+
+Answer: Serving viewers well requires multiple resolution/quality variants of each video (commonly 5-6, from low-bandwidth mobile quality up to high resolution), each stored as its own file — so total stored bytes per video is the sum across all variants, not just the original upload. Combined with replication/redundancy multiplying that total again, the effective storage requirement per video can be several times the raw original-upload size alone, which matters enormously at the scale of millions of uploads.
+
+The trap: estimating video storage using only the original upload's size, missing that the transcoded variants needed to actually serve viewers well add substantially more total storage than the original by itself.
+
+**Q (Medium): Why might a chat application's message storage and presence (online status) systems reasonably use two completely different kinds of data stores?**
+
+Answer: Message storage is large-volume, append-heavy, and durability-critical — losing a message is a real correctness failure, which calls for a persistent, replicated store optimized for high write throughput of small records. Presence is comparatively tiny in total data size but has an extremely high update rate (every connect/disconnect/heartbeat) and only needs to be roughly, momentarily correct — being wrong about someone's online status for a couple of seconds is a non-issue, unlike losing a message. These very different durability and consistency requirements, revealed by estimating each workload's actual shape, justify architecting them as separate subsystems rather than forcing one store to serve both adequately.
+
+The trap: assuming "it's all part of the same chat feature" implies it should live in the same data store, when the two workloads' numbers reveal fundamentally different requirements.
+
+**Q (Low): Why is "the estimate didn't change any decision" treated as a sign the estimate wasn't worth doing?**
+
+Answer: The entire purpose of a back-of-the-envelope estimate in a design interview is to settle an otherwise-debatable question with a concrete number — whether to shard, whether a cache is needed, whether a single data store suffices. If the final number doesn't actually move any of those decisions (the answer would have been the same either way), the time spent deriving it added rigor-theater without informing the design, and that time would have been better spent directly on the design discussion itself.
+
+The trap: running an estimate as a box-checking ritual ("I should do some math here") rather than identifying, up front, which specific design question the estimate is meant to resolve.
+
+## Self-Assessment
+
+- [ ] I can run a full estimate (traffic → storage/bandwidth → server count) for a new problem within about five minutes.
+- [ ] I can state, for each of these four examples, the one design decision the estimate's final number actually settles.
+- [ ] I can recognize when an estimate in progress isn't pointed at any real decision, and redirect it.
+- [ ] I can round aggressively during an estimate without apologizing for the imprecision.
+
+## Links
+
+- **Builds on:** 4.4

@@ -336,31 +336,31 @@ Grokking's non-functional characteristics, plus latency, SLOs and cost.
 
 Grokking's back-of-the-envelope module, with the numbers worth memorizing.
 
-### ⬜ 4.1 Numbers to memorize · High
+### ✅ 4.1 Numbers to memorize · High
 `phase-04-estimation/01-numbers-to-memorize.md`
 - **Covers:** latency numbers (memory, SSD, network within a zone and across regions), powers of two, seconds in a day, what one server handles (web server, Redis, Postgres, a Kafka partition), typical object sizes
 - **Traps:** exact figures where an order of magnitude is enough; numbers from the spinning-disk era; forgetting cross-region round trips
 - **Builds on:** 3.4
 
-### ⬜ 4.2 Traffic and peak load · High
+### ✅ 4.2 Traffic and peak load · High
 `phase-04-estimation/02-traffic-and-peak-load.md`
 - **Covers:** daily users to requests per second, read/write ratio, peak factor, spikes from events, requests per user action
 - **Traps:** designing for the average instead of the peak; forgetting that one user action triggers several requests; per-day vs per-second slips
 - **Builds on:** 4.1
 
-### ⬜ 4.3 Storage and bandwidth · High
+### ✅ 4.3 Storage and bandwidth · High
 `phase-04-estimation/03-storage-and-bandwidth.md`
 - **Covers:** size × count × retention, replication and index overhead, five-year growth, hot vs cold data, ingress vs egress
 - **Traps:** forgetting replication and indexes; mixing bits and bytes; keeping everything on hot storage
 - **Builds on:** 4.1
 
-### ⬜ 4.4 Memory and server count · Medium
+### ✅ 4.4 Memory and server count · Medium
 `phase-04-estimation/04-memory-and-server-count.md`
 - **Covers:** cache sizing from the hot set (the 80/20 rule), servers from peak load and per-server capacity, headroom, rough cost
 - **Traps:** caching the whole dataset; no headroom for losing a server or a zone; forgetting limits other than CPU (connections, memory, disk I/O)
 - **Builds on:** 4.2, 4.3
 
-### ⬜ 4.5 Worked examples · High
+### ✅ 4.5 Worked examples · High
 `phase-04-estimation/05-worked-examples.md`
 - **Covers:** full estimates for a URL shortener, a Twitter timeline, YouTube storage and a chat service, each showing which design decision the numbers drove
 - **Traps:** estimates that don't change any decision; spending more than about five minutes; refusing to round

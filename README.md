@@ -55,11 +55,11 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 4.1 | [4.1 Numbers to memorize](phase-04-estimation/01-numbers-to-memorize.md) | High | latency numbers (memory, SSD, network within a zone and across regions), powers of two, seconds in a day, what one server handles (web… |
-| [ ] | 4.2 | [4.2 Traffic and peak load](phase-04-estimation/02-traffic-and-peak-load.md) | High | daily users to requests per second, read/write ratio, peak factor, spikes from events, requests per user action |
-| [ ] | 4.3 | [4.3 Storage and bandwidth](phase-04-estimation/03-storage-and-bandwidth.md) | High | size × count × retention, replication and index overhead, five-year growth, hot vs cold data, ingress vs egress |
-| [ ] | 4.4 | [4.4 Memory and server count](phase-04-estimation/04-memory-and-server-count.md) | Medium | cache sizing from the hot set (the 80/20 rule), servers from peak load and per-server capacity, headroom, rough cost |
-| [ ] | 4.5 | [4.5 Worked examples](phase-04-estimation/05-worked-examples.md) | High | full estimates for a URL shortener, a Twitter timeline, YouTube storage and a chat service, each showing which design decision the numbers… |
+| [x] | 4.1 | [4.1 Numbers to memorize](phase-04-estimation/01-numbers-to-memorize.md) | High | latency numbers (memory, SSD, network within a zone and across regions), powers of two, seconds in a day, what one server handles (web… |
+| [x] | 4.2 | [4.2 Traffic and peak load](phase-04-estimation/02-traffic-and-peak-load.md) | High | daily users to requests per second, read/write ratio, peak factor, spikes from events, requests per user action |
+| [x] | 4.3 | [4.3 Storage and bandwidth](phase-04-estimation/03-storage-and-bandwidth.md) | High | size × count × retention, replication and index overhead, five-year growth, hot vs cold data, ingress vs egress |
+| [x] | 4.4 | [4.4 Memory and server count](phase-04-estimation/04-memory-and-server-count.md) | Medium | cache sizing from the hot set (the 80/20 rule), servers from peak load and per-server capacity, headroom, rough cost |
+| [x] | 4.5 | [4.5 Worked examples](phase-04-estimation/05-worked-examples.md) | High | full estimates for a URL shortener, a Twitter timeline, YouTube storage and a chat service, each showing which design decision the numbers… |
 
 ## Phase 5: Building blocks
 
