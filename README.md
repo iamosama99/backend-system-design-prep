@@ -15,14 +15,14 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 1.1 | [1.1 How the interview works](phase-01-interview-playbook/01-how-the-interview-works.md) | High | formats (product design, infrastructure design, deep-dive rounds), what interviewers score (navigating the problem, design, technical… |
-| [ ] | 1.2 | [1.2 The RESHADED framework](phase-01-interview-playbook/02-reshaded-framework.md) | High | the eight steps and what each produces, a short worked walkthrough, when to reorder or skip a step, how it compares with other common… |
-| [ ] | 1.3 | [1.3 45-minute time plan](phase-01-interview-playbook/03-45-minute-time-plan.md) | High | minutes per step, check-ins with the interviewer, recovering when behind, 35- and 60-minute variants |
-| [ ] | 1.4 | [1.4 Clarifying requirements](phase-01-interview-playbook/04-clarifying-requirements.md) | High | functional requirements (3–5 core features), non-functional requirements (scale, latency, availability, consistency, durability),… |
-| [ ] | 1.5 | [1.5 Talking through trade-offs](phase-01-interview-playbook/05-talking-through-tradeoffs.md) | High | a pattern for every choice (chose X over Y because Z, the cost is W, revisit if V), the common axes (consistency vs availability, latency… |
-| [ ] | 1.6 | [1.6 Common mistakes and red flags](phase-01-interview-playbook/06-common-mistakes-and-red-flags.md) | High | over- and under-engineering, ignoring failure modes, single points of failure, estimates that contradict the design, name-dropping tools,… |
-| [ ] | 1.7 | [1.7 Mid vs senior vs staff](phase-01-interview-playbook/07-mid-vs-senior-vs-staff.md) | Medium | what each level must show, depth vs breadth by level, signalling your level without overreaching |
-| [ ] | 1.8 | [1.8 Presenting a system you built](phase-01-interview-playbook/08-presenting-a-system-you-built.md) | Medium | the project deep-dive round, choosing the project, a structure (context, problem, constraints, design, your role, results, what you'd… |
+| [x] | 1.1 | [1.1 How the interview works](phase-01-interview-playbook/01-how-the-interview-works.md) | High | formats (product design, infrastructure design, deep-dive rounds), what interviewers score (navigating the problem, design, technical… |
+| [x] | 1.2 | [1.2 The RESHADED framework](phase-01-interview-playbook/02-reshaded-framework.md) | High | the eight steps and what each produces, a short worked walkthrough, when to reorder or skip a step, how it compares with other common… |
+| [x] | 1.3 | [1.3 45-minute time plan](phase-01-interview-playbook/03-45-minute-time-plan.md) | High | minutes per step, check-ins with the interviewer, recovering when behind, 35- and 60-minute variants |
+| [x] | 1.4 | [1.4 Clarifying requirements](phase-01-interview-playbook/04-clarifying-requirements.md) | High | functional requirements (3–5 core features), non-functional requirements (scale, latency, availability, consistency, durability),… |
+| [x] | 1.5 | [1.5 Talking through trade-offs](phase-01-interview-playbook/05-talking-through-tradeoffs.md) | High | a pattern for every choice (chose X over Y because Z, the cost is W, revisit if V), the common axes (consistency vs availability, latency… |
+| [x] | 1.6 | [1.6 Common mistakes and red flags](phase-01-interview-playbook/06-common-mistakes-and-red-flags.md) | High | over- and under-engineering, ignoring failure modes, single points of failure, estimates that contradict the design, name-dropping tools,… |
+| [x] | 1.7 | [1.7 Mid vs senior vs staff](phase-01-interview-playbook/07-mid-vs-senior-vs-staff.md) | Medium | what each level must show, depth vs breadth by level, signalling your level without overreaching |
+| [x] | 1.8 | [1.8 Presenting a system you built](phase-01-interview-playbook/08-presenting-a-system-you-built.md) | Medium | the project deep-dive round, choosing the project, a structure (context, problem, constraints, design, your role, results, what you'd… |
 
 ## Phase 2: Fundamentals
 

@@ -179,43 +179,43 @@ Backend system design/
 
 How to run the interview itself. Short pages, but they decide how everything else comes across.
 
-### ⬜ 1.1 How the interview works · High
+### ✅ 1.1 How the interview works · High
 `phase-01-interview-playbook/01-how-the-interview-works.md`
 - **Covers:** formats (product design, infrastructure design, deep-dive rounds), what interviewers score (navigating the problem, design, technical depth, communication, trade-offs), driving the conversation, whiteboards and online tools, how hints work
 - **Traps:** drawing before agreeing on requirements; waiting for the interviewer to lead; treating a hint as an interruption rather than a signal
 
-### ⬜ 1.2 The RESHADED framework · High
+### ✅ 1.2 The RESHADED framework · High
 `phase-01-interview-playbook/02-reshaded-framework.md`
 - **Covers:** the eight steps and what each produces, a short worked walkthrough, when to reorder or skip a step, how it compares with other common frameworks
 - **Traps:** following the steps as a script even when one adds nothing; ten minutes of estimation that changes no decision; never checking the design against the requirements (skipping Evaluation)
 
-### ⬜ 1.3 45-minute time plan · High
+### ✅ 1.3 45-minute time plan · High
 `phase-01-interview-playbook/03-45-minute-time-plan.md`
 - **Covers:** minutes per step, check-ins with the interviewer, recovering when behind, 35- and 60-minute variants
 - **Traps:** no time left for deep dives, where senior signal comes from; going silent while thinking; ending without a summary of bottlenecks and next steps
 - **Builds on:** 1.2
 
-### ⬜ 1.4 Clarifying requirements · High
+### ✅ 1.4 Clarifying requirements · High
 `phase-01-interview-playbook/04-clarifying-requirements.md`
 - **Covers:** functional requirements (3–5 core features), non-functional requirements (scale, latency, availability, consistency, durability), read/write ratio and access patterns, an explicit out-of-scope list, turning vague goals into numbers ("fast" becomes "p99 under 200 ms")
 - **Traps:** a feature list too long to design in 45 minutes; non-functional requirements without numbers; asking questions and then not using the answers
 
-### ⬜ 1.5 Talking through trade-offs · High
+### ✅ 1.5 Talking through trade-offs · High
 `phase-01-interview-playbook/05-talking-through-tradeoffs.md`
 - **Covers:** a pattern for every choice (chose X over Y because Z, the cost is W, revisit if V), the common axes (consistency vs availability, latency vs throughput, cost vs performance, simplicity vs flexibility), backing choices with estimates, cost awareness
 - **Traps:** naming a technology without a reason ("Kafka, because it scales"); presenting a choice with no downside; "it depends" without saying on what
 
-### ⬜ 1.6 Common mistakes and red flags · High
+### ✅ 1.6 Common mistakes and red flags · High
 `phase-01-interview-playbook/06-common-mistakes-and-red-flags.md`
 - **Covers:** over- and under-engineering, ignoring failure modes, single points of failure, estimates that contradict the design, name-dropping tools, not listening, defensiveness
 - **Traps:** adding components "just in case"; naming a tool you can't explain under follow-up questions; arguing with a hint instead of exploring it
 
-### ⬜ 1.7 Mid vs senior vs staff · Medium
+### ✅ 1.7 Mid vs senior vs staff · Medium
 `phase-01-interview-playbook/07-mid-vs-senior-vs-staff.md`
 - **Covers:** what each level must show, depth vs breadth by level, signalling your level without overreaching
 - **Traps:** a senior candidate staying at boxes and arrows; going deep on a niche area before the end-to-end design works; a staff candidate never discussing operations, evolution or cost
 
-### ⬜ 1.8 Presenting a system you built · Medium
+### ✅ 1.8 Presenting a system you built · Medium
 `phase-01-interview-playbook/08-presenting-a-system-you-built.md`
 - **Covers:** the project deep-dive round, choosing the project, a structure (context, problem, constraints, design, your role, results, what you'd change), preparing a diagram, handling "why not X?"
 - **Traps:** "we" everywhere, so your own part is unclear; no numbers for scale or results; no answer to "what would you do differently?"
