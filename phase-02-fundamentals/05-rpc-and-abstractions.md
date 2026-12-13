@@ -79,10 +79,6 @@ A **synchronous** RPC blocks the caller until a response arrives (or it times ou
 
 RPC's convenience (looking like a local call) is also its danger: the more it looks like a local call, the easier it is to forget it isn't one. Some frameworks lean into hiding this (older RPC systems tried hard to make remote calls transparent); modern practice (gRPC, well-designed REST) tends to keep the remoteness visible — explicit timeouts, explicit retry policies, explicit error types — rather than pretending the call is local.
 
-## Numbers to Know
-
-- See 4.1 for concrete latency numbers; the point of this topic is that *any* of those numbers (even same-zone, under 1ms) is still non-zero and variable, unlike a local call.
-
 ## Gotchas
 
 - Treating a remote call like a local function call: no timeout, no handling for "it might have partially succeeded," retries issued as if failure means nothing happened.
@@ -99,6 +95,12 @@ Answer: A local call either runs (the function executes) or the whole process ha
 
 The trap: treating a timeout as proof of failure and retrying without considering that the original call may have already succeeded.
 
+**Q (High): A service calls a payment provider with no timeout set. The provider starts hanging instead of failing. What happens to your service?**
+
+Answer: Every request that reaches the payment call waits indefinitely, holding a thread or event-loop slot, a connection from the pool and its memory. New requests keep arriving at the same rate, so in-flight work piles up until the pool or thread limit is reached; from then on, even requests that don't touch payments queue behind the stuck ones and the whole service stops responding. Upstream callers then time out on you, or hang too if they also lack timeouts, and the slowdown spreads. Every remote call needs a timeout shorter than the caller's own deadline, ideally passed down as a deadline (8.6), plus a bulkhead or separate pool so one slow dependency can't take every worker.
+
+The trap: calls with no timeout, or a default library timeout of minutes. A hanging dependency is worse than a failing one, because failures return quickly and hangs hold resources.
+
 **Q (Medium): Why is it dangerous to blindly retry a failed RPC?**
 
 Answer: If the call wasn't idempotent and it actually succeeded on the server before the response was lost, a retry performs the operation a second time — placing a duplicate order, double-charging a card. Safe retries require either a genuinely idempotent operation, or an idempotency key the server can use to recognize and discard a duplicate attempt of the same logical operation.
@@ -110,6 +112,12 @@ The trap: assuming "it timed out" means "it didn't happen" — those are not the
 Answer: "The network is reliable" leads to code with no retry or timeout logic at all. "Latency is zero" leads to a design with no latency budget, falling over when a dependency is merely slow rather than down. "The network is secure" leads to internal service-to-service calls with no authentication, assuming the network boundary alone protects them — which fails the moment an attacker is already inside that boundary. Each fallacy is an assumption that feels obviously true from a single-machine mindset and obviously false the moment a call actually crosses a network.
 
 The trap: treating this as a trivia list to recite rather than a lens — the useful move in an interview is naming which fallacy a specific design choice is implicitly relying on.
+
+**Q (Medium): What do the stub and the interface definition actually do in an RPC framework like gRPC?**
+
+Answer: The interface definition (a `.proto` file for gRPC) declares the services, methods and message types in a language-neutral way. A code generator turns it into a client stub and a server skeleton for each language. The client stub looks like a local function: it serializes the arguments, sends them over the network (HTTP/2 for gRPC), waits for the response, deserializes it and returns it or raises an error. The server skeleton does the reverse and calls your handler. The definition is also the contract between teams: changes to it are where compatibility rules (2.6) are enforced.
+
+The trap: letting the stub's local-function look hide the network. The generated method can still time out, fail partway or succeed without you hearing back, so the calling code needs deadlines and error handling that a real local call wouldn't.
 
 **Q (Low): When would you choose an asynchronous call over a synchronous one?**
 
@@ -125,6 +133,6 @@ The trap: making everything async "for decoupling" even when the caller genuinel
 
 ## Links
 
-- **Builds on:** 2.3
-- **Deeper in:** 2.6 (data formats for serialization), 5.11 (async via queues)
-- **Next:** 2.6
+- **Builds on:** [2.3 HTTP versions and TLS](03-http-versions-and-tls.md)
+- **Deeper in:** [2.6 Data formats and schema evolution](06-data-formats-and-schema-evolution.md), [5.11 Message queue](../phase-05-building-blocks/11-message-queue.md)
+- **Next:** [2.6 Data formats and schema evolution](06-data-formats-and-schema-evolution.md)

@@ -114,3 +114,4 @@ The trap: Only considering unambiguous successes, and ruling out a more interest
 ## Links
 
 - **Builds on:** [1.1 How the interview works](01-how-the-interview-works.md)
+- **Next:** [2.1 What happens when you type a URL](../phase-02-fundamentals/01-what-happens-when-you-type-a-url.md)

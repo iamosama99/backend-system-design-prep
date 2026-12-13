@@ -59,6 +59,19 @@ graph TB
 
 A latency budget allocates how much time each stage of a request path is allowed to take, summing to the overall target. If a page must respond in 200ms and it calls three services in sequence, each gets a slice of that 200ms (with margin for network overhead) — making it explicit, during design, which stage has to be fast and by how much, rather than discovering it in production after the overall target is missed.
 
+A worked budget for a 200 ms p99 page:
+
+| Stage | Budget | Notes |
+|---|---|---|
+| Edge, TLS and gateway | 20 ms | Connection already warm; mostly routing and auth checks |
+| Profile and settings (in parallel) | 40 ms | Only the slower of the two counts |
+| Feed service | 60 ms | Reads a precomputed feed from cache |
+| Ranking call from feed | 40 ms | Sequential after the feed fetch |
+| Rendering and serialization | 20 ms | |
+| Slack | 20 ms | Absorbs the fact that p99s don't add exactly |
+
+Parallel calls consume the budget of their slowest member; sequential calls add up. The table makes the design choices visible: if ranking can't hit 40 ms at p99, either it moves off the request path (rank ahead of time) or the page shows an unranked feed when ranking runs late.
+
 ### Queueing and latency near full utilization
 
 As a system's utilization (fraction of capacity in use) approaches 100%, queueing theory says expected wait time doesn't rise linearly — it climbs steeply, approaching infinity as utilization approaches 1. Intuitively: at 50% utilization there's usually a free server ready for a new request; at 99% utilization, nearly every new request arrives to find everything busy and must wait for something else to finish first, and that wait compounds as more requests pile in behind it.
@@ -110,17 +123,35 @@ Answer: Because the overall request only completes once *all* 50 calls complete,
 
 The trap: assuming a request's latency distribution is simply "the same as" its slowest typical dependency, instead of computing how fan-out compounds the chance of hitting at least one slow dependency.
 
+**Q (High): Product wants the home page to load with a p99 under 300 ms. It calls an auth service, a profile service and a feed service, and the feed calls a ranking service. How do you check whether that's achievable?**
+
+Answer: Build a latency budget along the critical path. Start with the fixed costs: network and TLS to the edge, the gateway, serialization. Then the calls: auth and profile can run in parallel with each other, so only the slower one counts; feed and ranking are sequential, so their times add. Assign each a p99 budget that sums to less than 300 ms with some slack, compare each against its measured p99, and look for the service that blows its share. Remember that p99s don't add exactly: the chance that some call on the path hits its p99 is higher than 1%, so the page's p99 is worse than the sum suggests. If the budget doesn't close, move work off the critical path (precompute the ranked feed), cache, or call in parallel.
+
+The trap: summing averages. A budget built from mean latencies can look comfortable while the p99 of the combined path is far above target.
+
 **Q (Medium): Why does latency rise sharply as a system approaches full utilization, rather than rising gradually in proportion to load?**
 
 Answer: Queueing effects: at low utilization, an arriving request usually finds a free resource immediately. As utilization climbs, an increasing fraction of arriving requests find everything busy and must wait in a queue — and because arrivals are variable (not perfectly even), that queue compounds, since a burst of arrivals can't be absorbed when there's no spare capacity to catch up with. Near 100% utilization, expected wait time grows steeply, approaching unbounded as utilization approaches 1, which is a non-linear relationship, not a gradual one.
 
 The trap: provisioning a system to run at very high average utilization "for efficiency" without accounting for the fact that latency, not just throughput, degrades sharply as that happens — especially under any variance in arrival rate.
 
+**Q (Medium): How are latency, throughput and concurrency related?**
+
+Answer: Little's Law: the average number of requests in the system equals throughput × average time in the system. A service handling 1,000 requests per second with 50 ms average latency has about 50 requests in flight at any moment. This tells you how many workers, threads or connections you need (2.7), and it explains why latency and throughput are linked under load: if the service can only hold 50 requests in flight and latency rises to 100 ms because a dependency slowed down, its maximum throughput halves to 500 per second, and the excess queues.
+
+The trap: treating latency and throughput as independent knobs. With a fixed concurrency limit, a latency regression is also a throughput regression.
+
 **Q (Low): What problem does a hedged request solve, and what does it cost?**
 
 Answer: It specifically targets tail latency: after a short delay (commonly around the typical/p50 latency), if the first attempt hasn't responded yet, a duplicate request is sent to another replica, and whichever response arrives first is used. Because the hedge only fires for requests already running slower than typical, it's a targeted fix for the tail rather than a blanket latency improvement. The cost is extra load — some fraction of requests now generate two (or more) backend calls instead of one, which has to be accounted for in capacity planning.
 
 The trap: hedging every request immediately rather than only after a delay — that doubles load for no latency benefit on requests that were already going to be fast.
+
+**Q (Low): When is p999 worth tracking, rather than just p99?**
+
+Answer: When a single user action touches many requests, or when the slowest requests belong to the most valuable users. A page making 100 backend calls will hit a p99 call on most loads, so the backend's p999 is closer to what the page experiences. The heaviest users (largest accounts, biggest carts, most followers) often produce the slowest requests, so a bad p999 can mean your best customers have the worst experience. It's also where garbage-collection pauses, lock contention and retries show up first. The cost is that p999 needs many samples to be meaningful: at 100 requests per second, a minute of data has only six p999 samples, so it's noisy at low traffic.
+
+The trap: dismissing p999 as "only 0.1% of requests". With fan-out, or with heavy users concentrated in the tail, that 0.1% is a much larger share of users or revenue.
 
 ## Self-Assessment
 
@@ -131,6 +162,6 @@ The trap: hedging every request immediately rather than only after a delay — t
 
 ## Links
 
-- **Builds on:** 2.7
-- **Deeper in:** 4.1 (latency numbers)
-- **Next:** 3.5
+- **Builds on:** [2.7 Threads, event loops and connection pools](../phase-02-fundamentals/07-threads-event-loops-connection-pools.md)
+- **Deeper in:** [4.1 Numbers to memorize](../phase-04-estimation/01-numbers-to-memorize.md)
+- **Next:** [3.5 CAP and PACELC](05-cap-and-pacelc.md)

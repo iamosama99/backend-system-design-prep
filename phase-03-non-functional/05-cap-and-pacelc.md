@@ -69,7 +69,16 @@ The CP choice means some requests fail (or are delayed significantly) during a p
 
 ## Numbers to Know
 
-No fixed numbers — this is a qualitative framework. The latency cost of favoring consistency (waiting for quorum/consensus) is the kind of number worth estimating per-system using 4.1's round-trip figures, not a constant.
+What choosing consistency costs is mostly round trips to a quorum:
+
+| Where the replicas are | Extra latency per strongly consistent write (or read) |
+|---|---|
+| Same zone | ~0.5–1 ms |
+| Across zones in one region | ~1–3 ms |
+| Across regions on one continent | ~10–40 ms |
+| Across continents | ~70–200 ms |
+
+A three-region quorum write pays the round trip to the nearer of the other two regions, not the farther one, which is why placing replicas matters as much as the consistency setting. Failing over during a partition typically takes seconds to tens of seconds (detection plus electing a new leader), and that window is when a CP system refuses writes.
 
 ## Gotchas
 
@@ -93,11 +102,29 @@ Answer: CAP only describes behavior during a partition — a rare event. PACELC 
 
 The trap: discussing a system's consistency/availability properties using only CAP language, and missing that its everyday (non-partition) latency/consistency trade-off is a separate, constantly-relevant decision.
 
+**Q (High): A candidate describes their sharded, replicated database as "CA". What questions expose the problem?**
+
+Answer: Ask what happens when the network between two replicas drops packets for 30 seconds. Either some requests wait or fail until it heals (they chose consistency: CP), or both sides keep answering and may diverge (they chose availability: AP). There's no third option, because the partition isn't something the system gets to opt out of; switches fail, links get congested and GC pauses look like partitions. "CA" only describes a system that doesn't need a network between its parts, which in practice means a single node. A single-node Postgres is "CA" only in the sense that it has no partition to tolerate; the moment it has a replica, you have to decide what the replica does when it can't reach the primary.
+
+The trap: calling a distributed system CA. It means the design hasn't decided what happens during a partition, so the behavior will be decided by accident during the first one.
+
+**Q (High): Where do Spanner, Cassandra, DynamoDB and MongoDB sit under PACELC?**
+
+Answer: Spanner is PC/EC: it favors consistency during partitions (a minority side can't commit) and pays for it with latency normally, since every write needs a Paxos majority and commit wait on TrueTime. Cassandra is PA/EL by default: it stays available during partitions and favors latency normally, but you can choose QUORUM or ALL per query to move toward consistency. DynamoDB is PA/EL with eventually consistent reads by default; strongly consistent reads and transactions are opt-in and cost more latency and capacity. MongoDB with majority write and read concerns is PC/EC (a primary that loses its majority steps down); with weaker concerns or reads from secondaries it moves toward availability and latency.
+
+The trap: memorizing one letter pair per product. Most of these are tunable per query or per operation, so the honest answer names the default and the setting that changes it.
+
 **Q (Medium): Why is it often wrong to label a real production database as simply "CP" or "AP"?**
 
 Answer: Most modern distributed databases are tunable rather than fixed at one point in the CAP space — Cassandra and DynamoDB default toward AP but offer strongly-consistent read/write options; MongoDB's read/write concerns can be configured toward either side; even Spanner's strong consistency is itself a deliberate, costly choice (via synchronized clocks and consensus) rather than an inherent property of "being a database." A single fixed label glosses over configuration that changes the actual trade-off being made per query or per deployment.
 
 The trap: memorizing "Cassandra is AP, Spanner is CP" as fixed facts rather than defaults that specific configuration can shift.
+
+**Q (Medium): During a partition, what exactly becomes unavailable in a CP system?**
+
+Answer: Usually only the minority side, and often only writes. In a leader-based system with a majority quorum, the side that holds the majority elects or keeps a leader and continues normally. Nodes on the minority side can't reach a quorum, so they reject writes and linearizable reads; they may still serve stale reads if the application allows it. Clients that can reach the majority see a short blip during leader election and then carry on. So "CP" doesn't mean the system goes down in a partition: it means the clients stuck on the wrong side get errors instead of possibly wrong answers.
+
+The trap: describing CP as "the database goes down during a partition". Most of the system usually keeps working, and the real design question is what to show the users who are stranded on the minority side.
 
 **Q (Low): Give an example of a CP choice and an AP choice during a partition, with a real consequence of each.**
 
@@ -114,5 +141,5 @@ The trap: describing only the mechanism (quorum, or multi-side writes) without n
 
 ## Links
 
-- **Builds on:** 2.8, 2.9
-- **Next:** 3.6
+- **Builds on:** [2.8 Consistency models](../phase-02-fundamentals/08-consistency-models.md), [2.9 Failure models](../phase-02-fundamentals/09-failure-models.md)
+- **Next:** [3.6 Fault tolerance and disaster recovery](06-fault-tolerance-and-disaster-recovery.md)

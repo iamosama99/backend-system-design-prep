@@ -71,10 +71,6 @@ A component that external monitoring reports as healthy (it responds to a shallo
 
 Designing for only crash failures is cheaper and sufficient for most internal systems where nodes are trusted (your own services, not adversarial). Designing for Byzantine failures is far more expensive (extra rounds of communication, cryptographic verification) and is only worth it where trust genuinely can't be assumed. The practical trade-off most systems make is: assume crash failures, treat omission/timing/partition as the normal cost of operating over a network (handled via timeouts, retries, and quorum-based protocols), and explicitly decide whether Byzantine tolerance is needed at all rather than assuming it by default.
 
-## Numbers to Know
-
-No fixed numbers — this is a qualitative model. The practical numbers that follow from it are timeout values and retry budgets (covered per-topic elsewhere, e.g. 5.11's queue visibility timeouts), which are really just a system's chosen answer to "how long do we wait before treating a non-response as a failure."
-
 ## Gotchas
 
 - Treating a timeout as proof a request failed — the request may have succeeded on the other end; only the response was lost or delayed (an omission or timing failure), which matters enormously for whether a retry is safe (2.5).
@@ -90,6 +86,12 @@ No fixed numbers — this is a qualitative model. The practical numbers that fol
 Answer: A timeout only tells you that a response didn't arrive within the expected window — it can't distinguish between the request never arriving (omission), the response being delayed but still coming (timing failure), the remote process having crashed after fully completing the operation, or a network partition making an otherwise-healthy remote side unreachable. All of these produce the identical observable symptom: silence. This is why blind retries on timeout are risky for non-idempotent operations — the operation may have already succeeded, and you simply don't know.
 
 The trap: treating "timed out" and "failed" as synonyms, which leads directly to unsafe retry logic.
+
+**Q (High): Your failover handles a server crashing cleanly. What kinds of failure will it not handle?**
+
+Answer: A clean crash is the easy case: the process stops, connections reset, health checks fail and traffic moves away. Harder cases: a server that is slow but alive (a failing disk, a long GC pause, CPU throttling), which still passes a shallow health check and keeps receiving traffic; omission failures, where some requests or replies are silently dropped; a network partition, where the server is healthy but some peers can't reach it, so different nodes disagree about whether it's alive; a process that comes back after a pause and acts on stale state, such as a "leader" that doesn't know it was replaced; and a bug that returns wrong but well-formed data. Each needs something extra: latency-aware routing and outlier ejection, end-to-end probes, fencing tokens, and checksums or validation.
+
+The trap: designing only for clean crashes. Most real outages come from partial, slow or confused components, which a crash-only design keeps sending traffic to.
 
 **Q (Medium): What's a Byzantine failure, and why do most production systems not design for it?**
 
@@ -109,6 +111,12 @@ Answer: From inside a partitioned group, every node outside it is simply unreach
 
 The trap: assuming a system can detect and specifically handle "it's a partition, not a crash" — operationally, it usually can't, which is the entire reason CAP is a forced trade-off rather than an engineering problem to solve away.
 
+**Q (Low): What's the difference between an omission failure and a timing failure?**
+
+Answer: An omission failure is a message that never arrives or an action that never happens: a dropped packet, a lost request, a reply that's never sent. A timing failure is a response that arrives, but outside the time it was required to: a reply after the caller's timeout, a heartbeat that arrives late enough for the node to be declared dead. From the caller's side they often look identical, since both end with a timeout, but they call for different handling: omission is fixed by retries and acknowledgements, timing by deadlines, latency-aware routing and tolerating late replies safely (for example, ignoring a reply to a request already retried elsewhere).
+
+The trap: assuming a late reply can be ignored safely. A timing failure means the work may have happened, so a late reply, or a late side effect, can still show up after you've moved on.
+
 ## Self-Assessment
 
 - [ ] I can list crash, omission, timing, Byzantine, partial, and gray failures and give a one-line example of each.
@@ -117,5 +125,6 @@ The trap: assuming a system can detect and specifically handle "it's a partition
 
 ## Links
 
-- **Builds on:** 2.5
-- **Deeper in:** 3.5 (CAP and PACELC), 3.2 (availability)
+- **Builds on:** [2.5 RPC and abstractions](05-rpc-and-abstractions.md)
+- **Deeper in:** [3.5 CAP and PACELC](../phase-03-non-functional/05-cap-and-pacelc.md), [3.2 Availability](../phase-03-non-functional/02-availability.md)
+- **Next:** [3.1 Scalability](../phase-03-non-functional/01-scalability.md)

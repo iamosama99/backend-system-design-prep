@@ -103,6 +103,12 @@ Answer: Horizontal scaling of stateless app servers increases request-handling c
 
 The trap: treating "add more app servers" as a scaling fix without checking whether the database's connection limit scales with it — it doesn't, unless something in front of the database (a pooler) absorbs the difference.
 
+**Q (High): A CPU-bound image-resizing service on an 8-core machine is slow under load. A teammate raises its thread pool from 8 to 200. What happens?**
+
+Answer: Throughput doesn't improve and latency gets worse. With 8 cores, only 8 threads can run at once; the other 192 wait for a core. The OS now context-switches between 200 threads, which costs CPU time and thrashes the CPU caches, and every request takes longer because its time slice is shared with many others. Memory also rises, since each thread has its own stack and working buffers. For CPU-bound work, size the pool near the core count, and scale by adding cores or machines, or by making the work itself cheaper. Large thread pools help only I/O-bound work, where most threads are waiting rather than computing.
+
+The trap: adding threads to a CPU-bound workload. More threads than cores only helps when threads spend most of their time blocked on I/O.
+
 **Q (Medium): When does an event loop outperform thread-per-request, and when does it not help at all?**
 
 Answer: An event loop shines for I/O-bound work — many requests mostly waiting on network or disk calls — because one thread can juggle many of those waits without the memory and scheduling cost of a dedicated thread per request. It does not help CPU-bound work: if a request is actually consuming CPU (not waiting on I/O), an event loop still has to run that computation on some thread, and a single-threaded event loop running CPU-heavy work blocks every other request sharing that thread until it finishes.
@@ -114,6 +120,12 @@ The trap: assuming an event loop is a general concurrency upgrade rather than a 
 Answer: Using Little's Law, L = λ × W: multiply the request arrival rate by the average time a request holds a connection. At 500 requests/sec each holding a connection for 10ms (0.01s), the expected concurrent connections in use is 500 × 0.01 = 5 — size the pool around that, with some headroom for variance in arrival rate and query time, not an arbitrary round number.
 
 The trap: picking a pool size without reference to actual request rate or hold time — an oversized pool can overwhelm the database just as surely as an undersized one starves the app of connections.
+
+**Q (Medium): What does a connection pooler like PgBouncer solve that the application's own pool doesn't?**
+
+Answer: Each app instance's pool caps that instance's connections, but nothing caps the total: 100 instances with a pool of 20 each is 2,000 Postgres connections, and each Postgres connection is a separate process using several MB of memory, so the database slows down or refuses connections long before its CPU is busy. PgBouncer sits between the apps and the database, accepts thousands of client connections cheaply and multiplexes them onto a small number of real server connections. In transaction mode a server connection is handed out only for the length of a transaction, so 2,000 clients might share 50 real connections. The cost is that session-level features (session variables, some prepared-statement uses, advisory locks held across transactions) don't work in transaction mode.
+
+The trap: assuming per-instance pools protect the database. The database sees the sum across every instance, and autoscaling raises that sum without anyone touching the pool setting.
 
 **Q (Low): Why does a blocking call on an event-loop thread cause problems that the same call wouldn't cause in a thread-per-request model?**
 
@@ -129,5 +141,5 @@ The trap: porting blocking library calls into an event-loop-based service withou
 
 ## Links
 
-- **Deeper in:** 3.1 (scalability), 3.4 (latency/throughput and queueing)
-- **Next:** 2.8
+- **Deeper in:** [3.1 Scalability](../phase-03-non-functional/01-scalability.md), [3.4 Latency and throughput](../phase-03-non-functional/04-latency-and-throughput.md)
+- **Next:** [2.8 Consistency models](08-consistency-models.md)

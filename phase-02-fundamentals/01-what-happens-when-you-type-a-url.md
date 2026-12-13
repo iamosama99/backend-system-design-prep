@@ -71,6 +71,37 @@ The response retraces the same hops in reverse, and the TCP connection is usuall
 
 For a cold cache, uncached DNS, and a fresh TLS connection, a rough budget looks like: DNS (tens of ms, often 0 if cached) + TCP handshake (one RTT) + TLS handshake (one RTT, or 0 with resumption) + server processing + database round trip + network transfer. Each of these is a separate line item you can estimate (4.1) — "it depends on the network" is not a complete answer.
 
+The round-trip time to the server decides how much the setup costs, so the same page feels very different depending on where the user is:
+
+| Step | User 20 ms from the server | User 200 ms from the server | Same far user, CDN edge 10 ms away |
+|---|---|---|---|
+| DNS (resolver cache miss) | ~20–50 ms | ~20–50 ms (resolver is local) | ~20–50 ms |
+| TCP handshake (1 RTT) | 20 ms | 200 ms | 10 ms (to the edge) |
+| TLS 1.3 handshake (1 RTT) | 20 ms | 200 ms | 10 ms (terminated at the edge) |
+| Request and response (1 RTT) | 20 ms | 200 ms | 200 ms if the edge must go to origin, 10 ms on a cache hit |
+| Server and database work | ~50 ms | ~50 ms | ~50 ms (0 on a cache hit) |
+| **Time to first byte** | **~130–160 ms** | **~670–700 ms** | **~290 ms on a miss, ~50–80 ms on a hit** |
+
+Two things fall out of this. First, for a distant user, setup round trips dominate and the server's own 50 ms barely matters; optimizing the database won't fix a 700 ms first byte. Second, terminating TCP and TLS at a nearby edge helps even when the content can't be cached, because the edge keeps warm, already-open connections back to the origin, so only one long round trip remains.
+
+### After the first byte
+
+The HTML is only the start. The browser parses it and discovers stylesheets, scripts, fonts, images and API calls, often dozens of further requests per page view. Most go to the same few hosts over the connections already open (HTTP/2 multiplexes them on one connection), and static ones are usually served by the CDN. This is why "one page view" in an estimate (4.2) is rarely one request to your servers, and why moving static assets to a CDN removes most of the request count from the origin.
+
+### Where later topics fit
+
+| Hop | What can go wrong or get slow | Where it's covered |
+|---|---|---|
+| DNS | Slow lookup, stale answer after a failover, the DNS provider itself going down | 5.2 DNS |
+| Connection setup | Round trips over long distances, connection churn | 2.2 TCP vs UDP, 2.3 HTTP versions and TLS |
+| CDN edge | Cache misses hitting the origin, stale or wrongly cached content | 5.7 CDN |
+| Load balancer and proxy | Single point of failure, uneven load, bad health checks | 5.3 Load balancer, 2.4 Forward and reverse proxies |
+| Gateway | Authentication, rate limits | 5.4 API gateway, 5.13 Rate limiter |
+| App servers | Not enough capacity, state stuck on one server | 3.1 Scalability, 2.7 Threads, event loops and connection pools |
+| Cache | Stampedes, stale data, cold cache | 5.10 Distributed cache |
+| Database | Slow queries, replica lag, too many writes for one machine | 5.5 Databases: SQL vs NoSQL, phase 6 |
+| Asynchronous work | Anything not needed for the response | 5.11 Message queue |
+
 **Check yourself:** Which of these steps disappear entirely on the second request to the same site, and why?
 
 ## Trade-offs
@@ -100,6 +131,12 @@ Answer: DNS resolves the hostname to an IP (browser cache → OS cache → recur
 
 The trap: stopping at "it looks up the IP and connects to the server" without naming the intermediate infrastructure or the cost of each round trip.
 
+**Q (High): A user in Sydney opens your site, hosted only in Virginia, on a fresh connection. Roughly how long before the first byte of HTML arrives, and where does the time go?**
+
+Answer: Count round trips before any application work. A Sydney–Virginia round trip is around 200 ms. DNS may need a lookup to reach the authoritative server (zero if cached, up to one round trip or more if not). The TCP handshake costs one round trip. TLS 1.3 costs one more (TLS 1.2 costs two). Then the HTTP request and response take a final round trip, plus server time. That's three to four round trips, so 600–800 ms before the first byte, of which the server's own work might be 50 ms. This is why a CDN or edge termination close to the user helps so much: it moves the TCP and TLS round trips to a 10 ms hop, even if the request still has to travel to Virginia over an already-open connection.
+
+The trap: forgetting the round trips DNS and TLS add before the first byte, and blaming the server or the database for latency that is really connection setup over a long distance.
+
 **Q (Medium): Why does the first request to a site feel slower than the second?**
 
 Answer: The first request pays for an uncached DNS lookup, a fresh TCP handshake, and a fresh TLS handshake — each costing at least one round trip — before any HTTP request is even sent. The second request, on a kept-alive or multiplexed connection, skips the TCP and TLS setup entirely and often hits warm DNS and application caches too.
@@ -111,6 +148,12 @@ The trap: assuming the slowdown is server-side processing, when most of it is co
 Answer: Often at the load balancer or a dedicated edge/CDN layer, not at the application server — this offloads expensive cryptographic work from app servers and lets one place manage certificates. It matters because traffic between the termination point and the app server may then be plaintext (acceptable inside a trusted private network, a compliance problem if not), and because whoever terminates TLS is the one who sees the real client IP unless it's forwarded explicitly (e.g. via `X-Forwarded-For`).
 
 The trap: assuming TLS termination has no implications for the rest of the request path — it changes who sees plaintext and who sees the original client IP.
+
+**Q (Medium): You say "the request reaches the server". What does it actually reach in a production system?**
+
+Answer: A chain, not a machine. Usually DNS steers the user to a CDN edge or a global load balancer; the edge either answers from cache or forwards to a regional load balancer; that passes it to a reverse proxy or API gateway; the proxy routes to one of many stateless app servers; the app server reads from a cache and falls back to a database, which itself is a primary with replicas. Each hop can fail, add latency, or become the bottleneck, and each is a separate building block in phase 5. Naming the hops lets you answer "where would you put a cache?" or "what fails if one zone goes down?" with a specific box rather than "the server".
+
+The trap: treating "the server" as one machine. That hides every place the design can scale, cache or break, and it's the first thing an interviewer probes.
 
 **Q (Low): Why can a CDN answer a request without it ever reaching the origin server?**
 
@@ -132,5 +175,5 @@ The trap: assuming HTTP/3's faster setup means TCP and TLS merged — it actuall
 
 ## Links
 
-- **Deeper in:** 5.2 (DNS), 5.3 (load balancer), 5.7 (CDN)
-- **Next:** 2.2
+- **Deeper in:** [5.2 DNS](../phase-05-building-blocks/02-dns.md), [5.3 Load balancer](../phase-05-building-blocks/03-load-balancer.md), [5.7 CDN](../phase-05-building-blocks/07-cdn.md)
+- **Next:** [2.2 TCP vs UDP](02-tcp-vs-udp.md)

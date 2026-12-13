@@ -47,7 +47,7 @@ Estimation questions (4.2–4.5) are only as good as the inputs they start from.
 | Network round trip across regions (e.g. US to Europe) | ~50–150 ms |
 | HDD seek | ~10 ms (legacy — rarely the bottleneck in a modern system, but a useful contrast point) |
 
-The relative *gaps* matter more than exact values: memory is roughly 100x faster than SSD, which is roughly 100x faster than a cross-region round trip. That ordering — memory ≫ SSD ≫ same-zone network ≫ cross-region network — rarely changes, even as absolute hardware numbers improve over time.
+The relative *gaps* matter more than exact values: memory is roughly 1000x faster than an SSD random read, which is roughly 1000x faster than a cross-region round trip. That ordering — memory ≫ SSD ≫ same-zone network ≫ cross-region network — rarely changes, even as absolute hardware numbers improve over time.
 
 ```mermaid
 graph LR
@@ -70,7 +70,7 @@ Approximating 2^10 as 1000 (actually 1024) is accurate enough for estimation pur
 
 ### Seconds in a day
 
-86,400 seconds/day — worth knowing cold, since converting "X per day" to "X per second" is one of the most common estimation steps (4.2), and getting this wrong (common error: using 100,000 as a round approximation, or confusing it with seconds in an hour) throws off every number derived from it.
+86,400 seconds/day — worth knowing cold, since converting "X per day" to "X per second" is one of the most common estimation steps (4.2). Rounding it to 10^5 is a fine shortcut if you say you're doing it: dividing by 100,000 understates the per-second rate by about 14%, which is small next to a 2–5x peak factor. The real errors are confusing it with seconds in an hour (3,600), and stacking several roundings that all push the answer the same way without noticing.
 
 ### What one server handles
 
@@ -100,10 +100,6 @@ These vary hugely by workload, hardware, and query complexity — the point isn'
 
 Memorizing exact figures to several significant digits is a poor use of effort — hardware changes, and the exact number is never the point. Memorizing the *relative ordering* and *rough magnitude* of each figure is what actually generalizes: knowing memory is roughly 1000x faster than network within a zone lets you reason about a new, unfamiliar scenario, where a specific memorized number might not directly apply.
 
-## Numbers to Know
-
-This entire page is the numbers — see the tables above. The one meta-number worth internalizing: an order of magnitude of error here almost never changes a design decision downstream; three orders of magnitude usually would.
-
 ## Gotchas
 
 - Giving exact figures where an order of magnitude is enough — "exactly 83 microseconds" signals false precision an interviewer won't trust, and wastes time versus "tens of microseconds, so roughly this much slower than memory."
@@ -126,11 +122,23 @@ Answer: It's the largest jump in the entire latency table — roughly 100-300x �
 
 The trap: defaulting to same-zone latency assumptions throughout an estimate without flagging the moments a design actually requires crossing regions.
 
-**Q (Medium): How many seconds are in a day, and why does getting this number wrong matter for estimation?**
+**Q (High): Roughly how much can one web server, one Redis instance, one Postgres instance and one Kafka partition handle?**
 
-Answer: 86,400 seconds in a day. It matters because converting a daily figure (daily active users, daily requests) into a per-second rate — the number actually needed to size servers or connections — divides by this constant; an error here (e.g. using 100,000, or confusing it with seconds-in-an-hour) propagates proportionally into every downstream number in the estimate, even if every other step was done correctly.
+Answer: Order of magnitude only: a web or app server doing simple requests handles thousands of requests per second; a Redis instance handles around 100,000 operations per second because everything is in memory; a Postgres instance handles thousands to tens of thousands of queries per second, depending heavily on query shape and indexes; a Kafka partition sustains tens of MB per second. The point of knowing these is to turn a peak RPS figure into a server or shard count (4.4) and to spot which tier hits its ceiling first. If peak writes are 50,000 per second, one Postgres primary is already in question, while one Redis node isn't.
 
-The trap: rounding 86,400 to 100,000 "to make the math easier" without noticing that's a ~16% error that compounds with other roundings in the same estimate.
+The trap: quoting one of these as a fixed fact. They swing by 10x with workload, so say the assumption ("simple key lookups, so roughly ...") and treat the number as a starting point.
+
+**Q (Medium): How many seconds are in a day, and is it fine to round that number?**
+
+Answer: 86,400. Converting a daily figure (daily active users, daily requests) into a per-second rate divides by it, so it shows up in almost every estimate. Rounding to 100,000 is a reasonable shortcut if you say so: it understates the per-second rate by about 14%, which is small next to the 2–5x peak factor applied afterwards. What does hurt is confusing it with seconds in an hour (3,600, a 24x error), or forgetting the division entirely.
+
+The trap: stacking several roundings that all push the same way (rounding 86,400 up, request size down, users per day down) without noticing, so a handful of "harmless" 15% errors add up to a 2x understatement.
+
+**Q (Medium): An interviewer asks how long a random read from disk takes, and you answer "about 10 ms". What's wrong with that?**
+
+Answer: 10 ms is a spinning-disk seek. Most production databases now run on SSDs, where a random read is around 100 μs, about 100x faster, and NVMe drives are faster again. The old rule "avoid random disk reads at all costs, sequential is 100x better" is much weaker on SSDs; random reads are still slower than sequential, but no longer by orders of magnitude. Using the HDD figure makes a database-backed design look far slower than it is, and can push you to cache things that didn't need caching.
+
+The trap: reciting latency tables from the spinning-disk era as if they describe today's common case. Mention HDD numbers only for cold archival storage, where they still apply.
 
 **Q (Low): Why is approximating 2^10 as 1000 acceptable for back-of-the-envelope estimation?**
 
@@ -147,5 +155,5 @@ The trap: correcting every 1000 to 1024 mid-estimate, which adds effort without 
 
 ## Links
 
-- **Builds on:** 3.4
-- **Next:** 4.2
+- **Builds on:** [3.4 Latency and throughput](../phase-03-non-functional/04-latency-and-throughput.md)
+- **Next:** [4.2 Traffic and peak load](02-traffic-and-peak-load.md)

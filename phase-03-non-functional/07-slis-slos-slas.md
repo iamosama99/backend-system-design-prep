@@ -92,6 +92,18 @@ Answer: The error budget is 100% minus the SLO, reframed as a spendable allowanc
 
 The trap: treating the SLO purely as a pass/fail compliance number checked after the fact, rather than as a live budget that should actively influence what's safe to do right now.
 
+**Q (High): A product manager asks for a 100% availability SLO. How do you respond?**
+
+Answer: Explain that 100% is both unachievable and harmful. Unachievable because users already experience failures you don't control (their network, their ISP, their phone), and because your own dependencies aren't 100%. Harmful because a 100% target leaves no error budget: every deploy, migration or experiment becomes a risk you're not allowed to take, so change slows to a crawl and the target is still missed. Propose a target based on what users notice and what the business loses: if users retry quietly and nothing is lost, 99.9% may be plenty; for checkout, perhaps 99.95%. The gap below 100% is the budget the team spends on shipping changes.
+
+The trap: accepting a 100% target, or "as close to 100% as possible", which in practice means no target and no budget to make decisions with.
+
+**Q (High): A team proposes the SLO "CPU utilization stays below 70%". What's wrong with it, and what would you replace it with?**
+
+Answer: CPU is something users can't feel. A service can be at 30% CPU and timing out on every request because a dependency is down, or at 90% CPU and serving everyone fast. An SLO should measure the user's experience: the share of requests that succeed (availability), the share served within a threshold (latency, such as 99% under 300 ms), and for data pipelines, freshness or correctness. CPU, memory and queue depth still matter, but as signals for capacity planning and debugging, not as SLOs or paging alerts.
+
+The trap: setting SLOs on CPU or other internals users don't feel. They page people for harmless load and stay green during real user-facing outages.
+
 **Q (Medium): Why is a burn-rate alert better than simply alerting when the error budget reaches zero?**
 
 Answer: An alert that only fires once the budget is fully exhausted gives no advance warning — by the time it fires, the SLO has already been breached for the period, and there's no time left to react within the window. A burn-rate alert instead measures how *fast* the budget is being consumed relative to the time remaining in the period — a high burn rate (e.g. 10x the sustainable rate) signals the budget will be exhausted well before the window ends if nothing changes, giving the team time to respond while there's still budget left to protect.
@@ -113,5 +125,6 @@ The trap: setting the SLA equal to or tighter than the internal SLO, which remov
 
 ## Links
 
-- **Builds on:** 3.2, 3.4
-- **Next:** 3.8
+- **Builds on:** [3.2 Availability](02-availability.md), [3.4 Latency and throughput](04-latency-and-throughput.md)
+- **Used in:** [11.26 Metrics monitoring and alerting](../phase-11-design-problems/26-metrics-monitoring.md), [11.31 Deployment system](../phase-11-design-problems/31-deployment-system.md)
+- **Next:** [3.8 Maintainability and cost](08-maintainability-and-cost.md)

@@ -97,11 +97,23 @@ Answer: Bandwidth is roughly request rate (from 4.2's traffic estimate) times av
 
 The trap: computing a single combined "bandwidth" figure and missing that one direction (often egress) is the actual bottleneck or cost driver, not the average of the two.
 
+**Q (High): Estimate five-year storage for a photo-sharing app with 10 million daily uploads.**
+
+Answer: State the assumptions, then multiply. Average stored photo about 2 MB after compression, plus a few smaller sizes (thumbnails, medium) adding roughly 25%, so about 2.5 MB per upload. Per day: 10M × 2.5 MB = 25 TB. Per year: 25 TB × 365 ≈ 9 PB. Five years: about 45 PB of unique data, more if uploads grow. Object storage durability (replication or erasure coding) is usually built into the price, so don't triple it a second time, but metadata in the database (around 1 KB per photo, so 18 billion rows and about 18 TB before indexes and replicas) is sized separately. The decision it drives: photo bytes go to object storage with a lifecycle rule moving old photos to a cheaper tier, and metadata goes in a sharded database.
+
+The trap: forgetting replication and indexes on the parts where you pay for them (the metadata database), or double-counting them on object storage, where durability is already in the price.
+
 **Q (Medium): Why does splitting data into hot and cold tiers reduce cost without reducing the total amount of data stored?**
 
 Answer: The split doesn't change the raw byte count — it changes *where* those bytes live. Hot (frequently accessed) data justifies fast, expensive storage because its access rate makes that cost worthwhile; cold (rarely accessed) data gets moved to far cheaper storage tiers that trade higher retrieval latency for much lower cost per byte — a trade that's essentially free in practice, since cold data is retrieved so rarely that the latency difference is almost never felt. The total data size is unchanged; only the cost per byte of storing it is reduced.
 
 The trap: treating a hot/cold tiering strategy as a way to reduce total data volume, when it's actually a cost-optimization on where identical data physically lives.
+
+**Q (Medium): Why isn't five-year storage just five times the first year?**
+
+Answer: Because usage grows. If uploads grow 50% a year, year five's daily volume is about 5x year one's, and the five-year total is roughly 13x year one, not 5x. Even with flat traffic, retention matters: data that is kept forever accumulates, so the storage held at the end of year five is the sum of all five years, while data with a 90-day retention plateaus at 90 days' worth. State a growth assumption, apply it, and note which data is kept forever and which expires; those two numbers usually decide whether you need tiering and sharding from day one or later.
+
+The trap: projecting linearly from today's volume. For a growing product, that understates the five-year figure by a factor of two or more.
 
 **Q (Low): Why is confusing bits and bytes a particularly costly mistake in a bandwidth estimate?**
 
@@ -118,6 +130,6 @@ The trap: carrying a bits/bytes unit mismatch silently through a multi-step calc
 
 ## Links
 
-- **Builds on:** 4.1
-- **Deeper in:** 3.8 (storage tiers and cost)
-- **Next:** 4.4
+- **Builds on:** [4.1 Numbers to memorize](01-numbers-to-memorize.md)
+- **Deeper in:** [3.8 Maintainability and cost](../phase-03-non-functional/08-maintainability-and-cost.md)
+- **Next:** [4.4 Memory and server count](04-memory-and-server-count.md)

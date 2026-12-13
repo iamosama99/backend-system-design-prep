@@ -113,11 +113,29 @@ Answer: Active-active runs all redundant instances serving real traffic simultan
 
 The trap: claiming a design has automatic failover without quantifying how long that failover actually takes, then promising an availability number the measured failover time can't support.
 
+**Q (High): Your design has an active-passive database with automatic failover. It has never actually failed over in production. How confident should you be in your availability number?**
+
+Answer: Not very. An untested failover depends on many things that quietly break: the standby may have fallen far behind, so failing over loses data or takes much longer to catch up; health checks may not trigger, or may trigger on a blip and cause needless failovers; clients may cache the old primary's address or hold connections to it; credentials, configuration or capacity on the standby may have drifted; and the people on call may not know the procedure. Treat failover as unproven until you've exercised it: run it regularly in staging and, once it's trusted, in production during working hours, measure how long it actually takes, and feed that time into the availability calculation.
+
+The trap: assuming failover works because it's configured. A failover path that has never been run is a hypothesis, and it usually fails for the first time during a real incident.
+
 **Q (Medium): How do you compute the combined availability of two redundant (parallel) components, each 99% available?**
 
 Answer: Combined unavailability is the product of each component's unavailability (since both must fail simultaneously for the combined system to fail): 0.01 × 0.01 = 0.0001, i.e. combined availability of 99.99%. This is better than either component alone, which is the mathematical justification for redundancy — in contrast to series, where combining components makes availability worse, not better.
 
 The trap: averaging the two availabilities (getting 99%) instead of correctly combining unavailabilities multiplicatively — averaging badly understates how much redundancy actually helps.
+
+**Q (Medium): How much downtime per year and per month do 99.9%, 99.99% and 99.999% allow?**
+
+Answer: Multiply the period by the unavailability. A year has about 525,600 minutes: 99.9% allows about 526 minutes (8.8 hours), 99.99% about 53 minutes, 99.999% about 5 minutes. A 30-day month has 43,200 minutes: 99.9% allows about 43 minutes, 99.99% about 4.3 minutes, 99.999% about 26 seconds. The useful comparison is with how long your recovery steps take: if one database failover takes 2 minutes and a bad deploy takes 10 minutes to roll back, 99.99% per month allows roughly one failover and nothing else.
+
+The trap: quoting the nines without converting them to minutes. The conversion is what shows whether the target is compatible with how fast you can detect and recover from a failure.
+
+**Q (Medium): How would you find the single points of failure in a design?**
+
+Answer: Walk the request path and every supporting path, and for each component ask: if this instance, zone or region is gone, does the request still succeed? Check the obvious tiers (load balancer, app servers, database primary, cache), then the less obvious ones: DNS provider, certificate renewal, the identity provider, a configuration service, a single NAT gateway, the deploy pipeline, a shared secret store, and the one engineer who knows how to fail over. For each, either add redundancy in a separate failure domain, make the dependency optional with a fallback, or accept the risk explicitly and write down its availability cost.
+
+The trap: only checking the boxes in the diagram. Many outages come from shared dependencies that aren't drawn at all, like DNS, certificates or a control plane.
 
 **Q (Low): Why might a system report misleadingly high measured availability despite real user-facing problems?**
 
@@ -134,5 +152,5 @@ The trap: trusting a server-side-only availability metric as the full picture, w
 
 ## Links
 
-- **Builds on:** 2.9
-- **Next:** 3.3
+- **Builds on:** [2.9 Failure models](../phase-02-fundamentals/09-failure-models.md)
+- **Next:** [3.3 Reliability and durability](03-reliability-and-durability.md)

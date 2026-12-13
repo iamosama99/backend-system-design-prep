@@ -64,15 +64,33 @@ These guarantees are usually implemented by routing a given user's reads consist
 
 A single system commonly mixes models by feature: a bank balance or inventory count needs strong consistency (an overdraft or oversell is a real, costly bug); a "like" count or view count tolerates eventual consistency (briefly showing a stale count is invisible to users and costs nothing). Choosing per feature, rather than one consistency level for the whole system, is usually both cheaper and more correct than defaulting everything to the strongest available guarantee.
 
+A useful way to decide is to describe, for each feature, what a user would see if the read were stale, and whether that is a bug:
+
+| Feature | If a read is stale, the user sees | Model to choose |
+|---|---|---|
+| Like or view count | A number a few seconds old | Eventual |
+| Own profile edit | Their change missing after saving: looks broken | Eventual plus read-your-writes |
+| Comment thread | A reply shown before the comment it answers | Causal, or consistent prefix within a thread |
+| Username sign-up | Two people both told the name is free | Linearizable check on the uniqueness constraint |
+| Account balance, stock count | An overdraft or an oversold item | Linearizable (or serializable transactions) on the update |
+| Search results, recommendations | Results that are minutes old | Eventual, with no session guarantees needed |
+
+Note that the strong choice is usually needed only for the operation that enforces the invariant (the debit, the reservation, the uniqueness check), not for every screen that displays the data. A balance shown on a dashboard can come from a replica; the withdrawal itself can't.
+
+### How each is implemented
+
+The models differ in cost because they need different machinery:
+
+- **Linearizable:** every read and write goes through a single leader that confirms it's still the leader, or through a consensus group (Raft, Paxos) or a quorum that also repairs stale replicas before answering. Each operation pays at least one round trip to a majority, which across regions means tens to hundreds of milliseconds.
+- **Causal:** writes carry dependency information (version vectors, or the position of the writes they depend on), and a replica delays showing a write until its dependencies have arrived. No global coordination, but more metadata.
+- **Session guarantees:** the client or a sticky router remembers a position (the log sequence number or timestamp of the user's last write or read) and only reads from replicas at least that fresh.
+- **Eventual:** writes are applied locally and replicated asynchronously; conflicting concurrent writes need a merge rule (7.10).
+
 **Check yourself:** Which session guarantee specifically prevents a user from seeing their own new post disappear on refresh?
 
 ## Trade-offs
 
 Stronger consistency models cost more coordination (and thus latency, and often availability under partition — 3.5). The practical skill being tested is matching the model to the feature: default to eventual plus whatever session guarantees the user experience actually needs, and reserve strong/linearizable consistency for the specific operations where staleness is a real correctness bug (payments, inventory, anything with a hard invariant like "never oversell").
-
-## Numbers to Know
-
-No fixed numbers — this topic is about qualitative guarantees, not latency figures. The numbers that matter are in 3.4 (latency) and 3.5 (CAP/PACELC), which quantify what strong consistency costs.
 
 ## Gotchas
 
@@ -96,17 +114,35 @@ Answer: By asking what a user or the business actually loses if a read is stale 
 
 The trap: picking one consistency level for an entire system instead of per feature — this either overpays in latency/availability everywhere, or underpays exactly where it matters.
 
+**Q (High): A user posts a comment, refreshes and it's gone; refreshes again and it's back. What's happening, and how do you fix it without making everything strongly consistent?**
+
+Answer: The write went to the primary, and reads are served by asynchronously replicated replicas that lag by different amounts. The first refresh hit a replica that hadn't received the comment; the second hit one that had. Two session guarantees are missing: read-your-writes (you always see your own writes) and monotonic reads (you never go back in time). Fixes, from simplest: read the user's own recent content from the primary for a short window after they write; or remember the log position of the user's last write and only read from a replica that has caught up to it; and pin each user's session to one replica so their reads don't jump between replicas with different lag. Other users can keep reading from any replica.
+
+The trap: reaching for strong consistency everywhere "to be safe". The fix only needs to cover the writer's own session, and routing every read to the primary throws away the read scaling the replicas were added for.
+
 **Q (Medium): What does "read-your-writes" guarantee, and why is eventual consistency alone not enough for most user-facing products?**
 
 Answer: Read-your-writes guarantees that after a user performs a write, their own subsequent reads will reflect it, even if other users might still see a stale version. Plain eventual consistency makes no such promise — it's possible for a user to write something, refresh, and briefly see it missing, purely because their read happened to hit a replica that hadn't caught up yet. That's technically correct eventual consistency behavior, but it looks like data loss to the user, which is why most products layer read-your-writes (and often monotonic reads) on top rather than exposing raw eventual consistency.
 
 The trap: treating "eventually consistent" as a complete description of user experience — the session guarantees layered on top are what actually determine whether users notice anything wrong.
 
+**Q (Medium): What's the practical difference between linearizability and sequential consistency? Give an example where they differ.**
+
+Answer: Both give every client the same single order of operations. Linearizability adds that the order must respect real time: if a write finishes before a read starts, the read must see it. Sequential consistency only requires that each client's own operations stay in order. Example: Alice sets a flag at 12:00:00 and gets an acknowledgement; Bob reads the flag at 12:00:05 from another replica and sees the old value. Under sequential consistency this is allowed, as long as everyone agrees Bob's read is ordered before Alice's write. Under linearizability it isn't, because Alice's write finished before Bob's read began. That real-time rule is what a lock service or a "has this username been taken?" check needs.
+
+The trap: treating the two as synonyms. The real-time condition is exactly what makes linearizability expensive across regions, and it's what correctness checks across clients rely on.
+
 **Q (Low): Why are CAP's "C" and ACID's "C" easy to confuse, and what's the actual difference?**
 
 Answer: Both use the word "consistency," but CAP's C specifically means linearizability — every client sees operations in the same, real-time-respecting order. ACID's C means the database's own declared invariants and constraints hold after every transaction (foreign keys, uniqueness, application-level invariants) — a property about correctness relative to rules, not about cross-replica ordering. A system can satisfy one without the other: a single-node database with no replicas trivially has CAP-irrelevant "consistency" (there's nothing to disagree with) while still needing ACID's consistency to enforce its constraints.
 
 The trap: using an ACID-consistency argument to answer a CAP-consistency question, or vice versa — they're answering different questions that happen to share a name.
+
+**Q (Low): What does consistent prefix protect against? Give a case where it's violated.**
+
+Answer: Consistent prefix means you see writes in an order that could have happened: if you see a later write, you also see everything it depended on. It's violated when a database is partitioned and different partitions replicate at different speeds. In a chat, Alice asks "Are you coming tonight?" (stored on partition 1) and Bob answers "Yes, see you at 8" (partition 2). A reader whose partition 2 replica is ahead sees the answer before the question. The fix is to keep causally related writes in the same partition (one partition per conversation) or to track dependencies so a write isn't shown before the writes it follows.
+
+The trap: assuming one database gives you this for free. A single replicated log preserves order, but once data is split across partitions that replicate independently, order across them is lost unless you design for it.
 
 ## Self-Assessment
 
@@ -117,5 +153,5 @@ The trap: using an ACID-consistency argument to answer a CAP-consistency questio
 
 ## Links
 
-- **Deeper in:** 3.5 (CAP and PACELC)
-- **Next:** 2.9
+- **Deeper in:** [3.5 CAP and PACELC](../phase-03-non-functional/05-cap-and-pacelc.md)
+- **Next:** [2.9 Failure models](09-failure-models.md)

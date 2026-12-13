@@ -111,6 +111,12 @@ Answer: The wire format identifies fields by number, not name. If field 3 was `e
 
 The trap: deleting a field and immediately reusing its number for something new, assuming the old field is simply "gone" rather than still potentially present in old, unread, or replayed messages.
 
+**Q (Medium): A producer adds a new required field to an event on a Kafka topic and deploys. What breaks, and how should the change have been made?**
+
+Answer: Consumers that haven't redeployed still run the old schema. With Avro, a new field without a default makes the new schema unable to read old events still on the topic, and some consumers will reject the new events; with Protobuf there's no "required" in proto3, but a consumer that treats the field's absence as an error fails the same way. Worse, events stay on the topic for days, so even upgraded consumers replaying old data must handle the field being missing. The safe sequence is to add the field as optional with a default, deploy consumers that can handle both versions, then start producing it, and let a schema registry reject changes that break compatibility.
+
+The trap: assuming every consumer upgrades at the same time as the producer. On a queue, old and new versions of both producers and consumers, and old events, coexist for as long as retention lasts.
+
 **Q (Low): What problem does a schema registry solve that embedding the full schema in every message would also solve, just less efficiently?**
 
 Answer: Both let a consumer know the exact structure a message was written with. A schema registry lets producers send just a small schema ID instead of the full schema text with every message, keeping messages compact, while still letting any consumer fetch the full schema for that ID centrally — and lets the registry enforce compatibility rules on new schema versions before they're allowed to be registered at all.
@@ -125,5 +131,6 @@ The trap: assuming a registry is only a lookup convenience — it's also the enf
 
 ## Links
 
-- **Builds on:** 2.5
-- **Next:** 2.7
+- **Builds on:** [2.5 RPC and abstractions](05-rpc-and-abstractions.md)
+- **Used in:** [11.32 Data infrastructure](../phase-11-design-problems/32-data-infrastructure.md)
+- **Next:** [2.7 Threads, event loops and connection pools](07-threads-event-loops-connection-pools.md)

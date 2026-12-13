@@ -114,6 +114,18 @@ Answer: Connection draining. When a backend is pulled out of rotation for the de
 
 The trap: Assuming a health check failing fast is enough — a health check stops *new* traffic, it doesn't protect requests already being served.
 
+**Q (High): A teammate enables sticky sessions on the load balancer because users keep getting logged out. Is that the right fix?**
+
+Answer: It hides the problem rather than fixing it. Users are being logged out because session state lives in each app server's memory, so a request that lands on a different server finds no session. Stickiness keeps sending each user to the same server, which works until that server is deployed, scaled down or crashes, at which point all of its users lose their sessions anyway. It also skews load: a server holding many long-lived or heavy sessions stays busy while new servers added by autoscaling get only new users. The real fix is to move session state out of the app servers, into a shared store like Redis or a signed token the client sends, so any server can handle any request. Use stickiness only where a feature genuinely benefits from affinity, such as a server-side cache warmed per user, and treat it as an optimization that must tolerate losing the pinned server.
+
+The trap: sticky sessions by default. They're an easy switch to flip, and they quietly turn a stateless fleet back into one where losing a server loses users' state.
+
+**Q (High): Your health check endpoint queries the database. During a 20-second database blip, the whole site goes down, even pages that don't need the database. Why?**
+
+Answer: Every app server's health check failed at the same moment, because they all depend on the same database. The load balancer saw every backend as unhealthy and removed all of them, so it had nowhere to send traffic, including requests that could have been served from cache or that didn't touch the database at all. When the database recovered, servers were re-added gradually, extending the outage. Health checks should test what the server itself controls: the process is running and can handle a request (a shallow liveness check). Report dependency problems through metrics and alerts, and let the application degrade per feature (serve cached data, return errors only for the affected endpoints). A deep readiness check is reasonable only for dependencies that are per-instance, such as a local sidecar, not for shared ones.
+
+The trap: health checks that test dependencies so deeply that one database blip fails every server at once, turning a partial outage into a total one.
+
 **Q (Medium): When would you reach for IP hash or consistent hashing instead of round robin?**
 
 Answer: When you need the same client (or the same key) to land on the same backend repeatedly — for cheap session affinity without a cookie, or for routing to a backend that holds something key-specific in memory, like a local cache shard. Consistent hashing is the better of the two when the backend set changes often, since it only remaps a small fraction of keys when a node is added or removed; plain IP hash (hash mod N) remaps almost everything.

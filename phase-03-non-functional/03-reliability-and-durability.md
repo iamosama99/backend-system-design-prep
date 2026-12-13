@@ -94,6 +94,18 @@ Answer: A write is durable once it's guaranteed to survive a crash, power loss, 
 
 The trap: assuming "the database returned success" automatically means "the data survived a crash the next instant" — that's only true if the acknowledgment was deferred until the durability guarantee was actually satisfied.
 
+**Q (Medium): What are MTBF and MTTR, and which one is usually cheaper to improve?**
+
+Answer: MTBF (mean time between failures) is how long a system typically runs before failing; MTTR (mean time to recovery) is how long it takes to get back after one. Availability is roughly MTBF ÷ (MTBF + MTTR). In practice MTTR is usually the cheaper lever: you can't stop disks, networks and deploys from failing, but you can detect failures in seconds instead of minutes, fail over automatically, roll back a bad deploy in one step and have a runbook ready. Halving MTTR improves availability as much as doubling MTBF, and it's usually far easier to achieve.
+
+The trap: spending all the effort on preventing failures (more expensive hardware, change freezes) and none on recovering faster, when fast detection and recovery are usually the bigger win.
+
+**Q (Medium): What's the difference between a fault and a failure?**
+
+Answer: A fault is one component deviating from its specification: a disk returning errors, a node crashing, a network link dropping packets. A failure is the system as a whole not providing the service users expect. Fault tolerance is the work of stopping faults from turning into failures: a replicated database tolerates a disk fault without users noticing. The distinction matters because you design for faults to happen constantly (at scale, some disk is always failing) and judge the design by whether failures occur.
+
+The trap: aiming to eliminate faults. At scale they're guaranteed; the goal is for the system to absorb them, and to test that it does, for example by injecting faults deliberately.
+
 **Q (Low): What's the practical difference between erasure coding and full replication for durability, and why would a system pick one over the other?**
 
 Answer: Full replication keeps complete, independent copies of the data (e.g. 3x replication means 3 full copies) — simple and fast to read from any copy, but storage cost scales linearly with the number of copies. Erasure coding splits data into fragments plus additional parity fragments, such that the original can be reconstructed from a subset of them — achieving comparable or better durability with significantly less storage overhead than full replication, at the cost of more CPU to encode and reconstruct, and typically higher latency to read when reconstruction is needed. Large-scale blob storage systems often prefer erasure coding specifically because storage cost at that scale dominates, and reconstruction is a rare-enough event that its cost is acceptable.
@@ -108,6 +120,6 @@ The trap: assuming erasure coding is strictly better — it trades CPU and recon
 
 ## Links
 
-- **Builds on:** 3.2
-- **Deeper in:** 3.6 (disaster recovery, RPO/RTO)
-- **Next:** 3.4
+- **Builds on:** [3.2 Availability](02-availability.md)
+- **Deeper in:** [3.6 Fault tolerance and disaster recovery](06-fault-tolerance-and-disaster-recovery.md)
+- **Next:** [3.4 Latency and throughput](04-latency-and-throughput.md)

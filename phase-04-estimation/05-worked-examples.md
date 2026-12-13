@@ -28,7 +28,7 @@ Reading the individual estimation topics (latency numbers, traffic, storage, ser
 - Assume 100 million new URLs shortened per day, retained for 5 years.
 - Total URLs over 5 years: 100,000,000 × 365 × 5 ≈ 182.5 billion.
 - A base62 code (a-z, A-Z, 0-9) of length 7 gives 62^7 ≈ 3.5 trillion possible codes — comfortably more than 182.5 billion needed, with huge headroom for collisions/retries (5.8 covers ID generation strategies in depth).
-- Storage: each record is small (short code + long URL + metadata, say ~500 bytes) → 182.5 billion × 500 bytes ≈ ~91 TB raw, ×3 replication ≈ ~273 TB. This is large but very feasible to shard (6.7) across commodity database instances, or even to keep on one large instance with good indexing for a while before sharding becomes necessary.
+- Storage: each record is small (short code + long URL + metadata, say ~500 bytes) → 182.5 billion × 500 bytes ≈ ~91 TB raw, ×3 replication ≈ ~273 TB. This is large but very feasible to shard (6.8) across commodity database instances, or even to keep on one large instance with good indexing for a while before sharding becomes necessary.
 - Traffic: reads (redirects) vastly outnumber writes (shortenings) — likely 100:1 or more — which is what justifies putting a cache (5.10) in front of the redirect path specifically, since that's where nearly all the request volume lives.
 
 **What the numbers drove**: a 7-character base62 code is enough (no need to over-engineer a longer one), the dataset is shardable but not urgently so at this scale, and the read-heavy ratio justifies a cache on the hot redirect path over optimizing the write path.
@@ -71,10 +71,6 @@ Reading the individual estimation topics (latency numbers, traffic, storage, ser
 
 Every one of these examples could be estimated with different assumed inputs (different DAU, different retention, different average payload sizes) and get a different absolute number — that's expected and fine. What should stay stable across reasonable input assumptions is which *design decision* the estimate points toward (shard or not yet, fan-out-on-write or hybrid, CDN-necessary or optional, unified or split data stores). An estimate whose conclusion flips wildly with small input changes is a sign the underlying design decision wasn't actually robust, and deserves a second look rather than just re-running the numbers.
 
-## Numbers to Know
-
-No new figures beyond 4.1-4.4 — this topic is entirely about combining them correctly within a time-boxed exercise.
-
 ## Gotchas
 
 - Estimates that don't change any decision — if the final number doesn't make an otherwise-open design question concrete (shard or not? cache or not? one store or two?), the estimate wasn't worth the time spent on it in an interview.
@@ -97,6 +93,12 @@ Answer: Fan-out-on-write pushes each post into every follower's timeline at writ
 
 The trap: dismissing the celebrity case as a rare edge case not worth designing for, when it's actually a predictable, numerically-identifiable threshold that a real system will hit regularly given enough users.
 
+**Q (High): The interviewer says "let's do some estimation". How long do you spend, and what do you compute?**
+
+Answer: Two to five minutes, and only the numbers that decide something in this design. Before calculating, say which decisions are open: does the data fit on one machine, does the write rate need sharding, how big is the cache, is bandwidth a cost problem? Then compute just those: usually peak read and write QPS, total storage over a few years, and one of cache size or bandwidth. Round aggressively, say each result out loud with the decision it supports ("30K writes per second at peak, so one Postgres primary is not enough; we'll partition"), and move on. If the interviewer wants more detail, they'll ask.
+
+The trap: spending more than about five minutes. Estimation that runs to ten minutes takes time from the deep dives, where the stronger signal comes from.
+
 **Q (Medium): For a video platform, why does storing multiple resolutions of every video matter more to the total storage estimate than it might first appear?**
 
 Answer: Serving viewers well requires multiple resolution/quality variants of each video (commonly 5-6, from low-bandwidth mobile quality up to high resolution), each stored as its own file — so total stored bytes per video is the sum across all variants, not just the original upload. Combined with replication/redundancy multiplying that total again, the effective storage requirement per video can be several times the raw original-upload size alone, which matters enormously at the scale of millions of uploads.
@@ -108,6 +110,12 @@ The trap: estimating video storage using only the original upload's size, missin
 Answer: Message storage is large-volume, append-heavy, and durability-critical — losing a message is a real correctness failure, which calls for a persistent, replicated store optimized for high write throughput of small records. Presence is comparatively tiny in total data size but has an extremely high update rate (every connect/disconnect/heartbeat) and only needs to be roughly, momentarily correct — being wrong about someone's online status for a couple of seconds is a non-issue, unlike losing a message. These very different durability and consistency requirements, revealed by estimating each workload's actual shape, justify architecting them as separate subsystems rather than forcing one store to serve both adequately.
 
 The trap: assuming "it's all part of the same chat feature" implies it should live in the same data store, when the two workloads' numbers reveal fundamentally different requirements.
+
+**Q (Medium): Why round 86,400 to 100,000 and 2.5 to 3? Isn't that sloppy?**
+
+Answer: Estimation is for orders of magnitude. The inputs, like users, actions per user and object sizes, are guesses accurate to within 2x at best, so carrying four significant figures through the arithmetic adds precision the inputs don't have, and costs time and arithmetic errors. Round to one significant figure or a convenient power of ten, say you're rounding, and keep the roundings from all going in the same direction. A result of "about 10,000 writes per second" drives the same decision as 11,574.
+
+The trap: refusing to round, doing long division at the whiteboard. It's slow, error-prone, and signals that you don't know which precision matters.
 
 **Q (Low): Why is "the estimate didn't change any decision" treated as a sign the estimate wasn't worth doing?**
 
@@ -124,4 +132,6 @@ The trap: running an estimate as a box-checking ritual ("I should do some math h
 
 ## Links
 
-- **Builds on:** 4.4
+- **Builds on:** [4.4 Memory and server count](04-memory-and-server-count.md)
+- **Used in:** [11.1 TinyURL](../phase-11-design-problems/01-tinyurl.md)
+- **Next:** [5.1 From one server to millions](../phase-05-building-blocks/01-from-one-server-to-millions.md)

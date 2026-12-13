@@ -35,7 +35,7 @@ This is the *average* — the number actually needed for capacity planning is th
 
 ### Read/write ratio
 
-Most consumer-facing systems are read-heavy: a social feed might see one write (a post) for every 100+ reads (views of that post by others); a URL shortener might see one write (shortening a URL) for every 100-1000+ reads (redirects). This ratio matters because reads and writes often have very different scaling strategies — reads can be served from caches and replicas (5.10, 6.1's read replicas), while writes usually have to go to a primary source of truth. An estimate that doesn't split read and write traffic can't correctly size either path.
+Most consumer-facing systems are read-heavy: a social feed might see one write (a post) for every 100+ reads (views of that post by others); a URL shortener might see one write (shortening a URL) for every 100-1000+ reads (redirects). This ratio matters because reads and writes often have very different scaling strategies — reads can be served from caches and replicas (5.10, 6.7's read replicas), while writes usually have to go to a primary source of truth. An estimate that doesn't split read and write traffic can't correctly size either path.
 
 ```mermaid
 graph LR
@@ -60,6 +60,18 @@ Beyond the normal daily peak, specific events can cause traffic to spike far bey
 ### Requests per user action
 
 A single user-visible action often triggers multiple backend requests, not one. Loading a social media feed might trigger: fetching the feed itself, fetching images for each post, logging an analytics event, checking notification counts, and refreshing an ad. Undercounting this (assuming 1 user action = 1 request) significantly understates real request volume — the "requests per action" multiplier in the base formula exists specifically to capture this.
+
+### Putting it together: which requests reach which tier
+
+The total is only the first number. Split it by where each request is served, because each tier is sized separately. Continuing the example of 20,800 peak RPS:
+
+| Slice | Share | Peak RPS | Served by |
+|---|---|---|---|
+| Static assets (images, scripts) | ~60% | ~12,500 | CDN; almost none reach the origin |
+| API reads | ~35% | ~7,300 | App servers; with a 90% cache hit rate, ~730/s reach the database |
+| API writes | ~5% | ~1,000 | App servers and the database primary |
+
+So a headline of "20K requests per second" turns into about 8,300 per second on the app tier, about 730 reads and 1,000 writes per second on the database. Those last two numbers are the ones that decide whether one primary is enough, and they're far smaller than the headline. Stating the split is also how you show the estimate drove a decision (4.5).
 
 **Check yourself:** Why would assuming "1 user action = 1 request" systematically understate the real request rate a system needs to handle?
 
@@ -91,15 +103,27 @@ The trap: stopping at the average RPS and using it directly for capacity plannin
 
 **Q (High): Why does the read/write ratio matter for an estimate, beyond just getting a correct total traffic number?**
 
-Answer: Reads and writes typically scale through very different mechanisms — reads can be absorbed by caches (5.10) and read replicas (6.1), which can handle very high throughput cheaply; writes usually have to reach a primary source of truth, which is harder to scale horizontally and is often the actual bottleneck even when it's the smaller share of total traffic. An estimate that reports only total RPS, without splitting reads and writes, can't correctly size either path — a system can look adequately provisioned in aggregate while its write path is actually the thing at risk of falling over.
+Answer: Reads and writes typically scale through very different mechanisms — reads can be absorbed by caches (5.10) and read replicas (6.7), which can handle very high throughput cheaply; writes usually have to reach a primary source of truth, which is harder to scale horizontally and is often the actual bottleneck even when it's the smaller share of total traffic. An estimate that reports only total RPS, without splitting reads and writes, can't correctly size either path — a system can look adequately provisioned in aggregate while its write path is actually the thing at risk of falling over.
 
 The trap: sizing infrastructure off total request volume alone, when the read-heavy and write-heavy portions of that volume need entirely different scaling strategies.
+
+**Q (High): A service gets 500 million requests a day. A candidate says that's about 6,000 requests per second at peak. What went wrong, and what's the right figure?**
+
+Answer: 500,000,000 ÷ 86,400 ≈ 5,800 requests per second, but that's the daily *average*, not the peak. Apply a peak factor (2–5x depending on how concentrated usage is), giving roughly 12,000–30,000 requests per second to size for. Other slips worth checking at the same step: dividing by 3,600 (seconds in an hour) instead of 86,400, which inflates the answer 24x; dividing twice, once when converting users to requests and again later; and quoting requests per day next to a server capacity in requests per second without converting. Writing the unit next to every number ("5.8K req/s avg, ×3 peak = ~17K req/s") catches most of these.
+
+The trap: per-day vs per-second slips, including calling the average the peak. Write units on every line so a wrong division is visible as soon as it happens.
 
 **Q (Medium): Why would an estimate that assumes "one user action equals one request" be systematically wrong, and in which direction?**
 
 Answer: It would systematically *undercount* real load. A single visible user action — opening a feed, submitting a form — typically fans out into several backend requests (the primary content fetch, image loads, analytics logging, notification checks). Treating each user action as exactly one request ignores this fan-out, understating actual request volume by whatever that multiplier actually is (often 2-10x depending on the feature), which can lead to under-provisioning relative to real load.
 
 The trap: using a plausible-sounding but ungrounded "requests per action" multiplier (or omitting it entirely) without stating the assumption explicitly, which hides exactly where the estimate could be most wrong.
+
+**Q (Medium): Your ticketing site normally peaks at 3x its average load. A major concert goes on sale at 10:00. How do you estimate that load?**
+
+Answer: Scheduled events break the normal peak factor, so estimate them from the event itself. If 2 million people are expected to try for tickets and most arrive within the first two minutes, that's about 2,000,000 ÷ 120 ≈ 17,000 users per second arriving, each making several requests (page load, seat map, refresh loops), so perhaps 50,000–100,000 requests per second, against a normal peak of a few thousand. Numbers like this change the design: put a virtual waiting room in front that admits users at a rate the backend can serve, serve static parts from the CDN, and make seat holds a fast, atomic operation.
+
+The trap: applying the usual peak factor to a known spike. Flash sales, launches and live events can be 10–100x normal peak, concentrated in minutes, and need their own estimate and usually admission control.
 
 **Q (Low): Why is a single fixed peak factor not appropriate for every product, and what changes it?**
 
@@ -115,5 +139,5 @@ The trap: applying a single memorized peak factor (e.g. "always use 3x") without
 
 ## Links
 
-- **Builds on:** 4.1
-- **Next:** 4.3
+- **Builds on:** [4.1 Numbers to memorize](01-numbers-to-memorize.md)
+- **Next:** [4.3 Storage and bandwidth](03-storage-and-bandwidth.md)

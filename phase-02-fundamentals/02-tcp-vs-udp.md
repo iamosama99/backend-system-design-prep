@@ -108,6 +108,18 @@ Answer: TCP connections consume finite OS resources independent of CPU/memory pr
 
 The trap: diagnosing a connection-exhaustion failure as a capacity problem and adding more servers, when the fix is connection reuse (keep-alive, pooling) — see 2.7.
 
+**Q (Medium): What's the difference between TCP's flow control and its congestion control?**
+
+Answer: Flow control protects the receiver: the receiver advertises a window saying how much unacknowledged data it can buffer, and the sender never exceeds it, so a slow consumer isn't overrun. Congestion control protects the network: the sender keeps its own congestion window, grows it while acknowledgements arrive (slow start, then gradual increase) and cuts it when packets are lost or delayed, so many senders sharing a link don't collapse it. The effective sending rate is the smaller of the two windows. In design terms, congestion control is why a new TCP connection starts slow and why long-distance transfers on a lossy link can be far below the link's bandwidth.
+
+The trap: using the two terms interchangeably. One is about the other end's buffer, the other about the shared network, and they fail in different ways.
+
+**Q (Medium): A service that calls a downstream API opens a new TCP connection per request. At 5,000 requests per second it starts failing with "cannot assign requested address". Why?**
+
+Answer: Ephemeral port exhaustion caused by TIME_WAIT. The side that closes a TCP connection first keeps it in TIME_WAIT for a while (commonly 60 seconds on Linux) so stray packets from the old connection can't be mistaken for a new one. Each of those sockets holds a local port toward the same destination. With roughly 28,000 ephemeral ports by default and 5,000 new connections per second, the client runs out in seconds. The fix is to stop churning connections: HTTP keep-alive and a connection pool, so a handful of long-lived connections carry all the requests. Widening the port range or tuning TIME_WAIT reuse only buys time.
+
+The trap: ignoring connection setup cost at scale. Each new connection costs a handshake round trip and a port held for a minute afterwards, so "one connection per request" works in testing and falls over under real load.
+
 **Q (Low): Does QUIC give up TCP's reliability guarantees to get UDP's speed?**
 
 Answer: No — QUIC rebuilds reliability, ordering, and congestion control on top of UDP at the library/protocol level, rather than relying on the kernel's TCP implementation. It gets to choose how those guarantees work, notably per-stream ordering instead of per-connection ordering, which avoids TCP's head-of-line blocking while still being reliable.
@@ -122,6 +134,5 @@ The trap: assuming "runs over UDP" means "best-effort, unreliable" — QUIC is r
 
 ## Links
 
-- **Builds on:** 2.1
-- **Deeper in:** 2.3 (QUIC and HTTP/3)
-- **Next:** 2.3
+- **Builds on:** [2.1 What happens when you type a URL](01-what-happens-when-you-type-a-url.md)
+- **Next:** [2.3 HTTP versions and TLS](03-http-versions-and-tls.md)

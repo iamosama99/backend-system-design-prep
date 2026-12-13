@@ -105,11 +105,29 @@ Answer: Pilot light keeps only a minimal core (often just the database, kept in 
 
 The trap: picking active-active by default "to be safe" without weighing whether the actual RTO requirement justifies that ongoing cost over a cheaper tier.
 
+**Q (High): Your primary region goes down. Your failover runbook is in a wiki hosted there, your backups are in the same region, and failover is triggered from a deploy tool running there. What's wrong?**
+
+Answer: The recovery plan depends on the thing that failed. Everything needed to recover must survive the disaster it's for: backups copied to another region (and ideally another account, so a compromised account can't delete both); runbooks available offline or hosted elsewhere; the failover controls, DNS changes and deploy pipeline operable from outside the failed region; credentials and break-glass access that don't depend on the region's identity service. Then test it by simulating the region being unreachable, not just by restoring a backup while everything else is up.
+
+The trap: a recovery plan that depends on the failed region. It looks complete in a document and fails at the first step of a real regional outage.
+
 **Q (Medium): Why is an untested backup not actually a guarantee of recoverability?**
 
 Answer: A backup's only value is in the restore succeeding when needed — and a backup process can silently produce corrupted, incomplete, or outdated snapshots without anyone noticing until a real restore is attempted. Regularly testing restores (and timing them, to validate the RTO is actually achievable) is the only way to know the backup strategy works, rather than assuming it does because the backup job reports success.
 
 The trap: treating "we take backups" as equivalent to "we can recover," when the backup job succeeding says nothing about whether the restore process works or how long it actually takes.
+
+**Q (Medium): What is point-in-time recovery, and what does it need?**
+
+Answer: The ability to restore a database to any moment, say 14:32:10, just before someone ran a bad `DELETE`. It needs a periodic full backup (a snapshot) plus a continuous archive of the write-ahead log (or binlog) since that snapshot. To restore, you load the snapshot and replay the log up to the chosen moment. The RPO is how often log segments are shipped off the server (often seconds to a few minutes); the RTO depends on snapshot size and how much log must be replayed, which is why snapshots are taken often enough to keep replay short. Replication doesn't give you this: a replica applies the bad delete within milliseconds.
+
+The trap: relying on nightly snapshots alone. They give an RPO of up to 24 hours, and if the bad change happened at 23:00, the most recent snapshot may already contain it.
+
+**Q (Medium): How do you test failover and disaster recovery without causing the outage you're trying to prevent?**
+
+Answer: Increase scope gradually. Start with restores of backups into an isolated environment on a schedule, checking the data and timing the restore. Then fail over in staging. Then do planned failovers in production during working hours, with people watching and a clear abort step: fail over one database, drain one zone, then a whole region. Chaos engineering tools automate this by injecting faults (killing instances, adding latency, cutting network paths) against a small, controlled share of traffic, with automatic stop conditions tied to the SLO. Each drill records the real RTO and RPO and the problems found, and those feed back into the plan.
+
+The trap: running the first full failover during a real incident. Drills are how you find the hidden dependency or the stale configuration while you still have a working primary to fall back to.
 
 **Q (Low): Why would redundancy across racks within a single availability zone fail to protect against a disaster recovery scenario?**
 
@@ -126,5 +144,5 @@ The trap: assuming "we have redundancy" is a complete answer to a disaster-recov
 
 ## Links
 
-- **Builds on:** 3.2, 3.3
-- **Next:** 3.7
+- **Builds on:** [3.2 Availability](02-availability.md), [3.3 Reliability and durability](03-reliability-and-durability.md)
+- **Next:** [3.7 SLIs, SLOs and SLAs](07-slis-slos-slas.md)

@@ -372,13 +372,13 @@ Grokking's back-of-the-envelope module, with the numbers worth memorizing.
 
 Grokking's building blocks in its order, plus an API gateway and an opening page on why each block exists. Each page explains the concepts it needs and links to the deeper page in phases 6–10.
 
-### ⬜ 5.1 From one server to millions · High
+### ✅ 5.1 From one server to millions · High
 `phase-05-building-blocks/01-from-one-server-to-millions.md`
 - **Covers:** the scaling path (one server, separate database, load balancer, stateless app servers, cache, CDN, read replicas, sharding, queues, multiple regions), the bottleneck that triggers each step, where each building block fits
 - **Traps:** jumping to the final architecture for a small system; adding a component without naming the bottleneck it removes
 - **Builds on:** 3.1, 4.5
 
-### ⬜ 5.2 DNS · Medium
+### ✅ 5.2 DNS · Medium
 `phase-05-building-blocks/02-dns.md`
 - **Covers:** the resolution path (resolver, root, TLD, authoritative), caching and TTLs, record types, GeoDNS and latency-based routing, anycast, health-checked failover
 - **Traps:** expecting fast failover with long TTLs; DNS round robin as load balancing (no health checks, clients cache); forgetting DNS is a dependency that can take everything down
@@ -390,103 +390,103 @@ Grokking's building blocks in its order, plus an API gateway and an opening page
 - **Traps:** sticky sessions by default; the load balancer as a single point of failure; health checks that test dependencies so deeply that one database blip fails every server at once
 - **Builds on:** 2.3, 2.4
 
-### ⬜ 5.4 API gateway · High
+### ✅ 5.4 API gateway · High
 `phase-05-building-blocks/04-api-gateway.md`
 - **Covers:** routing, authentication, rate limiting, request aggregation, protocol translation, backend-for-frontend, gateway vs load balancer vs service mesh
 - **Traps:** business logic in the gateway; the gateway as a bottleneck or single point of failure; confusing the gateway with a load balancer or service mesh
 - **Builds on:** 5.3 · **Deeper in:** 8.4, 9.1
 
-### ⬜ 5.5 Databases: SQL vs NoSQL · High
+### ✅ 5.5 Databases: SQL vs NoSQL · High
 `phase-05-building-blocks/05-sql-vs-nosql.md`
 - **Covers:** what relational databases guarantee, the NoSQL families at a glance, choosing from access patterns and consistency needs, how each scales, using more than one database, an introduction to replication and partitioning
 - **Traps:** "NoSQL because it scales" (Postgres goes far with replicas and sharding); picking a database before knowing the access patterns; choosing NoSQL, then needing joins or multi-row transactions
 - **Builds on:** 2.8, 3.5 · **Deeper in:** 6.1, 6.2, 6.7, 6.8
 
-### ⬜ 5.6 Key-value store · High · also asked as a design question
+### ✅ 5.6 Key-value store · High · also asked as a design question
 `phase-05-building-blocks/06-key-value-store.md`
 - **Covers:** a Dynamo-style design: partitioning with consistent hashing, replication, tunable consistency (N, R, W), sloppy quorums and hinted handoff, versioning with vector clocks, anti-entropy with Merkle trees, gossip membership, an LSM storage engine
 - **Traps:** "R + W > N means strongly consistent"; no plan for conflicting concurrent writes; ignoring what happens to writes while a replica is down
 - **Builds on:** 5.5 · **Deeper in:** 7.1, 7.2, 7.9, 7.10
 
-### ⬜ 5.7 CDN · High
+### ✅ 5.7 CDN · High
 `phase-05-building-blocks/07-cdn.md`
 - **Covers:** push vs pull, cache keys and Cache-Control, invalidation vs versioned URLs, origin shielding, dynamic content acceleration, edge compute, video delivery, egress cost
 - **Traps:** purging the cache on every deploy instead of versioning asset URLs; caching personalized responses, which leaks data between users; forgetting the origin load when the cache is cold
 - **Builds on:** 5.2
 
-### ⬜ 5.8 Unique ID generator · High · also asked as a design question
+### ✅ 5.8 Unique ID generator · High · also asked as a design question
 `phase-05-building-blocks/08-unique-id-generator.md`
 - **Covers:** requirements (unique, sortable, size, throughput), auto-increment, ticket servers and range allocation, UUIDv4, UUIDv7, Snowflake, ULID, clock skew, assigning machine IDs
 - **Traps:** random UUIDs as primary keys (poor index locality); ignoring the clock moving backwards in Snowflake; one central counter as a bottleneck and single point of failure
 - **Deeper in:** 6.3, 7.3
 
-### ⬜ 5.9 Distributed monitoring · Medium
+### ✅ 5.9 Distributed monitoring · Medium
 `phase-05-building-blocks/09-distributed-monitoring.md`
 - **Covers:** metrics, logs and traces; push vs pull collection; time-series storage and downsampling; server-side and client-side errors; the four golden signals; dashboards; monitoring the monitor
 - **Traps:** high-cardinality labels (a user ID as a label) overwhelming the time-series store; monitoring in the same failure domain as the system it watches; averages hiding problems that percentiles show
 - **Deeper in:** 9.5
 
-### ⬜ 5.10 Distributed cache · High · also asked as a design question
+### ✅ 5.10 Distributed cache · High · also asked as a design question
 `phase-05-building-blocks/10-distributed-cache.md`
 - **Covers:** where to cache, cache-aside, read-through, write-through and write-behind, eviction (LRU, LFU, TTL), invalidation and consistency with the database, Redis vs Memcached, partitioning and replication, hot keys, stampedes, cold starts
 - **Traps:** "raise the TTL" to stop a stampede; updating the cache on writes instead of deleting the entry; treating the cache as the source of truth; no plan for a cold cache after a restart
 - **Builds on:** 5.3 · **Deeper in:** 7.1, 10.1, 10.3
 
-### ⬜ 5.11 Message queue · High · also asked as a design question
+### ✅ 5.11 Message queue · High · also asked as a design question
 `phase-05-building-blocks/11-message-queue.md`
 - **Covers:** why go async (decoupling, buffering spikes), point-to-point vs pub-sub, delivery guarantees, acknowledgements and visibility timeouts, retries with backoff, dead-letter queues, ordering, SQS vs RabbitMQ vs Kafka
 - **Traps:** promising exactly-once delivery; consumers that aren't idempotent under at-least-once delivery; a poison message blocking the queue with no dead-letter queue; a queue where the caller needs an answer right away
 - **Deeper in:** 7.6, 8.7
 
-### ⬜ 5.12 Pub-sub and Kafka · High
+### ✅ 5.12 Pub-sub and Kafka · High
 `phase-05-building-blocks/12-pub-sub-and-kafka.md`
 - **Covers:** topics, partitions and offsets; consumer groups; ordering within a partition; choosing the partition key; replication and acks; retention and replay; consumer lag; rebalancing; compacted topics; what Kafka's exactly-once does and doesn't cover
 - **Traps:** expecting ordering across partitions; more consumers in a group than partitions (the extras sit idle); a hot partition key; "Kafka gives exactly-once end to end"
 - **Builds on:** 5.11 · **Deeper in:** 8.8, 8.10
 
-### ⬜ 5.13 Rate limiter · High · also asked as a design question
+### ✅ 5.13 Rate limiter · High · also asked as a design question
 `phase-05-building-blocks/13-rate-limiter.md`
 - **Covers:** where to limit, the algorithms (token bucket, leaky bucket, fixed window, sliding window log, sliding window counter), atomic counters in Redis, limits by user, IP or API key, 429 responses and headers, limits across regions
 - **Traps:** fixed windows letting through double the limit at the boundary; read-then-write races in Redis; no plan for when the limiter's store is down (fail open or closed?)
 - **Builds on:** 5.4, 5.10
 
-### ⬜ 5.14 Blob store · High · also asked as a design question
+### ✅ 5.14 Blob store · High · also asked as a design question
 `phase-05-building-blocks/14-blob-store.md`
 - **Covers:** buckets, keys and metadata; separating metadata from data; multipart upload; presigned URLs; replication vs erasure coding; storage tiers and lifecycle rules; garbage-collecting orphaned parts; serving through a CDN
 - **Traps:** streaming uploads through app servers instead of using presigned URLs; large blobs in the database; leaving orphaned data when uploads fail halfway
 - **Deeper in:** 10.7
 
-### ⬜ 5.15 Distributed search · Medium
+### ✅ 5.15 Distributed search · Medium
 `phase-05-building-blocks/15-distributed-search.md`
 - **Covers:** inverted indexes, tokenizing and analyzers, the indexing pipeline, sharding by document vs by term, scatter-gather queries, BM25 ranking basics, Elasticsearch, keeping the index in sync with the database
 - **Traps:** using the search index as the primary database; writing to the database and the index separately (they drift apart); deep pagination across shards
 - **Builds on:** 5.12 · **Deeper in:** 6.3, 8.9
 
-### ⬜ 5.16 Distributed logging · Low
+### ✅ 5.16 Distributed logging · Low
 `phase-05-building-blocks/16-distributed-logging.md`
 - **Covers:** structured logs, collection agents, a Kafka pipeline, storage and indexing, retention tiers, sampling, correlation IDs, cost
 - **Traps:** logging everything at full volume until the pipeline is the bottleneck; secrets or personal data in logs; logs with no request ID to correlate
 - **Builds on:** 5.9, 5.12
 
-### ⬜ 5.17 Task scheduler · Medium · also asked as a design question
+### ✅ 5.17 Task scheduler · Medium · also asked as a design question
 `phase-05-building-blocks/17-task-scheduler.md`
 - **Covers:** one-off vs recurring jobs, storing schedules, finding due jobs efficiently, leasing jobs to workers, at-least-once execution, retries and backoff, priorities and fairness, heartbeats for long jobs, scaling without firing a job twice
 - **Traps:** two scheduler instances firing the same job; scanning the whole jobs table every second; no heartbeat, so a dead worker's job is lost or a slow one runs twice
 - **Builds on:** 5.11 · **Deeper in:** 7.5, 10.8
 
-### ⬜ 5.18 Sharded counters · Medium
+### ✅ 5.18 Sharded counters · Medium
 `phase-05-building-blocks/18-sharded-counters.md`
 - **Covers:** the hot counter problem, splitting a counter into shards, summing on read vs periodic rollups, choosing the shard count, batching writes, approximate counts, CRDT counters
 - **Traps:** one row updated by millions of writers; exact real-time counts where approximate is fine; reading every shard on every request at high read volume
 - **Builds on:** 5.10 · **Deeper in:** 7.10, 10.3
 
-### ⬜ 5.19 Vector search and RAG · Medium
+### ✅ 5.19 Vector search and RAG · Medium
 `phase-05-building-blocks/19-vector-search-and-rag.md`
 - **Covers:** embeddings, similarity measures, approximate nearest-neighbor indexes (HNSW, IVF), vector databases vs pgvector, hybrid search, the RAG pipeline (chunk, embed, retrieve, rerank, prompt), keeping embeddings fresh, measuring recall
 - **Traps:** exact nearest-neighbor search at scale; chunking without measuring retrieval quality; returning documents the user isn't allowed to see
 - **Builds on:** 5.15
 
-### ⬜ 5.20 LLM inference and serving · Medium
+### ✅ 5.20 LLM inference and serving · Medium
 `phase-05-building-blocks/20-llm-inference-and-serving.md`
 - **Covers:** prefill vs decode, time to first token and tokens per second, continuous batching, KV cache memory, GPU capacity planning, streaming responses, routing between small and large models, prompt caching, token-based quotas, cost per request
 - **Traps:** sizing GPUs by requests per second instead of tokens; ignoring KV cache memory for long contexts; rate limiting by request count when cost is per token

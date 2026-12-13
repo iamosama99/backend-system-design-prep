@@ -56,7 +56,19 @@ Investing in operability, simplicity, and evolvability costs time upfront (bette
 
 ## Numbers to Know
 
-No universal numbers — cost figures are provider- and workload-specific. The useful habit is treating cost as something to actually calculate per design decision (storage tier choice, cross-region replication, egress-heavy architecture) rather than leaving it as an unexamined assumption.
+Rough public-cloud list prices, worth knowing as orders of magnitude rather than exact figures (they vary by provider, region and discount):
+
+| Item | Rough price |
+|---|---|
+| Object storage, standard tier | ~$20–25 per TB per month |
+| Object storage, infrequent-access tier | ~$10–13 per TB per month |
+| Archive tier (retrieval takes hours) | ~$1–4 per TB per month |
+| Block storage (SSD volumes) | ~$80–125 per TB per month |
+| Internet egress | ~$50–90 per TB |
+| Cross-region transfer | ~$20 per TB |
+| Cross-zone transfer within a region | ~$10–20 per TB (often charged in both directions) |
+
+The ratios matter most: archive storage is roughly 10–20x cheaper than standard, and serving a petabyte a month to the internet costs more per month than storing that petabyte. At scale, egress is often the largest line on the bill.
 
 ## Gotchas
 
@@ -86,6 +98,18 @@ Answer: Simplicity isn't about the problem being easy — some problems have rea
 
 The trap: using "the problem is complex" to justify complexity in the solution that actually comes from avoidable design choices, not from the problem itself.
 
+**Q (Medium): Where does egress cost hide in a typical cloud architecture?**
+
+Answer: Anywhere data crosses a billing boundary. The obvious one is serving users from the origin instead of a CDN. Less obvious: cross-zone traffic within a region (a service in zone A calling a database replica in zone B on every request is charged in both directions), cross-region replication of large datasets, logs and metrics shipped to a third-party vendor, a NAT gateway charging per GB for traffic to the cloud's own services, and analytics jobs that read a data lake from another region. At scale these can exceed the compute bill. The fixes are routing to same-zone replicas where possible, a CDN for anything public, compressing and sampling telemetry, and keeping compute in the region where its data lives.
+
+The trap: ignoring egress and storage costs at scale, because the architecture diagram shows compute and the bill turns out to be dominated by data moving between the boxes.
+
+**Q (Medium): A team wants to add a graph database to power one "people you may know" feature. How do you evaluate that?**
+
+Answer: Compare the new technology's lasting cost with what the existing stack can do. The costs: another system to provision, monitor, back up, secure, upgrade and be on call for; another way to model data that has to be kept in sync with the source of truth; and expertise held by a few people. Then ask whether the current stack covers the need: friends-of-friends is a two-hop query that a relational database with the right index, or a nightly batch job that precomputes suggestions, handles well. Adopt the new system when the need is central, recurring and clearly beyond the existing tools, and when the team accepts it as a platform, not a one-off.
+
+The trap: adding a new technology for a single feature. The feature ships quickly, and the operational cost lasts for as long as the system does.
+
 **Q (Low): Why might storing both hot and cold data on the same high-performance storage tier be wasteful, even though it's never incorrect?**
 
 Answer: High-performance storage (fast SSDs, premium tiers) costs significantly more per unit than cold-storage tiers meant for infrequently accessed data, but cold data by definition is read rarely — paying premium-tier prices for data that's barely ever retrieved spends money on performance nobody is using. Moving cold data to a cheaper tier (accepting a higher retrieval latency that's irrelevant for data accessed rarely) cuts storage cost substantially with no real-world impact, since nothing was depending on that data being fast to access in the first place.
@@ -100,4 +124,5 @@ The trap: treating storage tier choice as purely a performance decision, when fo
 
 ## Links
 
-- **Deeper in:** 4.4 (sizing capacity from load), 5.9 (observability)
+- **Deeper in:** [4.4 Memory and server count](../phase-04-estimation/04-memory-and-server-count.md), [5.9 Distributed monitoring](../phase-05-building-blocks/09-distributed-monitoring.md)
+- **Next:** [4.1 Numbers to memorize](../phase-04-estimation/01-numbers-to-memorize.md)

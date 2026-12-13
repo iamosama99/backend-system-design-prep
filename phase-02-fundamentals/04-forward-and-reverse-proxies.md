@@ -64,10 +64,6 @@ In practice: a reverse proxy *can* load-balance, and a load balancer *is* a reve
 
 A reverse proxy adds a hop and, if misconfigured, a bottleneck or single point of failure — a single proxy instance in front of many backends just moves the single-point-of-failure problem from "one server" to "one proxy," unless it's itself deployed redundantly (multiple instances behind a load balancer, or one per service as a sidecar). Centralizing TLS and caching at a proxy layer simplifies backends but makes the proxy layer's correctness and capacity critical — a bug or capacity limit there affects every backend behind it at once.
 
-## Numbers to Know
-
-No specific figures beyond what 2.3's TLS handshake numbers and 5.3's load-balancer numbers already cover — a reverse proxy's cost is mostly those costs, paid once instead of per-backend.
-
 ## Gotchas
 
 - Mixing up reverse proxy, load balancer, and API gateway as if they're interchangeable terms — they overlap mechanically but differ in intent, and naming the wrong one in an interview signals imprecision about what the component is actually for.
@@ -83,6 +79,12 @@ Answer: A forward proxy represents and sits in front of the client — the serve
 
 The trap: defining them only by position ("in front of X") without saying whose identity each one is hiding from the other side — that's the part that actually distinguishes them.
 
+**Q (High): You add one Nginx reverse proxy in front of your three app servers. What new problem have you created, and how do you fix it?**
+
+Answer: A single point of failure. Before, losing one app server cost a third of capacity; now, losing the proxy takes down everything behind it, so the availability of the whole site is capped by one box. Fix it like any other tier: run at least two proxy instances, and give clients a way to reach whichever is healthy, such as a floating virtual IP with keepalived, DNS with health checks, or a managed cloud load balancer in front of the proxies. The proxy's own configuration then has to be identical across instances and deployed together.
+
+The trap: treating a single proxy instance as resilient because "it's just Nginx and it never crashes". Hosts get rebooted, patched and lose their zone; a box every request depends on needs redundancy regardless of how stable the software is.
+
 **Q (Medium): How is a reverse proxy different from a load balancer, if a load balancer is also "in front of" multiple servers?**
 
 Answer: Mechanically, most load balancers *are* reverse proxies — intermediaries between client and backend. The distinction is intent: "load balancer" implies the primary job is distributing load across multiple equivalent backend instances; "reverse proxy" is the broader term for any server-side intermediary, which might route to a single backend, cache responses, or terminate TLS without doing any load distribution at all. A component can be accurately called both.
@@ -94,6 +96,12 @@ The trap: treating the two terms as mutually exclusive, or assuming every revers
 Answer: A shared reverse proxy is a single piece of infrastructure every service depends on — a bottleneck and a blast radius for misconfiguration or capacity limits. A sidecar runs one proxy instance per service instance, so TLS, retries and routing logic are applied uniformly but the failure and capacity domain is per-instance, not shared. This pattern, scaled across a fleet with central configuration, is what a service mesh is.
 
 The trap: assuming a sidecar adds meaningfully more latency than a shared proxy — it's typically a local (same-host or same-pod) hop, far cheaper than a network hop to a centralized proxy tier.
+
+**Q (Medium): Where does a reverse proxy end and an API gateway begin?**
+
+Answer: An API gateway is a reverse proxy specialized for APIs. A reverse proxy forwards requests and handles transport concerns: TLS termination, compression, caching, buffering, routing by host or path. An API gateway adds API-level concerns on top: authenticating the caller, per-client rate limits and quotas, request and response transformation, aggregating several backend calls into one, and API keys and usage analytics. Many gateways are built on reverse-proxy engines (Envoy, Nginx), so the line is about responsibility, not software. In a typical architecture, a load balancer spreads traffic, the gateway applies API policy, and service-level proxies or sidecars handle internal hops.
+
+The trap: mixing up reverse proxy, load balancer and API gateway as interchangeable names. In an interview, say which job each box does; one product can do all three, but the jobs are different.
 
 **Q (Low): Why would a reverse proxy buffer a client's request before forwarding it to a backend?**
 
@@ -109,6 +117,6 @@ The trap: assuming buffering is only about responses — it protects backend cap
 
 ## Links
 
-- **Builds on:** 2.3
-- **Deeper in:** 5.3 (load balancer), 5.4 (API gateway)
-- **Next:** 2.5
+- **Builds on:** [2.3 HTTP versions and TLS](03-http-versions-and-tls.md)
+- **Deeper in:** [5.3 Load balancer](../phase-05-building-blocks/03-load-balancer.md), [5.4 API gateway](../phase-05-building-blocks/04-api-gateway.md)
+- **Next:** [2.5 RPC and abstractions](05-rpc-and-abstractions.md)

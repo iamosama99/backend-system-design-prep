@@ -116,6 +116,12 @@ Answer: HTTP/2 eliminates *application-level* head-of-line blocking — multiple
 
 The trap: saying "HTTP/2 fixed head-of-line blocking" as an unqualified statement — it fixed it at one layer and left it at another.
 
+**Q (High): Which HTTP methods are safe and which are idempotent, and why does that matter in system design?**
+
+Answer: Safe methods (GET, HEAD, OPTIONS) shouldn't change server state. Idempotent methods (the safe ones plus PUT and DELETE) can be repeated with the same effect as doing them once: putting the same value twice, or deleting the same resource twice, leaves the same end state. POST and PATCH are neither by default. This matters because retries are everywhere: clients, proxies, load balancers and service meshes retry on timeouts, and 0-RTT data can be replayed. An idempotent request is safe to retry blindly; a POST that creates an order isn't, which is why payment APIs add an idempotency key (7.6) so a retried POST is recognized and not applied twice.
+
+The trap: assuming idempotent means "returns the same response". A second DELETE may return 404 instead of 204; what's the same is the server's state, not the status code.
+
 **Q (Medium): What's unsafe about using TLS 1.3's 0-RTT for a POST request?**
 
 Answer: 0-RTT data is sent before the handshake confirms freshness with the server, using a resumed session key — which means an attacker who intercepts that first flight can replay it verbatim, and the server has no way to distinguish the replay from the original. For a safe, idempotent request (GET) a replay is harmless. For a non-idempotent request (POST placing an order, transferring funds) a replay can duplicate the side effect.
@@ -127,6 +133,12 @@ The trap: enabling 0-RTT broadly for latency wins without restricting it to safe
 Answer: Usually at a load balancer or CDN edge, to centralize certificate management and offload crypto work from application servers. That choice determines whether traffic onward to the app server is plaintext (fine within a trusted private network, a compliance issue otherwise) and whether the app server needs the real client IP forwarded explicitly via a header, since it otherwise only sees the terminator's address.
 
 The trap: describing an architecture without saying where TLS terminates, leaving "is traffic encrypted between the load balancer and the app server?" unanswered.
+
+**Q (Medium): A mobile user walks from Wi-Fi to cellular mid-download. What happens under HTTP/2 versus HTTP/3?**
+
+Answer: Under HTTP/2 the connection is TCP, identified by the client's IP address and port. When the phone's IP changes, that connection is dead; the client must open a new TCP connection, redo the TLS handshake and restart or resume the download. HTTP/3 runs over QUIC, which identifies a connection by a connection ID rather than by the address pair, so the client keeps the same connection from its new address and the transfer continues after a short path validation. This is connection migration, and it's one of the reasons mobile apps benefit from HTTP/3 more than desktop browsers.
+
+The trap: assuming a load balancer in front of QUIC servers just works. Migration needs routing by connection ID, so packets from the new address reach the same backend; a load balancer that hashes on IP and port sends them elsewhere and the migration fails.
 
 **Q (Low): Why does a browser open several parallel TCP connections under HTTP/1.1 but typically just one under HTTP/2?**
 
@@ -142,6 +154,6 @@ The trap: assuming more connections are always better for parallelism — under 
 
 ## Links
 
-- **Builds on:** 2.2
-- **Deeper in:** 5.3 (load balancer TLS termination), 5.7 (CDN)
-- **Next:** 2.4
+- **Builds on:** [2.2 TCP vs UDP](02-tcp-vs-udp.md)
+- **Deeper in:** [5.3 Load balancer](../phase-05-building-blocks/03-load-balancer.md), [5.7 CDN](../phase-05-building-blocks/07-cdn.md)
+- **Next:** [2.4 Forward and reverse proxies](04-forward-and-reverse-proxies.md)
