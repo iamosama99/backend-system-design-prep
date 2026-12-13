@@ -90,17 +90,17 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 6.1 | [6.1 Data modeling](phase-06-databases/01-data-modeling.md) | High | modeling from access patterns, normalization vs denormalization, relationships in relational, document and wide-column stores, single-table… |
-| [ ] | 6.2 | [6.2 NoSQL families](phase-06-databases/02-nosql-families.md) | Medium | key-value, document, wide-column, graph, time-series and search stores; what each queries well and badly; NewSQL (Spanner, CockroachDB) |
-| [ ] | 6.3 | [6.3 Indexing](phase-06-databases/03-indexing.md) | High | B-tree structure, lookups and range scans, composite indexes and column order, covering indexes, selectivity, the write cost of indexes,… |
-| [ ] | 6.4 | [6.4 Storage engines](phase-06-databases/04-storage-engines.md) | Medium | B-trees vs LSM trees (memtable, SSTables, compaction, Bloom filters), write-ahead logs, read, write and space amplification, row vs column… |
-| [ ] | 6.5 | [6.5 Transactions and isolation levels](phase-06-databases/05-transactions-and-isolation-levels.md) | High | what ACID means precisely, the anomalies (dirty read, non-repeatable read, phantom, lost update, write skew), the isolation levels and how… |
-| [ ] | 6.6 | [6.6 Locking and concurrency control](phase-06-databases/06-locking-and-concurrency-control.md) | High | pessimistic locks (SELECT FOR UPDATE), optimistic concurrency with version columns, MVCC, deadlocks and lock ordering, atomic conditional… |
-| [ ] | 6.7 | [6.7 Replication](phase-06-databases/07-replication.md) | High | single-leader (sync, async, semi-sync), multi-leader, leaderless, replication lag and the anomalies it causes, failover and split brain,… |
-| [ ] | 6.8 | [6.8 Sharding and partitioning](phase-06-databases/08-sharding-and-partitioning.md) | High | range, hash, directory and geographic partitioning; choosing a shard key; hot shards; cross-shard queries and transactions; resharding;… |
-| [ ] | 6.9 | [6.9 Geospatial indexing](phase-06-databases/09-geospatial-indexing.md) | Medium | why separate latitude and longitude indexes fail, geohash (precision, neighbors, edges), quadtrees, S2 and H3, PostGIS and Redis GEO,… |
-| [ ] | 6.10 | [6.10 OLTP vs OLAP](phase-06-databases/10-oltp-vs-olap.md) | Low | transactional vs analytical workloads, column stores, warehouses and lakes, ETL vs ELT, star schemas, keeping analytics off the production… |
-| [ ] | 6.11 | [6.11 Zero-downtime migrations](phase-06-databases/11-zero-downtime-migrations.md) | Low | expand and contract, online schema change tools, batched backfills, moving to a new database (dual writes vs CDC, shadow reads, cutover),… |
+| [x] | 6.1 | [6.1 Data modeling](phase-06-databases/01-data-modeling.md) | High | modeling from access patterns, normalization vs denormalization, relationships in relational, document and wide-column stores, single-table… |
+| [x] | 6.2 | [6.2 NoSQL families](phase-06-databases/02-nosql-families.md) | Medium | key-value, document, wide-column, graph, time-series and search stores; what each queries well and badly; NewSQL (Spanner, CockroachDB) |
+| [x] | 6.3 | [6.3 Indexing](phase-06-databases/03-indexing.md) | High | B-tree structure, lookups and range scans, composite indexes and column order, covering indexes, selectivity, the write cost of indexes,… |
+| [x] | 6.4 | [6.4 Storage engines](phase-06-databases/04-storage-engines.md) | Medium | B-trees vs LSM trees (memtable, SSTables, compaction, Bloom filters), write-ahead logs, read, write and space amplification, row vs column… |
+| [x] | 6.5 | [6.5 Transactions and isolation levels](phase-06-databases/05-transactions-and-isolation-levels.md) | High | what ACID means precisely, the anomalies (dirty read, non-repeatable read, phantom, lost update, write skew), the isolation levels and how… |
+| [x] | 6.6 | [6.6 Locking and concurrency control](phase-06-databases/06-locking-and-concurrency-control.md) | High | pessimistic locks (SELECT FOR UPDATE), optimistic concurrency with version columns, MVCC, deadlocks and lock ordering, atomic conditional… |
+| [x] | 6.7 | [6.7 Replication](phase-06-databases/07-replication.md) | High | single-leader (sync, async, semi-sync), multi-leader, leaderless, replication lag and the anomalies it causes, failover and split brain,… |
+| [x] | 6.8 | [6.8 Sharding and partitioning](phase-06-databases/08-sharding-and-partitioning.md) | High | range, hash, directory and geographic partitioning; choosing a shard key; hot shards; cross-shard queries and transactions; resharding;… |
+| [x] | 6.9 | [6.9 Geospatial indexing](phase-06-databases/09-geospatial-indexing.md) | Medium | why separate latitude and longitude indexes fail, geohash (precision, neighbors, edges), quadtrees, S2 and H3, PostGIS and Redis GEO,… |
+| [x] | 6.10 | [6.10 OLTP vs OLAP](phase-06-databases/10-oltp-vs-olap.md) | Low | transactional vs analytical workloads, column stores, warehouses and lakes, ETL vs ELT, star schemas, keeping analytics off the production… |
+| [x] | 6.11 | [6.11 Zero-downtime migrations](phase-06-databases/11-zero-downtime-migrations.md) | Low | expand and contract, online schema change tools, batched backfills, moving to a new database (dual writes vs CDC, shadow reads, cutover),… |
 
 ## Phase 7: Distributed systems
 

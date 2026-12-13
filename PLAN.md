@@ -498,67 +498,67 @@ Grokking's building blocks in its order, plus an API gateway and an opening page
 
 Deeper than Grokking's database lessons: the follow-ups senior interviews push on.
 
-### ⬜ 6.1 Data modeling · High
+### ✅ 6.1 Data modeling · High
 `phase-06-databases/01-data-modeling.md`
 - **Covers:** modeling from access patterns, normalization vs denormalization, relationships in relational, document and wide-column stores, single-table design, choosing primary keys, time-series data
 - **Traps:** modeling entities without listing the queries; denormalizing without a plan to keep copies in sync; designing Cassandra or DynamoDB tables like SQL tables
 - **Builds on:** 5.5
 
-### ⬜ 6.2 NoSQL families · Medium
+### ✅ 6.2 NoSQL families · Medium
 `phase-06-databases/02-nosql-families.md`
 - **Covers:** key-value, document, wide-column, graph, time-series and search stores; what each queries well and badly; NewSQL (Spanner, CockroachDB)
 - **Traps:** a graph database for a two-hop query SQL handles fine; Cassandra for ad-hoc queries; "document databases have no schema" (the schema moves into code)
 - **Builds on:** 5.5
 
-### ⬜ 6.3 Indexing · High
+### ✅ 6.3 Indexing · High
 `phase-06-databases/03-indexing.md`
 - **Covers:** B-tree structure, lookups and range scans, composite indexes and column order, covering indexes, selectivity, the write cost of indexes, local vs global secondary indexes in sharded databases, reading a query plan
 - **Traps:** indexing every column; the wrong column order in a composite index; a secondary index in a sharded database that turns every query into scatter-gather
 - **Builds on:** 6.1
 
-### ⬜ 6.4 Storage engines · Medium
+### ✅ 6.4 Storage engines · Medium
 `phase-06-databases/04-storage-engines.md`
 - **Covers:** B-trees vs LSM trees (memtable, SSTables, compaction, Bloom filters), write-ahead logs, read, write and space amplification, row vs column storage, which databases use which
 - **Traps:** "LSM trees are always faster" (for writes, yes; reads and compaction cost more); compaction stalls and latency spikes; acknowledging writes before the log is flushed
 - **Builds on:** 6.3
 
-### ⬜ 6.5 Transactions and isolation levels · High
+### ✅ 6.5 Transactions and isolation levels · High
 `phase-06-databases/05-transactions-and-isolation-levels.md`
 - **Covers:** what ACID means precisely, the anomalies (dirty read, non-repeatable read, phantom, lost update, write skew), the isolation levels and how databases implement them, default levels in Postgres and MySQL, choosing a level
 - **Traps:** assuming the default level prevents lost updates or write skew; serializable everywhere regardless of cost; confusing ACID's C with CAP's C
 - **Builds on:** 2.8
 
-### ⬜ 6.6 Locking and concurrency control · High
+### ✅ 6.6 Locking and concurrency control · High
 `phase-06-databases/06-locking-and-concurrency-control.md`
 - **Covers:** pessimistic locks (SELECT FOR UPDATE), optimistic concurrency with version columns, MVCC, deadlocks and lock ordering, atomic conditional updates, choosing by contention level
 - **Traps:** read-modify-write in application code with no lock or condition; optimistic locking under heavy contention, which turns into retry storms; holding a lock across a network call
 - **Builds on:** 6.5
 
-### ⬜ 6.7 Replication · High
+### ✅ 6.7 Replication · High
 `phase-06-databases/07-replication.md`
 - **Covers:** single-leader (sync, async, semi-sync), multi-leader, leaderless, replication lag and the anomalies it causes, failover and split brain, read replicas, change data capture from the log
 - **Traps:** reading from a replica right after a write, so users don't see their own change; async replication plus failover losing acknowledged writes; multi-leader with no conflict plan
 - **Builds on:** 2.8, 3.5
 
-### ⬜ 6.8 Sharding and partitioning · High
+### ✅ 6.8 Sharding and partitioning · High
 `phase-06-databases/08-sharding-and-partitioning.md`
 - **Covers:** range, hash, directory and geographic partitioning; choosing a shard key; hot shards; cross-shard queries and transactions; resharding; vertical partitioning; when not to shard yet
 - **Traps:** sharding before trying indexes, replicas, caching and a bigger machine; a shard key that creates hot spots (timestamps, celebrity IDs); a key that forces frequent cross-shard joins
 - **Builds on:** 5.5, 6.7
 
-### ⬜ 6.9 Geospatial indexing · Medium
+### ✅ 6.9 Geospatial indexing · Medium
 `phase-06-databases/09-geospatial-indexing.md`
 - **Covers:** why separate latitude and longitude indexes fail, geohash (precision, neighbors, edges), quadtrees, S2 and H3, PostGIS and Redis GEO, static places vs moving objects
 - **Traps:** searching only the user's own geohash cell; rebuilding a quadtree constantly for millions of moving drivers; range queries on two separate B-tree indexes
 - **Builds on:** 6.3
 
-### ⬜ 6.10 OLTP vs OLAP · Low
+### ✅ 6.10 OLTP vs OLAP · Low
 `phase-06-databases/10-oltp-vs-olap.md`
 - **Covers:** transactional vs analytical workloads, column stores, warehouses and lakes, ETL vs ELT, star schemas, keeping analytics off the production database
 - **Traps:** analytics queries on the production primary; a row store for aggregations over billions of rows
 - **Builds on:** 6.4
 
-### ⬜ 6.11 Zero-downtime migrations · Low
+### ✅ 6.11 Zero-downtime migrations · Low
 `phase-06-databases/11-zero-downtime-migrations.md`
 - **Covers:** expand and contract, online schema change tools, batched backfills, moving to a new database (dual writes vs CDC, shadow reads, cutover), rollback plans
 - **Traps:** a migration that locks a large table; shipping a schema change and the code that depends on it in one step; a cutover with no way back
