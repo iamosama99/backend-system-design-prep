@@ -106,16 +106,16 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 7.1 | [7.1 Consistent hashing](phase-07-distributed-systems/01-consistent-hashing.md) | High | why hash-mod-N breaks when nodes change, the ring, virtual nodes, adding and removing nodes, replicas on the ring, bounded loads,… |
-| [ ] | 7.2 | [7.2 Quorums](phase-07-distributed-systems/02-quorums.md) | High | N, R and W; why R + W > N overlaps; tuning for reads or writes; sloppy quorums and hinted handoff; read repair; why quorums alone don't… |
-| [ ] | 7.3 | [7.3 Time and ordering](phase-07-distributed-systems/03-time-and-ordering.md) | Medium | why wall clocks can't order events (skew, NTP jumps), monotonic vs wall clocks, Lamport timestamps, vector clocks, hybrid logical clocks,… |
-| [ ] | 7.4 | [7.4 Consensus and leader election](phase-07-distributed-systems/04-consensus-and-leader-election.md) | Medium | what consensus is for, Raft (terms, log replication, majorities), Paxos at a high level, ZooKeeper and etcd, split brain, why clusters have… |
-| [ ] | 7.5 | [7.5 Distributed locks](phase-07-distributed-systems/05-distributed-locks.md) | High | when you need one, Redis locks and how they fail, the Redlock debate, leases, fencing tokens, ZooKeeper and etcd locks, alternatives… |
-| [ ] | 7.6 | [7.6 Idempotency and delivery guarantees](phase-07-distributed-systems/06-idempotency-and-delivery-guarantees.md) | High | at-most-once, at-least-once and "exactly-once" (really effectively-once), idempotency keys, naturally idempotent operations, deduplication… |
-| [ ] | 7.7 | [7.7 Distributed transactions](phase-07-distributed-systems/07-distributed-transactions.md) | High | why cross-service transactions are hard, two-phase commit and its blocking problem, sagas (choreography vs orchestration, compensating… |
-| [ ] | 7.8 | [7.8 Probabilistic data structures](phase-07-distributed-systems/08-probabilistic-data-structures.md) | Medium | Bloom filters (false positives, no false negatives, sizing), Count-Min Sketch, HyperLogLog (about 1% error in 12 KB), when approximate… |
-| [ ] | 7.9 | [7.9 Gossip and failure detection](phase-07-distributed-systems/09-gossip-and-failure-detection.md) | Low | heartbeats and timeouts, phi accrual detectors, gossip-based membership, SWIM, convergence time, false positives |
-| [ ] | 7.10 | [7.10 Conflict resolution and repair](phase-07-distributed-systems/10-conflict-resolution-and-repair.md) | Low | concurrent writes in multi-leader and leaderless systems, last-write-wins and lost data, keeping siblings with vector clocks,… |
+| [x] | 7.1 | [7.1 Consistent hashing](phase-07-distributed-systems/01-consistent-hashing.md) | High | why hash-mod-N breaks when nodes change, the ring, virtual nodes, adding and removing nodes, replicas on the ring, bounded loads,… |
+| [x] | 7.2 | [7.2 Quorums](phase-07-distributed-systems/02-quorums.md) | High | N, R and W; why R + W > N overlaps; tuning for reads or writes; sloppy quorums and hinted handoff; read repair; why quorums alone don't… |
+| [x] | 7.3 | [7.3 Time and ordering](phase-07-distributed-systems/03-time-and-ordering.md) | Medium | why wall clocks can't order events (skew, NTP jumps), monotonic vs wall clocks, Lamport timestamps, vector clocks, hybrid logical clocks,… |
+| [x] | 7.4 | [7.4 Consensus and leader election](phase-07-distributed-systems/04-consensus-and-leader-election.md) | Medium | what consensus is for, Raft (terms, log replication, majorities), Paxos at a high level, ZooKeeper and etcd, split brain, why clusters have… |
+| [x] | 7.5 | [7.5 Distributed locks](phase-07-distributed-systems/05-distributed-locks.md) | High | when you need one, Redis locks and how they fail, the Redlock debate, leases, fencing tokens, ZooKeeper and etcd locks, alternatives… |
+| [x] | 7.6 | [7.6 Idempotency and delivery guarantees](phase-07-distributed-systems/06-idempotency-and-delivery-guarantees.md) | High | at-most-once, at-least-once and "exactly-once" (really effectively-once), idempotency keys, naturally idempotent operations, deduplication… |
+| [x] | 7.7 | [7.7 Distributed transactions](phase-07-distributed-systems/07-distributed-transactions.md) | High | why cross-service transactions are hard, two-phase commit and its blocking problem, sagas (choreography vs orchestration, compensating… |
+| [x] | 7.8 | [7.8 Probabilistic data structures](phase-07-distributed-systems/08-probabilistic-data-structures.md) | Medium | Bloom filters (false positives, no false negatives, sizing), Count-Min Sketch, HyperLogLog (about 1% error in 12 KB), when approximate… |
+| [x] | 7.9 | [7.9 Gossip and failure detection](phase-07-distributed-systems/09-gossip-and-failure-detection.md) | Low | heartbeats and timeouts, phi accrual detectors, gossip-based membership, SWIM, convergence time, false positives |
+| [x] | 7.10 | [7.10 Conflict resolution and repair](phase-07-distributed-systems/10-conflict-resolution-and-repair.md) | Low | concurrent writes in multi-leader and leaderless systems, last-write-wins and lost data, keeping siblings with vector clocks,… |
 
 ## Phase 8: APIs and architecture
 

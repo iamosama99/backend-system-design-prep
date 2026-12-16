@@ -570,61 +570,61 @@ Deeper than Grokking's database lessons: the follow-ups senior interviews push o
 
 The ideas behind the building blocks, at the depth follow-up questions reach.
 
-### ⬜ 7.1 Consistent hashing · High
+### ✅ 7.1 Consistent hashing · High
 `phase-07-distributed-systems/01-consistent-hashing.md`
 - **Covers:** why hash-mod-N breaks when nodes change, the ring, virtual nodes, adding and removing nodes, replicas on the ring, bounded loads, rendezvous and jump hashing
 - **Traps:** no virtual nodes, so load and rebalancing are uneven; assuming it fixes hot keys (one key still lands on one node); saying "only 1/N of keys move" without saying where
 - **Builds on:** 6.8
 
-### ⬜ 7.2 Quorums · High
+### ✅ 7.2 Quorums · High
 `phase-07-distributed-systems/02-quorums.md`
 - **Covers:** N, R and W; why R + W > N overlaps; tuning for reads or writes; sloppy quorums and hinted handoff; read repair; why quorums alone don't give linearizability
 - **Traps:** "R + W > N means strongly consistent"; W = 1 for data that must not be lost; forgetting that sloppy quorums may not overlap
 - **Builds on:** 6.7
 
-### ⬜ 7.3 Time and ordering · Medium
+### ✅ 7.3 Time and ordering · Medium
 `phase-07-distributed-systems/03-time-and-ordering.md`
 - **Covers:** why wall clocks can't order events (skew, NTP jumps), monotonic vs wall clocks, Lamport timestamps, vector clocks, hybrid logical clocks, Spanner's TrueTime
 - **Traps:** ordering events from different machines by timestamp; last-write-wins with skewed clocks silently dropping writes; measuring durations with the wall clock
 - **Builds on:** 2.9
 
-### ⬜ 7.4 Consensus and leader election · Medium
+### ✅ 7.4 Consensus and leader election · Medium
 `phase-07-distributed-systems/04-consensus-and-leader-election.md`
 - **Covers:** what consensus is for, Raft (terms, log replication, majorities), Paxos at a high level, ZooKeeper and etcd, split brain, why clusters have 2f + 1 nodes, the cost of consensus
 - **Traps:** leader election on a heartbeat alone, with no fencing, so two leaders act at once; an even number of nodes; consensus on the hot data path when it's only needed for metadata
 - **Builds on:** 6.7, 7.3
 
-### ⬜ 7.5 Distributed locks · High
+### ✅ 7.5 Distributed locks · High
 `phase-07-distributed-systems/05-distributed-locks.md`
 - **Covers:** when you need one, Redis locks and how they fail, the Redlock debate, leases, fencing tokens, ZooKeeper and etcd locks, alternatives (conditional writes, idempotency, one writer per partition)
 - **Traps:** a lock with expiry but no fencing token (a paused process wakes up still believing it holds the lock); relying on a Redis lock for correctness rather than efficiency; reaching for a lock where a conditional write is enough
 - **Builds on:** 6.6, 7.4
 
-### ⬜ 7.6 Idempotency and delivery guarantees · High
+### ✅ 7.6 Idempotency and delivery guarantees · High
 `phase-07-distributed-systems/06-idempotency-and-delivery-guarantees.md`
 - **Covers:** at-most-once, at-least-once and "exactly-once" (really effectively-once), idempotency keys, naturally idempotent operations, deduplication windows, idempotent consumers
 - **Traps:** promising exactly-once delivery; recording the idempotency key after doing the work, so a crash in between causes a duplicate; storing the key but not the original response
 - **Builds on:** 2.5, 5.11
 
-### ⬜ 7.7 Distributed transactions · High
+### ✅ 7.7 Distributed transactions · High
 `phase-07-distributed-systems/07-distributed-transactions.md`
 - **Covers:** why cross-service transactions are hard, two-phase commit and its blocking problem, sagas (choreography vs orchestration, compensating actions), try-confirm-cancel, choosing between them
 - **Traps:** two-phase commit across services owned by different teams; compensations that can themselves fail and aren't retried; ignoring the in-between states users can see
 - **Builds on:** 6.5, 7.6
 
-### ⬜ 7.8 Probabilistic data structures · Medium
+### ✅ 7.8 Probabilistic data structures · Medium
 `phase-07-distributed-systems/08-probabilistic-data-structures.md`
 - **Covers:** Bloom filters (false positives, no false negatives, sizing), Count-Min Sketch, HyperLogLog (about 1% error in 12 KB), when approximate answers are fine, where each shows up
 - **Traps:** a Bloom filter where false positives are unacceptable and there's no fallback check; needing deletes from a standard Bloom filter; exact distinct counts over billions of events
 - **Builds on:** 6.4
 
-### ⬜ 7.9 Gossip and failure detection · Low
+### ✅ 7.9 Gossip and failure detection · Low
 `phase-07-distributed-systems/09-gossip-and-failure-detection.md`
 - **Covers:** heartbeats and timeouts, phi accrual detectors, gossip-based membership, SWIM, convergence time, false positives
 - **Traps:** a fixed timeout that flaps under load; all-to-all heartbeats; declaring nodes dead too quickly and triggering expensive rebalancing
 - **Builds on:** 2.9
 
-### ⬜ 7.10 Conflict resolution and repair · Low
+### ✅ 7.10 Conflict resolution and repair · Low
 `phase-07-distributed-systems/10-conflict-resolution-and-repair.md`
 - **Covers:** concurrent writes in multi-leader and leaderless systems, last-write-wins and lost data, keeping siblings with vector clocks, application-level merges, CRDTs, Merkle-tree anti-entropy, read repair
 - **Traps:** last-write-wins for data where losing a write matters; assuming CRDTs merge the way users meant; no anti-entropy, so replicas drift forever
