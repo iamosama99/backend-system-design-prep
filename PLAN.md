@@ -636,61 +636,61 @@ The ideas behind the building blocks, at the depth follow-up questions reach.
 
 How services talk to each other, and how they cope when others fail.
 
-### ⬜ 8.1 REST API design · High
+### ✅ 8.1 REST API design · High
 `phase-08-apis-and-architecture/01-rest-api-design.md`
 - **Covers:** resources and URLs, methods and status codes, idempotency keys for POST, offset vs cursor pagination, filtering and sorting, versioning, error formats, long-running operations (202 and a status URL), evolving an API without breaking clients
 - **Traps:** offset pagination over large or changing data; retried POSTs creating duplicates; breaking changes with no versioning
 - **Builds on:** 2.3, 7.6
 
-### ⬜ 8.2 REST vs gRPC vs GraphQL · High
+### ✅ 8.2 REST vs gRPC vs GraphQL · High
 `phase-08-apis-and-architecture/02-rest-vs-grpc-vs-graphql.md`
 - **Covers:** strengths of each, gRPC for internal calls and streaming, GraphQL's N+1 problem and batching, caching differences, choosing per boundary (public API, internal services, mobile backend)
 - **Traps:** GraphQL with no depth or cost limits, so one query can overload the backend; gRPC straight from browsers; "GraphQL is faster" (it moves work to the server)
 - **Builds on:** 2.6, 8.1
 
-### ⬜ 8.3 Real-time communication · High
+### ✅ 8.3 Real-time communication · High
 `phase-08-apis-and-architecture/03-real-time-communication.md`
 - **Covers:** short polling, long polling, SSE, WebSockets and webhooks from the server's side; what persistent connections cost; scaling WebSockets; webhook retries, signatures and idempotency
 - **Traps:** WebSockets for one-way updates where SSE is simpler; connection state in app servers with no plan for reconnects; webhooks without signature checks or retries
 - **Builds on:** 2.3, 5.12 · **Deeper in:** 10.6
 
-### ⬜ 8.4 Monolith vs microservices · High
+### ✅ 8.4 Monolith vs microservices · High
 `phase-08-apis-and-architecture/04-monolith-vs-microservices.md`
 - **Covers:** modular monoliths, what microservices give and cost, finding service boundaries, a database per service, the distributed monolith, Conway's law, when to split
 - **Traps:** microservices for a small team or an early product; services sharing one database; long chains of synchronous calls (latency adds up, availability multiplies down)
 - **Builds on:** 5.4
 
-### ⬜ 8.5 Service discovery and service mesh · Low
+### ✅ 8.5 Service discovery and service mesh · Low
 `phase-08-apis-and-architecture/05-service-discovery-and-mesh.md`
 - **Covers:** client-side vs server-side discovery, registries (Consul, etcd, Kubernetes DNS), service meshes (sidecars, mTLS, retries, traffic splitting) and what they cost
 - **Traps:** hard-coded hosts; retries configured in both the mesh and the app, multiplying load; a mesh for a handful of services
 - **Builds on:** 5.3, 8.4
 
-### ⬜ 8.6 Resilience patterns · High
+### ✅ 8.6 Resilience patterns · High
 `phase-08-apis-and-architecture/06-resilience-patterns.md`
 - **Covers:** timeouts and deadline propagation, retries with exponential backoff and jitter, retry budgets, circuit breakers, bulkheads, fallbacks and graceful degradation, hedged requests, cascading failures
 - **Traps:** retries at every layer (three layers of three attempts is 27 calls); retries without jitter, which arrive in synchronized waves; no timeout, or one longer than the caller's
 - **Builds on:** 2.9, 3.4
 
-### ⬜ 8.7 Backpressure and load shedding · Medium
+### ✅ 8.7 Backpressure and load shedding · Medium
 `phase-08-apis-and-architecture/07-backpressure-and-load-shedding.md`
 - **Covers:** what happens when work arrives faster than it's served, bounded queues, signalling backpressure (429, 503, Retry-After), shedding by priority, admission control, autoscaling lag, serving stale data or turning features off
 - **Traps:** unbounded queues ("we'll catch up"); autoscaling as the only plan for spikes; shedding load at random instead of by priority
 - **Builds on:** 5.11, 8.6
 
-### ⬜ 8.8 Event-driven architecture · Medium
+### ✅ 8.8 Event-driven architecture · Medium
 `phase-08-apis-and-architecture/08-event-driven-architecture.md`
 - **Covers:** events vs commands, choreography vs orchestration, event sourcing (append-only log, snapshots, rebuilding state), CQRS, eventually consistent read models, evolving event schemas
 - **Traps:** event sourcing for simple CRUD; no plan for changing event schemas; users seeing stale read models with no handling in the product
 - **Builds on:** 5.12
 
-### ⬜ 8.9 Outbox and change data capture · Medium
+### ✅ 8.9 Outbox and change data capture · Medium
 `phase-08-apis-and-architecture/09-outbox-and-cdc.md`
 - **Covers:** the dual-write problem, the transactional outbox, CDC from the database log (Debezium), ordering and duplicates, uses (search sync, cache invalidation, analytics)
 - **Traps:** writing to the database and publishing to Kafka as two steps and hoping both succeed; publishing before the transaction commits; consumers that can't handle redelivery
 - **Builds on:** 6.7, 8.8
 
-### ⬜ 8.10 Batch and stream processing · Medium
+### ✅ 8.10 Batch and stream processing · Medium
 `phase-08-apis-and-architecture/10-batch-and-stream-processing.md`
 - **Covers:** batch (MapReduce, Spark) vs stream (Flink, Kafka Streams), event time vs processing time, windows, watermarks and late events, state and checkpoints, exactly-once in stream processors, Lambda vs Kappa
 - **Traps:** windowing by processing time when events arrive late; ignoring late data; claiming end-to-end exactly-once without idempotent sinks

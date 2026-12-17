@@ -121,16 +121,16 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 8.1 | [8.1 REST API design](phase-08-apis-and-architecture/01-rest-api-design.md) | High | resources and URLs, methods and status codes, idempotency keys for POST, offset vs cursor pagination, filtering and sorting, versioning,… |
-| [ ] | 8.2 | [8.2 REST vs gRPC vs GraphQL](phase-08-apis-and-architecture/02-rest-vs-grpc-vs-graphql.md) | High | strengths of each, gRPC for internal calls and streaming, GraphQL's N+1 problem and batching, caching differences, choosing per boundary… |
-| [ ] | 8.3 | [8.3 Real-time communication](phase-08-apis-and-architecture/03-real-time-communication.md) | High | short polling, long polling, SSE, WebSockets and webhooks from the server's side; what persistent connections cost; scaling WebSockets;… |
-| [ ] | 8.4 | [8.4 Monolith vs microservices](phase-08-apis-and-architecture/04-monolith-vs-microservices.md) | High | modular monoliths, what microservices give and cost, finding service boundaries, a database per service, the distributed monolith, Conway's… |
-| [ ] | 8.5 | [8.5 Service discovery and service mesh](phase-08-apis-and-architecture/05-service-discovery-and-mesh.md) | Low | client-side vs server-side discovery, registries (Consul, etcd, Kubernetes DNS), service meshes (sidecars, mTLS, retries, traffic… |
-| [ ] | 8.6 | [8.6 Resilience patterns](phase-08-apis-and-architecture/06-resilience-patterns.md) | High | timeouts and deadline propagation, retries with exponential backoff and jitter, retry budgets, circuit breakers, bulkheads, fallbacks and… |
-| [ ] | 8.7 | [8.7 Backpressure and load shedding](phase-08-apis-and-architecture/07-backpressure-and-load-shedding.md) | Medium | what happens when work arrives faster than it's served, bounded queues, signalling backpressure (429, 503, Retry-After), shedding by… |
-| [ ] | 8.8 | [8.8 Event-driven architecture](phase-08-apis-and-architecture/08-event-driven-architecture.md) | Medium | events vs commands, choreography vs orchestration, event sourcing (append-only log, snapshots, rebuilding state), CQRS, eventually… |
-| [ ] | 8.9 | [8.9 Outbox and change data capture](phase-08-apis-and-architecture/09-outbox-and-cdc.md) | Medium | the dual-write problem, the transactional outbox, CDC from the database log (Debezium), ordering and duplicates, uses (search sync, cache… |
-| [ ] | 8.10 | [8.10 Batch and stream processing](phase-08-apis-and-architecture/10-batch-and-stream-processing.md) | Medium | batch (MapReduce, Spark) vs stream (Flink, Kafka Streams), event time vs processing time, windows, watermarks and late events, state and… |
+| [x] | 8.1 | [8.1 REST API design](phase-08-apis-and-architecture/01-rest-api-design.md) | High | resources and URLs, methods and status codes, idempotency keys for POST, offset vs cursor pagination, filtering and sorting, versioning,… |
+| [x] | 8.2 | [8.2 REST vs gRPC vs GraphQL](phase-08-apis-and-architecture/02-rest-vs-grpc-vs-graphql.md) | High | strengths of each, gRPC for internal calls and streaming, GraphQL's N+1 problem and batching, caching differences, choosing per boundary… |
+| [x] | 8.3 | [8.3 Real-time communication](phase-08-apis-and-architecture/03-real-time-communication.md) | High | short polling, long polling, SSE, WebSockets and webhooks from the server's side; what persistent connections cost; scaling WebSockets;… |
+| [x] | 8.4 | [8.4 Monolith vs microservices](phase-08-apis-and-architecture/04-monolith-vs-microservices.md) | High | modular monoliths, what microservices give and cost, finding service boundaries, a database per service, the distributed monolith, Conway's… |
+| [x] | 8.5 | [8.5 Service discovery and service mesh](phase-08-apis-and-architecture/05-service-discovery-and-mesh.md) | Low | client-side vs server-side discovery, registries (Consul, etcd, Kubernetes DNS), service meshes (sidecars, mTLS, retries, traffic… |
+| [x] | 8.6 | [8.6 Resilience patterns](phase-08-apis-and-architecture/06-resilience-patterns.md) | High | timeouts and deadline propagation, retries with exponential backoff and jitter, retry budgets, circuit breakers, bulkheads, fallbacks and… |
+| [x] | 8.7 | [8.7 Backpressure and load shedding](phase-08-apis-and-architecture/07-backpressure-and-load-shedding.md) | Medium | what happens when work arrives faster than it's served, bounded queues, signalling backpressure (429, 503, Retry-After), shedding by… |
+| [x] | 8.8 | [8.8 Event-driven architecture](phase-08-apis-and-architecture/08-event-driven-architecture.md) | Medium | events vs commands, choreography vs orchestration, event sourcing (append-only log, snapshots, rebuilding state), CQRS, eventually… |
+| [x] | 8.9 | [8.9 Outbox and change data capture](phase-08-apis-and-architecture/09-outbox-and-cdc.md) | Medium | the dual-write problem, the transactional outbox, CDC from the database log (Debezium), ordering and duplicates, uses (search sync, cache… |
+| [x] | 8.10 | [8.10 Batch and stream processing](phase-08-apis-and-architecture/10-batch-and-stream-processing.md) | Medium | batch (MapReduce, Spark) vs stream (Flink, Kafka Streams), event time vs processing time, windows, watermarks and late events, state and… |
 
 ## Phase 9: Security and operations
 
