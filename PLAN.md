@@ -702,49 +702,49 @@ How services talk to each other, and how they cope when others fail.
 
 Keeping the system safe, observable and deployable.
 
-### ⬜ 9.1 Authentication · High
+### ✅ 9.1 Authentication · High
 `phase-09-security-and-operations/01-authentication.md`
 - **Covers:** sessions vs tokens, JWTs (signing, expiry, refresh tokens, revocation), OAuth 2.0 (authorization code with PKCE, client credentials), OpenID Connect, single sign-on, service-to-service auth, password hashing, MFA
 - **Traps:** long-lived JWTs with no way to revoke them; using OAuth alone as login (it's authorization; OIDC adds identity); hashing passwords with a fast hash like SHA-256
 - **Builds on:** 8.1
 
-### ⬜ 9.2 Authorization · Medium
+### ✅ 9.2 Authorization · Medium
 `phase-09-security-and-operations/02-authorization.md`
 - **Covers:** role-based, attribute-based and relationship-based access (Zanzibar), where checks run, policy engines, tenant isolation, least privilege, object-level checks
 - **Traps:** checking permissions only at the gateway; trusting IDs from the request without an object-level check; role explosion
 - **Builds on:** 9.1
 
-### ⬜ 9.3 Encryption and secrets · Medium
+### ✅ 9.3 Encryption and secrets · Medium
 `phase-09-security-and-operations/03-encryption-and-secrets.md`
 - **Covers:** TLS everywhere including internal traffic, mTLS, encryption at rest, envelope encryption with a KMS, key rotation, secrets managers, hashing vs encryption, tokenizing card data, end-to-end encryption basics
 - **Traps:** secrets committed to git; rotating keys with no way to read data encrypted under old ones; data encrypted at rest but logged in plain text
 - **Builds on:** 2.3
 
-### ⬜ 9.4 Protecting against abuse · Medium
+### ✅ 9.4 Protecting against abuse · Medium
 `phase-09-security-and-operations/04-protecting-against-abuse.md`
 - **Covers:** DDoS at the network and application layers, WAFs and CDN shielding, quotas, bot detection, injection, SSRF, request size limits, credential stuffing, spam and fake accounts
 - **Traps:** rate limiting only by IP; no limits on request size or query cost; fetching user-supplied URLs (webhooks, image imports) that can reach internal endpoints
 - **Builds on:** 5.7, 5.13
 
-### ⬜ 9.5 Tracing and alerting · Medium
+### ✅ 9.5 Tracing and alerting · Medium
 `phase-09-security-and-operations/05-tracing-and-alerting.md`
 - **Covers:** distributed tracing (trace and span IDs, context propagation, head vs tail sampling), OpenTelemetry, logs carrying trace IDs, alerting on symptoms, SLO burn-rate alerts, alert fatigue, on-call, runbooks, postmortems
 - **Traps:** alerting on CPU instead of what users feel; tracing every request at scale, or sampling up front and missing the rare errors; pages with no runbook
 - **Builds on:** 3.7, 5.9
 
-### ⬜ 9.6 Deployment strategies · Medium
+### ✅ 9.6 Deployment strategies · Medium
 `phase-09-security-and-operations/06-deployment-strategies.md`
 - **Covers:** rolling, blue-green and canary deploys, metric-based promotion, feature flags, dark launches and shadow traffic, schema changes alongside deploys, rollback vs roll forward
 - **Traps:** blue-green where the new version migrates the shared database in a way the old one can't read; canaries with no automated comparison; flags that are never removed
 - **Builds on:** 5.3, 6.11
 
-### ⬜ 9.7 Multi-region architecture · Medium
+### ✅ 9.7 Multi-region architecture · Medium
 `phase-09-security-and-operations/07-multi-region-architecture.md`
 - **Covers:** why go multi-region (latency, disaster recovery, data residency), active-passive vs active-active, cross-region replication and conflicts, routing users, a home region per user, cell-based architecture
 - **Traps:** active-active writes with no conflict strategy; a "global" service that actually lives in one region; synchronous cross-region replication without counting the round trip on every write
 - **Builds on:** 3.6, 5.2, 6.7
 
-### ⬜ 9.8 Containers, serverless and autoscaling · Low
+### ✅ 9.8 Containers, serverless and autoscaling · Low
 `phase-09-security-and-operations/08-containers-serverless-autoscaling.md`
 - **Covers:** containers vs VMs, Kubernetes basics (pods, deployments, services, autoscalers), choosing scaling signals (CPU, queue depth, custom metrics), scale-up lag, serverless (cold starts, concurrency limits, cost model)
 - **Traps:** scaling an I/O-bound service on CPU; scaling app servers until the database falls over; serverless for steady heavy traffic or latency-critical paths

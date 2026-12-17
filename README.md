@@ -136,14 +136,14 @@ Short on time? Do every High topic first, then the revision pages (phase 13).
 
 | | # | Topic | Priority | Summary |
 |---|---|---|---|---|
-| [ ] | 9.1 | [9.1 Authentication](phase-09-security-and-operations/01-authentication.md) | High | sessions vs tokens, JWTs (signing, expiry, refresh tokens, revocation), OAuth 2.0 (authorization code with PKCE, client credentials),… |
-| [ ] | 9.2 | [9.2 Authorization](phase-09-security-and-operations/02-authorization.md) | Medium | role-based, attribute-based and relationship-based access (Zanzibar), where checks run, policy engines, tenant isolation, least privilege,… |
-| [ ] | 9.3 | [9.3 Encryption and secrets](phase-09-security-and-operations/03-encryption-and-secrets.md) | Medium | TLS everywhere including internal traffic, mTLS, encryption at rest, envelope encryption with a KMS, key rotation, secrets managers,… |
-| [ ] | 9.4 | [9.4 Protecting against abuse](phase-09-security-and-operations/04-protecting-against-abuse.md) | Medium | DDoS at the network and application layers, WAFs and CDN shielding, quotas, bot detection, injection, SSRF, request size limits, credential… |
-| [ ] | 9.5 | [9.5 Tracing and alerting](phase-09-security-and-operations/05-tracing-and-alerting.md) | Medium | distributed tracing (trace and span IDs, context propagation, head vs tail sampling), OpenTelemetry, logs carrying trace IDs, alerting on… |
-| [ ] | 9.6 | [9.6 Deployment strategies](phase-09-security-and-operations/06-deployment-strategies.md) | Medium | rolling, blue-green and canary deploys, metric-based promotion, feature flags, dark launches and shadow traffic, schema changes alongside… |
-| [ ] | 9.7 | [9.7 Multi-region architecture](phase-09-security-and-operations/07-multi-region-architecture.md) | Medium | why go multi-region (latency, disaster recovery, data residency), active-passive vs active-active, cross-region replication and conflicts,… |
-| [ ] | 9.8 | [9.8 Containers, serverless and autoscaling](phase-09-security-and-operations/08-containers-serverless-autoscaling.md) | Low | containers vs VMs, Kubernetes basics (pods, deployments, services, autoscalers), choosing scaling signals (CPU, queue depth, custom… |
+| [x] | 9.1 | [9.1 Authentication](phase-09-security-and-operations/01-authentication.md) | High | sessions vs tokens, JWTs (signing, expiry, refresh tokens, revocation), OAuth 2.0 (authorization code with PKCE, client credentials),… |
+| [x] | 9.2 | [9.2 Authorization](phase-09-security-and-operations/02-authorization.md) | Medium | role-based, attribute-based and relationship-based access (Zanzibar), where checks run, policy engines, tenant isolation, least privilege,… |
+| [x] | 9.3 | [9.3 Encryption and secrets](phase-09-security-and-operations/03-encryption-and-secrets.md) | Medium | TLS everywhere including internal traffic, mTLS, encryption at rest, envelope encryption with a KMS, key rotation, secrets managers,… |
+| [x] | 9.4 | [9.4 Protecting against abuse](phase-09-security-and-operations/04-protecting-against-abuse.md) | Medium | DDoS at the network and application layers, WAFs and CDN shielding, quotas, bot detection, injection, SSRF, request size limits, credential… |
+| [x] | 9.5 | [9.5 Tracing and alerting](phase-09-security-and-operations/05-tracing-and-alerting.md) | Medium | distributed tracing (trace and span IDs, context propagation, head vs tail sampling), OpenTelemetry, logs carrying trace IDs, alerting on… |
+| [x] | 9.6 | [9.6 Deployment strategies](phase-09-security-and-operations/06-deployment-strategies.md) | Medium | rolling, blue-green and canary deploys, metric-based promotion, feature flags, dark launches and shadow traffic, schema changes alongside… |
+| [x] | 9.7 | [9.7 Multi-region architecture](phase-09-security-and-operations/07-multi-region-architecture.md) | Medium | why go multi-region (latency, disaster recovery, data residency), active-passive vs active-active, cross-region replication and conflicts,… |
+| [x] | 9.8 | [9.8 Containers, serverless and autoscaling](phase-09-security-and-operations/08-containers-serverless-autoscaling.md) | Low | containers vs VMs, Kubernetes basics (pods, deployments, services, autoscalers), choosing scaling signals (CPU, queue depth, custom… |
 
 ## Phase 10: Scaling patterns
 
