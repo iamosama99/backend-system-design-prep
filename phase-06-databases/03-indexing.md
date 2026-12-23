@@ -45,7 +45,7 @@ graph TD
   I1 --> L2["Leaf: 100..199"]
   I2 --> L5["Leaf: 500..599"]
   L1 -. next leaf .-> L2
-  L2 -. ... .-> L5
+  L2 -. more leaves .-> L5
 ```
 
 **Lookups:** walk from the root, choosing the child whose range contains the key, down to the leaf. O(log n) pages, and in practice three or four.

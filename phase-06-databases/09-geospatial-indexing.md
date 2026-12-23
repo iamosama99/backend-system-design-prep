@@ -57,7 +57,7 @@ The result is a string like `gcpvj0` for a point in central London. Each extra c
 
 ```mermaid
 graph TD
-  subgraph Search the 3x3 block, not one cell
+  subgraph NB["Search the 3x3 block, not one cell"]
     A[NW] --- B[N] --- C[NE]
     D[W] --- E[User's cell] --- F[E]
     G[SW] --- H[S] --- I[SE]

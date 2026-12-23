@@ -80,7 +80,7 @@ At 15 seconds into a minute, with 40 requests so far this minute and 80 last min
 
 ```mermaid
 graph LR
-  subgraph Fixed window, limit 100/min
+  subgraph FW["Fixed window, limit 100/min"]
     W1["12:00 window: 100 requests in last second"] --> W2["12:01 window: 100 requests in first second"]
   end
   W2 --> R["200 requests within ~2 seconds: allowed"]

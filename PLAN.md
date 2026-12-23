@@ -756,49 +756,49 @@ Keeping the system safe, observable and deployable.
 
 Reusable answers that come up across many design problems.
 
-### ⬜ 10.1 Scaling reads · High
+### ✅ 10.1 Scaling reads · High
 `phase-10-scaling-patterns/01-scaling-reads.md`
 - **Covers:** the order of moves (fix queries and indexes, cache, read replicas, CDN, precomputed read models, sharding), cache hit-ratio math, read-your-writes with replicas and caches
 - **Traps:** adding replicas before fixing a missing index; reading stale data from a replica right after a write; caching with no invalidation plan
 - **Builds on:** 5.7, 5.10, 6.3, 6.7
 
-### ⬜ 10.2 Scaling writes · High
+### ✅ 10.2 Scaling writes · High
 `phase-10-scaling-patterns/02-scaling-writes.md`
 - **Covers:** batching, queueing writes, write-optimized storage, sharding by the write key, fewer indexes, aggregating before writing, backpressure
 - **Traps:** a single hot write key no sharding can fix; async writes without telling users their change isn't visible yet; a write-behind cache that loses data on a crash
 - **Builds on:** 5.11, 6.4, 6.8
 
-### ⬜ 10.3 Hot keys and the celebrity problem · High
+### ✅ 10.3 Hot keys and the celebrity problem · High
 `phase-10-scaling-patterns/03-hot-keys.md`
 - **Covers:** detecting hot keys, splitting a key with suffixes, replicating hot reads, in-process caches, coalescing duplicate requests, special handling for celebrity accounts
 - **Traps:** assuming even hashing prevents hot spots; splitting a key for writes with no plan to read it back; ignoring celebrities in a fan-out design
 - **Builds on:** 7.1, 7.8
 
-### ⬜ 10.4 Fan-out on write vs read · High
+### ✅ 10.4 Fan-out on write vs read · High
 `phase-10-scaling-patterns/04-fan-out-on-write-vs-read.md`
 - **Covers:** push (precomputed timelines), pull (merge at read time), hybrid for celebrities, the cost math, storing timelines (capped lists), skipping inactive users, fan-out for notifications
 - **Traps:** pure fan-out on write for accounts with millions of followers; pure fan-out on read for heavy readers; precomputing timelines for users who never log in
 - **Builds on:** 5.10, 5.11
 
-### ⬜ 10.5 Handling contention · High
+### ✅ 10.5 Handling contention · High
 `phase-10-scaling-patterns/05-handling-contention.md`
 - **Covers:** double booking and overselling, row locks, conditional updates, unique constraints, optimistic concurrency, holds with expiry, one writer per item through a queue, virtual waiting rooms
 - **Traps:** check-then-act in application code; a distributed lock where one conditional UPDATE works; holds that never expire, so stock stays stuck
 - **Builds on:** 6.6, 7.5
 
-### ⬜ 10.6 Real-time updates at scale · High
+### ✅ 10.6 Real-time updates at scale · High
 `phase-10-scaling-patterns/06-real-time-updates-at-scale.md`
 - **Covers:** connection gateway servers, routing a message to the right connection (pub-sub, connection registry), presence, fan-out to large rooms, catching up after a reconnect, heartbeats, reconnect storms
 - **Traps:** broadcasting every message to every gateway; no catch-up after a reconnect, so messages are lost; every client reconnecting at once after a deploy
 - **Builds on:** 5.12, 8.3
 
-### ⬜ 10.7 Large file uploads · Medium
+### ✅ 10.7 Large file uploads · Medium
 `phase-10-scaling-patterns/07-large-file-uploads.md`
 - **Covers:** presigned URLs, multipart and resumable uploads, checksums, processing after upload (thumbnails, transcoding, scanning), tracking upload state, deduplicating by content hash
 - **Traps:** proxying gigabytes through app servers; no resume, so a dropped connection restarts a 5 GB upload; no state machine, so "uploaded" and "processed" get confused
 - **Builds on:** 5.14
 
-### ⬜ 10.8 Long-running and multi-step jobs · Medium
+### ✅ 10.8 Long-running and multi-step jobs · Medium
 `phase-10-scaling-patterns/08-long-running-jobs.md`
 - **Covers:** returning a job ID and letting clients poll or receive a webhook, worker pools, job state machines, checkpoints, workflow engines (Temporal, Step Functions) vs hand-built sagas, heartbeats, idempotent steps
 - **Traps:** holding an HTTP request open for minutes; restarting a three-hour job from zero after a crash; steps that aren't safe to retry
@@ -818,43 +818,43 @@ Problems marked \* are additions; the rest are in the course. **Reuses** lists t
 - **Traps:** truncating a hash with no collision handling; one counter as a bottleneck and single point of failure; 301 redirects when click analytics are needed (browsers cache them)
 - **Reuses:** 4.5, 5.8, 5.10, 6.8
 
-### ⬜ 11.2 Pastebin \* · Medium
+### ✅ 11.2 Pastebin \* · Medium
 `phase-11-design-problems/02-pastebin.md`
 - **Deep dives:** metadata in a database and content in a blob store, serving popular pastes from a CDN, expiring old pastes
 - **Traps:** storing large pastes in the database; scanning the whole table to find expired pastes; no size limit
 - **Reuses:** 5.7, 5.8, 5.14
 
-### ⬜ 11.3 Twitter · High
+### ✅ 11.3 Twitter · High
 `phase-11-design-problems/03-twitter.md`
 - **Deep dives:** the home timeline (hybrid fan-out), storing tweets (Snowflake IDs, sharding choices), search and trending
 - **Traps:** fan-out on write for celebrities; sharding tweets by user ID without discussing celebrity hot shards; building each timeline from scratch on every request
 - **Reuses:** 5.8, 5.10, 6.8, 10.3, 10.4
 
-### ⬜ 11.4 Newsfeed · High
+### ✅ 11.4 Newsfeed · High
 `phase-11-design-problems/04-newsfeed.md`
 - **Deep dives:** the ranking pipeline (candidates, features, scoring, filtering), the feed cache, paginating a feed that changes underneath the user
 - **Traps:** offset pagination on a feed; re-ranking on every page fetch, which duplicates and skips posts; treating ranking as a simple ORDER BY
 - **Reuses:** 5.10, 8.1, 10.4
 
-### ⬜ 11.5 Instagram · High
+### ✅ 11.5 Instagram · High
 `phase-11-design-problems/05-instagram.md`
 - **Deep dives:** the photo upload pipeline (presigned upload, resizing into variants), image storage and CDN delivery, reusing the feed design
 - **Traps:** serving original-size images; processing images inside the upload request; copying the Twitter design without discussing media
 - **Reuses:** 5.7, 5.14, 6.8, 10.4, 10.7
 
-### ⬜ 11.6 WhatsApp · High
+### ✅ 11.6 WhatsApp · High
 `phase-11-design-problems/06-whatsapp.md`
 - **Deep dives:** the delivery path (connection gateways, a session registry, store-and-forward for offline users), sent, delivered and read receipts, ordering within a conversation, group fan-out, end-to-end encryption at a high level
 - **Traps:** ordering messages by timestamps from different machines; retries without message IDs, so duplicates appear; pushing every presence change to every contact
 - **Reuses:** 5.8, 5.11, 8.3, 9.3, 10.6
 
-### ⬜ 11.7 Typeahead suggestion · High
+### ✅ 11.7 Typeahead suggestion · High
 `phase-11-design-problems/07-typeahead.md`
 - **Deep dives:** a trie with the top suggestions cached at each node, rebuilding it offline from query logs, serving from memory with sharding, the latency budget, client-side debouncing and caching
 - **Traps:** a database query on every keystroke; updating the trie live on every search; sharding by first letter (far more words start with "s" than "x")
 - **Reuses:** 5.10, 6.8, 8.10
 
-### ⬜ 11.8 Web crawler · High
+### ✅ 11.8 Web crawler · High
 `phase-11-design-problems/08-web-crawler.md`
 - **Deep dives:** the URL frontier (priority plus per-host politeness queues), deduplicating URLs and content, DNS caching, robots.txt, crawler traps, distributing work by host
 - **Traps:** hammering one host; crawling the same content under different URLs; no protection against infinite URL spaces such as calendars
@@ -862,91 +862,91 @@ Problems marked \* are additions; the rest are in the course. **Reuses** lists t
 
 **Intermediate**
 
-### ⬜ 11.9 YouTube · High
+### ✅ 11.9 YouTube · High
 `phase-11-design-problems/09-youtube.md`
 - **Deep dives:** upload and transcoding (chunked upload, a pipeline of tasks per resolution), adaptive bitrate streaming through a CDN, metadata and view counts
 - **Traps:** transcoding inside the upload request; streaming from the origin instead of the CDN; view counts as one row updated by everyone
 - **Reuses:** 5.7, 5.14, 5.18, 10.7, 10.8
 
-### ⬜ 11.10 Dropbox \* · High
+### ✅ 11.10 Dropbox \* · High
 `phase-11-design-problems/10-dropbox.md`
 - **Deep dives:** chunking and deduplicating by content hash, the metadata service (files, folders, versions), sync between devices (change notifications, uploading only changed chunks), conflicting edits
 - **Traps:** uploading the whole file on every change; routing file bytes through the app servers; silently overwriting edits made on another device
 - **Reuses:** 5.14, 6.5, 7.10, 8.3, 10.7
 
-### ⬜ 11.11 Notification system \* · High
+### ✅ 11.11 Notification system \* · High
 `phase-11-design-problems/11-notification-system.md`
 - **Deep dives:** the pipeline (event, preferences, a queue per channel, providers such as APNs, FCM, email and SMS), retries and deduplication, user preferences and frequency limits, scheduling and priorities
 - **Traps:** sending from inside the request path; duplicate notifications on retry with no idempotency key; one queue for every channel, so a slow SMS provider delays push
 - **Reuses:** 5.11, 5.13, 5.17, 7.6, 8.6
 
-### ⬜ 11.12 Yelp (proximity service) · Medium
+### ✅ 11.12 Yelp (proximity service) · Medium
 `phase-11-design-problems/12-yelp.md`
 - **Deep dives:** choosing a geospatial index for places that rarely move, radius search across cell boundaries, caching a read-heavy workload, aggregating reviews and ratings
 - **Traps:** range queries on separate latitude and longitude indexes; searching a single geohash cell; recomputing average ratings on every read
 - **Reuses:** 5.10, 5.18, 6.1, 6.9
 
-### ⬜ 11.13 Uber · High
+### ✅ 11.13 Uber · High
 `phase-11-design-problems/13-uber.md`
 - **Deep dives:** ingesting driver locations every few seconds into an in-memory geo index, matching riders to drivers without offering one driver twice, the trip state machine
 - **Traps:** writing every location update to the primary database; constantly rebuilding a quadtree for moving drivers; offering the same driver to two riders at once
 - **Reuses:** 6.9, 7.5, 10.2, 10.5, 10.6
 
-### ⬜ 11.14 Food delivery \* · Medium
+### ✅ 11.14 Food delivery \* · Medium
 `phase-11-design-problems/14-food-delivery.md`
 - **Deep dives:** the order state machine across customer, restaurant and courier, assigning couriers and live tracking, paying through a saga
 - **Traps:** one synchronous chain across every service to place an order; no path for a restaurant or courier that declines; polling courier locations from the database
 - **Reuses:** 6.9, 7.7, 10.5, 10.6, 10.8
 
-### ⬜ 11.15 Ticketmaster \* · High
+### ✅ 11.15 Ticketmaster \* · High
 `phase-11-design-problems/15-ticketmaster.md`
 - **Deep dives:** seat holds that expire, preventing double booking, a virtual waiting room for on-sale spikes, caching event browsing
 - **Traps:** locking seats in app server memory; holds that never expire; letting the on-sale spike hit the booking database directly
 - **Reuses:** 5.10, 5.13, 6.6, 8.7, 10.5
 
-### ⬜ 11.16 Hotel booking \* · Medium
+### ✅ 11.16 Hotel booking \* · Medium
 `phase-11-design-problems/16-hotel-booking.md`
 - **Deep dives:** inventory as one row per room type per night, reserving a date range atomically, overbooking policy, idempotent booking requests, cached search vs consistent booking
 - **Traps:** availability stored as one row per hotel; booking a date range one night at a time, leaving partial bookings; a retried request booking twice
 - **Reuses:** 6.1, 6.5, 7.6, 10.5
 
-### ⬜ 11.17 Flash sale \* · Medium
+### ✅ 11.17 Flash sale \* · Medium
 `phase-11-design-problems/17-flash-sale.md`
 - **Deep dives:** decrementing stock under extreme contention (atomic counters in Redis, stock split across shards), queueing orders, a waiting room and rate limits, blocking bots, settling payments asynchronously
 - **Traps:** decrementing stock in the relational database on every request at peak; overselling through check-then-decrement; letting bots take the stock
 - **Reuses:** 5.11, 5.13, 5.18, 8.7, 10.5
 
-### ⬜ 11.18 Leaderboard \* · Medium
+### ✅ 11.18 Leaderboard \* · Medium
 `phase-11-design-problems/18-leaderboard.md`
 - **Deep dives:** sorted sets in Redis, scaling past one node, a user's rank among millions, daily and weekly boards, rebuilding after data loss
 - **Traps:** ORDER BY score on the primary database for every request; sharding by user ID and then needing a global rank; no plan to rebuild if Redis is lost
 - **Reuses:** 5.10, 6.8, 10.2
 
-### ⬜ 11.19 Top K trending \* · High
+### ✅ 11.19 Top K trending \* · High
 `phase-11-design-problems/19-top-k-trending.md`
 - **Deep dives:** counting heavy hitters on a stream (Count-Min Sketch plus a heap), time windows and late events, a batch path for exact results, combining counts across partitions
 - **Traps:** an exact hash map over billions of items; merging per-partition top-K lists when each partition saw only part of an item's count; recomputing from scratch on every query
 - **Reuses:** 5.12, 7.8, 8.10, 10.3
 
-### ⬜ 11.20 Live comments \* · Medium
+### ✅ 11.20 Live comments \* · Medium
 `phase-11-design-problems/20-live-comments.md`
 - **Deep dives:** fan-out to millions of viewers (gateways subscribe only to streams their viewers watch), sampling and rate-limiting comments on huge streams, ordering and catch-up, moderation
 - **Traps:** viewers polling the database for new comments; sending every comment to every viewer of a million-viewer stream; putting every viewer of a popular stream on one server
 - **Reuses:** 5.12, 5.13, 8.3, 10.6
 
-### ⬜ 11.21 Google Docs · Medium
+### ✅ 11.21 Google Docs · Medium
 `phase-11-design-problems/21-google-docs.md`
 - **Deep dives:** concurrent edits (operational transformation vs CRDTs), routing everyone on a document to the same collaboration server, an operation log with snapshots, cursors and presence, offline edits
 - **Traps:** last-write-wins on the whole document; locking the document while one person edits; sending the full document on every keystroke
 - **Reuses:** 7.10, 8.3, 8.8, 10.6
 
-### ⬜ 11.22 Google Maps · Medium
+### ✅ 11.22 Google Maps · Medium
 `phase-11-design-problems/22-google-maps.md`
 - **Deep dives:** pre-rendered map tiles by zoom level on a CDN, routing on a huge graph (partitioning, contraction hierarchies at a high level), live traffic and ETA updates
 - **Traps:** plain Dijkstra over the whole world per request; rendering tiles on demand; ignoring how fresh traffic data is
 - **Reuses:** 5.7, 6.8, 6.9, 8.10
 
-### ⬜ 11.23 Quora · Low
+### ✅ 11.23 Quora · Low
 `phase-11-design-problems/23-quora.md`
 - **Deep dives:** the question and answer model, ranking answers by votes, a feed of followed topics, search and related questions
 - **Traps:** counting votes on every read; search with SQL LIKE queries
@@ -954,55 +954,55 @@ Problems marked \* are additions; the rest are in the course. **Reuses** lists t
 
 **Advanced**
 
-### ⬜ 11.24 Payment system · High
+### ✅ 11.24 Payment system · High
 `phase-11-design-problems/24-payment-system.md`
 - **Deep dives:** idempotent payment requests, a double-entry ledger, payment provider integration (async callbacks), the payment state machine, reconciliation
 - **Traps:** retrying a charge without an idempotency key; updating balances in place instead of appending ledger entries; trusting provider callbacks with no reconciliation
 - **Reuses:** 6.5, 7.6, 7.7, 8.3, 8.9
 
-### ⬜ 11.25 Ad click aggregator \* · High
+### ✅ 11.25 Ad click aggregator \* · High
 `phase-11-design-problems/25-ad-click-aggregator.md`
 - **Deep dives:** ingesting clicks through Kafka, aggregating per ad per minute in a stream processor, deduplicating by click ID, a batch path to reconcile, querying the aggregates
 - **Traps:** writing each click to a relational database; counting duplicate clicks; no reconciliation to correct the streaming counts
 - **Reuses:** 5.12, 6.10, 7.6, 8.10, 10.3
 
-### ⬜ 11.26 Metrics monitoring and alerting · Medium
+### ✅ 11.26 Metrics monitoring and alerting · Medium
 `phase-11-design-problems/26-metrics-monitoring.md`
 - **Deep dives:** collecting metrics (push vs pull), time-series storage (compression, downsampling, retention), queries and alert evaluation, controlling cardinality
 - **Traps:** one relational row per data point; unbounded label cardinality; an alerting system that goes down with the system it watches
 - **Reuses:** 3.7, 5.9, 6.2, 8.10
 
-### ⬜ 11.27 Online auction \* · Medium
+### ✅ 11.27 Online auction \* · Medium
 `phase-11-design-problems/27-online-auction.md`
 - **Deep dives:** accepting concurrent bids with a conditional update on the highest bid, fairness near the deadline, live bid updates to watchers, closing the auction on time
 - **Traps:** read-then-write bid checks that lose updates; trusting client clocks for the deadline; watchers polling for new bids
 - **Reuses:** 5.17, 6.6, 10.5, 10.6
 
-### ⬜ 11.28 Stock exchange \* · Medium
+### ✅ 11.28 Stock exchange \* · Medium
 `phase-11-design-problems/28-stock-exchange.md`
 - **Deep dives:** the matching engine (an in-memory order book, single-threaded per symbol), sequencing every event for deterministic replay, keeping the database out of the hot path, market data fan-out, risk checks
 - **Traps:** a database round trip in the matching path; multiple threads matching one order book; no replayable log for recovery
 - **Reuses:** 7.3, 7.4, 8.8, 10.6
 
-### ⬜ 11.29 LeetCode · Medium
+### ✅ 11.29 LeetCode · Medium
 `phase-11-design-problems/29-leetcode.md`
 - **Deep dives:** running untrusted code safely (containers, gVisor or Firecracker, resource limits), a submission queue and workers, contest spikes, the live contest leaderboard
 - **Traps:** running submissions on the API servers; no limits on CPU, memory, time or network; judging inside the request
 - **Reuses:** 5.11, 9.4, 10.8, 11.18
 
-### ⬜ 11.30 Google Calendar · Low
+### ✅ 11.30 Google Calendar · Low
 `phase-11-design-problems/30-google-calendar.md`
 - **Deep dives:** recurring events (a rule plus exceptions, expanded on read), time zones and daylight saving, sharing and free/busy queries, reminders
 - **Traps:** expanding recurring events into rows forever; storing local times without a time zone; finding due reminders by scanning every event
 - **Reuses:** 5.17, 6.1, 9.2
 
-### ⬜ 11.31 Deployment system · Low
+### ✅ 11.31 Deployment system · Low
 `phase-11-design-problems/31-deployment-system.md`
 - **Deep dives:** building and storing artifacts, rolling out across a fleet in waves with health gates, rollback, distributing artifacts to thousands of hosts
 - **Traps:** deploying to the whole fleet at once; no automated health gates; a rollback that depends on the system being deployed
 - **Reuses:** 3.7, 5.14, 7.4, 9.6
 
-### ⬜ 11.32 Data infrastructure · Low
+### ✅ 11.32 Data infrastructure · Low
 `phase-11-design-problems/32-data-infrastructure.md`
 - **Deep dives:** ingesting from databases and event streams, lake and warehouse layers, batch and streaming pipelines, data quality checks and schema changes, orchestration
 - **Traps:** schema changes that silently break downstream jobs; real-time and batch numbers that never get reconciled; analytics run against production databases
@@ -1010,19 +1010,19 @@ Problems marked \* are additions; the rest are in the course. **Reuses** lists t
 
 **AI systems**
 
-### ⬜ 11.33 ChatGPT · High
+### ✅ 11.33 ChatGPT · High
 `phase-11-design-problems/33-chatgpt.md`
 - **Deep dives:** streaming tokens to the client, scheduling and batching on a GPU fleet, storing conversations and fitting them into the context window, quotas by tokens, safety filters
 - **Traps:** waiting for the full response before sending anything; capacity planned in requests rather than tokens; resending the entire history every turn with no truncation or summary
 - **Reuses:** 5.13, 5.20, 6.1, 8.3
 
-### ⬜ 11.34 LLM customer support bot · Medium
+### ✅ 11.34 LLM customer support bot · Medium
 `phase-11-design-problems/34-llm-support-bot.md`
 - **Deep dives:** retrieval over help articles and account data, guardrails, handing off to a human with context, evaluation and feedback
 - **Traps:** retrieving documents the user isn't allowed to see; no confidence threshold for escalating; letting the model change accounts without confirmation
 - **Reuses:** 5.19, 5.20, 9.2
 
-### ⬜ 11.35 AI code assistant · Low
+### ✅ 11.35 AI code assistant · Low
 `phase-11-design-problems/35-ai-code-assistant.md`
 - **Deep dives:** the latency budget for inline completions (a small model, caching, cancelling stale requests), choosing context (open files, retrieval from the repo), indexing a codebase, keeping code private
 - **Traps:** a large model for every keystroke; sending the whole repository as context; no cancellation while the user keeps typing
