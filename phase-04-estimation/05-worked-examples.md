@@ -4,9 +4,9 @@
 
 | Example | What the numbers drove |
 |---|---|
-| URL shortener | Key space size; whether a single database can hold it; read-heavy caching strategy |
+| URL shortener | Key length; partitioning from day one; a cache for ~350K redirects/s at peak |
 | Twitter timeline | Why fan-out-on-write beats fan-out-on-read for most users; the celebrity exception |
-| YouTube storage | Why multiple video resolutions multiply storage; CDN as a cost necessity, not a luxury |
+| YouTube storage | Petabytes a day of uploads; ~100 Tbps of egress makes a CDN a necessity, not a luxury |
 | Chat service | Why message storage and online-presence have very different scaling needs |
 
 ## What Is This?
@@ -21,17 +21,29 @@ Reading the individual estimation topics (latency numbers, traffic, storage, ser
 
 ## How It Works
 
+Each example runs the same chain: state assumptions, turn them into per-second rates and stored bytes, compare those with what one machine handles (4.1), and read off the decision.
+
+```mermaid
+graph LR
+  A["Assumptions: users, actions, sizes"] --> B["Rates: ÷ 86,400, × peak factor"]
+  A --> C["Storage: size × count × retention × replicas"]
+  B --> D["Compare with one machine (4.1)"]
+  C --> D
+  D --> E["Decision: partition, cache, CDN, split stores"]
+```
+
 ### URL shortener
 
 **Question the numbers need to answer**: how big does the short-code key space need to be, and does a single database suffice?
 
-- Assume 100 million new URLs shortened per day, retained for 5 years.
+- Assume 100 million new URLs shortened per day, retained for 5 years, and about 100 redirects per new URL.
+- Writes: 100,000,000 ÷ 86,400 ≈ 1,160/s average, ~3,500/s at a 3x peak. Reads: 100x that, ~115,000/s average and ~350,000/s at peak.
 - Total URLs over 5 years: 100,000,000 × 365 × 5 ≈ 182.5 billion.
-- A base62 code (a-z, A-Z, 0-9) of length 7 gives 62^7 ≈ 3.5 trillion possible codes — comfortably more than 182.5 billion needed, with huge headroom for collisions/retries (5.8 covers ID generation strategies in depth).
-- Storage: each record is small (short code + long URL + metadata, say ~500 bytes) → 182.5 billion × 500 bytes ≈ ~91 TB raw, ×3 replication ≈ ~273 TB. This is large but very feasible to shard (6.8) across commodity database instances, or even to keep on one large instance with good indexing for a while before sharding becomes necessary.
-- Traffic: reads (redirects) vastly outnumber writes (shortenings) — likely 100:1 or more — which is what justifies putting a cache (5.10) in front of the redirect path specifically, since that's where nearly all the request volume lives.
+- A base62 code (a-z, A-Z, 0-9) of length 7 gives 62^7 ≈ 3.5 trillion possible codes — comfortably more than 182.5 billion needed, with huge headroom for collisions/retries (5.8 covers ID generation strategies in depth). Length 6 gives about 57 billion, which runs out in under two years at 36.5 billion a year.
+- Storage: each record is small (short code + long URL + metadata, say ~500 bytes) → 182.5 billion × 500 bytes ≈ ~91 TB raw, ×3 replication ≈ ~275 TB. That's more than one database server should hold, so the data is partitioned by short code (6.8). Every query is a lookup by key, so it partitions cleanly.
+- Cache: 350,000 redirects a second is far beyond what one database serves (4.1). With a cache (5.10) on the redirect path and a 90% hit rate, the database sees about 35,000 reads a second at peak, spread across the partitions.
 
-**What the numbers drove**: a 7-character base62 code is enough (no need to over-engineer a longer one), the dataset is shardable but not urgently so at this scale, and the read-heavy ratio justifies a cache on the hot redirect path over optimizing the write path.
+**What the numbers drove**: a 7-character base62 code (6 runs out, 8 is wasted), partitioning by key from the start because 275 TB won't fit on one server, and a cache on the redirect path because that's where 99% of the requests are. 11.1 builds the full design on these numbers.
 
 ### Twitter-style timeline
 
@@ -39,29 +51,34 @@ Reading the individual estimation topics (latency numbers, traffic, storage, ser
 
 - Assume 200 million daily active users, average 200 followers each, average 2 posts/user/day.
 - Posts/day: 200,000,000 × 2 = 400,000,000.
-- Fan-out-on-write: each post is pushed into every follower's timeline cache at write time. Total fan-out writes/day ≈ 400,000,000 posts × 200 followers ≈ 80 billion timeline insertions/day — large, but each is cheap (an append to a cache/list), and spread across the whole day it's manageable, and it makes *reads* (loading a timeline) extremely fast — just read a pre-built list.
-- The celebrity exception: a user with 50 million followers posting means that single post triggers 50 million fan-out writes at once — a massive spike concentrated on one event, which can overwhelm the fan-out system. The common fix is a hybrid: fan-out-on-write for ordinary users, fan-out-on-read (merge the celebrity's posts into a follower's timeline only when that follower actually loads their timeline) for accounts above a follower-count threshold.
+- Timeline reads: assume each user loads their timeline 10 times a day → 2 billion loads/day ≈ 23,000/s average, ~70,000/s at peak.
+- Fan-out-on-write: each post is pushed into every follower's timeline cache at write time. Total fan-out writes/day ≈ 400,000,000 posts × 200 followers ≈ 80 billion timeline insertions/day ≈ 930,000/s average, ~2.8 million/s at peak. Each is a cheap append to a cached list; at about 100,000 operations a second per cache node, that's roughly 30 nodes of insert capacity at peak, before replicas. Each timeline load is then one read of a pre-built list.
+- Fan-out-on-read: each load fetches recent posts from ~200 followed accounts and merges them, so 70,000 loads/s × 200 ≈ 14 million lookups/s at peak, about 5x the fan-out-on-write cost, and all of it on the user's latency path.
+- Timeline cache size: 200 million users × 800 post IDs × 8 bytes ≈ 1.3 TB — a cache cluster of a few dozen nodes (4.4).
+- The celebrity exception: a user with 50 million followers posting means that single post triggers 50 million fan-out writes at once. Even with 1 million inserts a second set aside for it, delivery takes about 50 seconds, and other users' posts queue behind it. The common fix is a hybrid: fan-out-on-write for ordinary users, fan-out-on-read (merge the celebrity's posts into a follower's timeline only when that follower actually loads their timeline) for accounts above a follower-count threshold, a tunable cutoff such as 100,000 followers.
 
-**What the numbers drove**: fan-out-on-write is the right default given the follower count distribution (most users have modest follower counts, so the per-post fan-out cost is small), but the numbers also reveal exactly why a pure fan-out-on-write design breaks for celebrity accounts, justifying the hybrid approach rather than treating it as premature optimization.
+**What the numbers drove**: fan-out-on-write is the right default — about 2.8 million cheap inserts a second against 14 million lookups a second for fan-out-on-read, with reads kept to one cache lookup — but the numbers also reveal exactly why a pure fan-out-on-write design breaks for celebrity accounts, justifying the hybrid approach rather than treating it as premature optimization.
 
 ### YouTube storage
 
 **Question the numbers need to answer**: how much storage is actually needed, once multiple resolutions and replication are accounted for, and does that change the CDN decision?
 
-- Assume 500 hours of video uploaded per minute (a commonly cited real-world-scale figure for illustration), average bitrate for original quality ~5 Mbps.
+- Assume 500 hours of video uploaded per minute (YouTube's own figure from 2019; probably higher now) and an average original-quality bitrate of ~5 Mbps.
 - Storage for original uploads per day: 500 hours/min × 60 min/hour × 24 hours/day = 720,000 hours/day of video; at 5 Mbps ≈ 0.625 MB/sec → 0.625 × 3600 ≈ 2.25 GB/hour of video → 720,000 × 2.25 GB ≈ ~1.62 PB/day just for original-quality uploads.
 - Multiple resolutions: serving viewers at different qualities (240p through 4K) means transcoding into several versions, each stored — commonly 5-6 resolution variants, which can roughly double to triple total stored bytes per video beyond the original (lower resolutions are smaller, but they add up, and the original plus several derived versions together exceed any single version alone).
 - Replication and redundancy multiply this further (3x or via erasure coding, 3.3) — so the raw daily figure above easily multiplies several-fold again before it's the actual provisioned storage number.
+- Egress: assume 1 billion hours watched a day (YouTube's 2017 figure) at an average delivered bitrate of ~2.5 Mbps, since many views are on phones at lower resolutions. 2.5 Mbps ≈ 1.1 GB/hour → ~1.1 EB/day ≈ 13 TB/s ≈ 100 Tbps. That's about 700x the upload volume.
 
-**What the numbers drove**: the sheer absolute scale (petabytes per day) immediately rules out a single-datacenter storage design and makes a CDN (5.7) not an optional performance nicety but a cost and bandwidth necessity — serving this volume of egress traffic directly from origin storage, repeatedly, for every view, would be far more expensive than caching popular videos at edge locations closer to viewers.
+**What the numbers drove**: petabytes a day of new bytes means distributed object storage with old, rarely watched videos moved to cheaper tiers. The egress figure is what makes a CDN (5.7) a necessity rather than a performance nicety: 100 Tbps would saturate about 4,000 servers' 25 Gbps network interfaces, and even at one cent per GB, 1.1 EB a day is about $11 million a day. Views are heavily skewed toward popular videos, so edge caches close to viewers serve most of those bytes.
 
 ### Chat service
 
 **Question the numbers need to answer**: do message storage and "who's online right now" need the same kind of system, or different ones?
 
 - Assume 50 million daily active users, each sending an average of 40 messages/day, average message size ~100 bytes.
-- Messages/day: 50,000,000 × 40 = 2,000,000,000; storage/day: 2,000,000,000 × 100 bytes = 200 GB/day raw, growing linearly — a write-heavy but individually small workload, well suited to a database optimized for high write throughput of small records (a wide-column or log-structured store), not unlike 5.6's key-value/LSM discussion.
-- Presence (who's online right now): a much smaller total dataset (one small record per currently-connected user, not per message — maybe tens of millions of live connections at peak, each needing only a boolean/timestamp-sized piece of state), but with an extremely high *update* rate (every connect, disconnect, and periodic heartbeat updates presence) and a requirement for very low-latency reads, since "is my friend online" needs to feel instant.
+- Messages/day: 50,000,000 × 40 = 2,000,000,000 ≈ 23,000 writes/s average, ~70,000/s at a 3x peak. That's beyond one Postgres primary's thousands to tens of thousands of writes a second (4.1), so messages go to a store partitioned by conversation ID.
+- Storage/day: 2,000,000,000 × 100 bytes = 200 GB/day raw, about 365 TB over 5 years and ~1.3 PB with replication and indexes (4.3) — a write-heavy workload of small records, well suited to a database optimized for high write throughput (a wide-column or log-structured store), not unlike 5.6's key-value/LSM discussion.
+- Presence (who's online right now): a much smaller total dataset (one small record per currently-connected user, not per message — maybe tens of millions of live connections at peak, each needing only a boolean/timestamp-sized piece of state), but with an extremely high *update* rate (every connect, disconnect, and periodic heartbeat updates presence) and a requirement for very low-latency reads, since "is my friend online" needs to feel instant. At 20 million connected users heartbeating every 30 seconds, that's about 670,000 updates a second on about 2 GB of state (20 million × ~100 bytes): tiny in memory, about 7 cache nodes' worth of writes at 100,000 operations a second each.
 
 **What the numbers drove**: message storage and presence have almost opposite profiles — message storage is large, append-heavy, and durability-critical (losing messages is unacceptable), while presence is small, extremely update-heavy, and tolerant of being wrong for a few seconds (session/connection state, not a system of record). The numbers justify architecting them as two separate subsystems (e.g. a durable message store plus an in-memory, possibly eventually-consistent presence service) rather than forcing one data store to serve both well.
 
@@ -83,13 +100,13 @@ Every one of these examples could be estimated with different assumed inputs (di
 
 **Q (High): Walk through estimating whether a URL shortener's short codes need to be 6, 7, or 8 characters, and what that choice depends on.**
 
-Answer: Estimate total URLs needed over the system's planned retention window (e.g. 100 million/day × 365 × 5 years ≈ 182.5 billion), then compare against the key space each code length provides: base62 at length 6 gives ~56.8 billion (too small, given collision/retry overhead needed on top), length 7 gives ~3.5 trillion (comfortably larger, with large headroom), length 8 gives ~218 trillion (needlessly large for this scale). 7 characters is the right choice here — long enough to comfortably exceed total demand with headroom for retries on collision, short enough not to waste space needlessly.
+Answer: Estimate total URLs needed over the system's planned retention window (e.g. 100 million/day × 365 × 5 years ≈ 182.5 billion), then compare against the key space each code length provides: base62 at length 6 gives ~56.8 billion (used up in under two years at 36.5 billion a year), length 7 gives ~3.5 trillion (comfortably larger, with large headroom), length 8 gives ~218 trillion (needlessly large for this scale). 7 characters is the right choice here — long enough to comfortably exceed total demand with headroom for retries on collision, short enough not to waste space needlessly.
 
 The trap: picking a code length by intuition ("8 feels safe") instead of deriving it from an actual total-URL estimate and the key space each length actually provides.
 
 **Q (High): Why does a pure fan-out-on-write design break down for a celebrity account, and what number exposes this?**
 
-Answer: Fan-out-on-write pushes each post into every follower's timeline at write time — for an average user with a few hundred followers, that's a small, manageable number of writes per post. A celebrity account with tens of millions of followers turns a single post into tens of millions of fan-out writes concentrated in one burst — a spike orders of magnitude larger than the system's typical per-post fan-out cost, which can overwhelm the fan-out pipeline even if it handles ordinary posts fine. The number that exposes this is simply the follower count itself, multiplied against the per-post fan-out cost — once that product crosses some threshold, a hybrid approach (fan-out-on-read for high-follower accounts) becomes necessary.
+Answer: Fan-out-on-write pushes each post into every follower's timeline at write time — for an average user with a few hundred followers, that's a small, manageable number of writes per post. A celebrity account with tens of millions of followers turns a single post into tens of millions of fan-out writes concentrated in one burst — a spike orders of magnitude larger than the system's typical per-post fan-out cost, which can overwhelm the fan-out pipeline even if it handles ordinary posts fine. The number that exposes this is follower count ÷ fan-out throughput, which gives delivery time: 50 million followers at about 1 million inserts a second is about 50 seconds for one post, with every other post queued behind it. Systems set a cutoff, such as 100,000 followers, and above it switch the account to fan-out-on-read, merging its posts when a follower loads their timeline.
 
 The trap: dismissing the celebrity case as a rare edge case not worth designing for, when it's actually a predictable, numerically-identifiable threshold that a real system will hit regularly given enough users.
 

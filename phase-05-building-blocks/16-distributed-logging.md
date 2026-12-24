@@ -5,10 +5,9 @@
 | | |
 |---|---|
 | Goal | Collect logs from every service and machine into one place where they can be searched, correlated and kept cheaply |
-| Format | Structured (JSON or similar) with standard fields: timestamp, level, service, trace or request ID, message, context |
+| Format | Structured (JSON or similar) with standard fields: timestamp, level, service, message, context, and a trace or request ID propagated across every service |
 | Pipeline | App → local agent → Kafka (buffer) → processors → hot search store + cheap archive |
 | Keeping cost down | Log levels, sampling of high-volume success logs, short hot retention, archive in object storage |
-| Correlation | A request or trace ID propagated across every service and included in every log line |
 | Biggest traps | Logging everything at full volume; secrets and personal data in logs |
 
 ## What Is This?
@@ -34,7 +33,7 @@ graph LR
   end
   AG --> K[[Kafka: buffer]]
   K --> PR[Processors: parse, enrich, redact, sample, route]
-  PR --> HOT[(Hot store: search index, 7-30 days)]
+  PR --> HOT[(Hot store: search index, 7-14 days)]
   PR --> ARC[(Object storage archive: months-years)]
   HOT --> UI[Search UI / alerts]
   ARC -.->|rehydrate on demand| HOT
@@ -87,7 +86,7 @@ Time-based indexes or partitions (one index per day) make retention simple: drop
 
 | Tier | Typical retention | Store | Use |
 |---|---|---|---|
-| Hot | 3–14 days | Search index on SSD | Live debugging, incident response |
+| Hot | 7–14 days | Search index on SSD | Live debugging, incident response |
 | Warm | 2–8 weeks | Cheaper nodes, fewer replicas, or label-indexed store | Recent investigations |
 | Cold / archive | Months to years | Compressed files in object storage | Compliance, audits, security forensics |
 
@@ -97,7 +96,7 @@ Different log types deserve different retention: audit and security logs may nee
 
 Not every log line is worth storing. Keep 100% of errors, warnings and audit events, but sample high-volume, low-value logs: successful health checks, routine request logs from a service handling 100,000 requests per second. Options:
 
-- **Head sampling:** decide per request at the start (keep 1%) and log consistently for that request, so sampled requests have complete logs.
+- **Head sampling:** decide per request at the start (keep 1%) and log consistently for that request, so sampled requests have complete logs. The decision is made before anyone knows whether the request will fail, so error and warning lines must bypass it and always be kept.
 - **Rate-based limits:** keep at most N identical messages per minute per service and count the rest, which stops a log storm from one bug.
 - **Tail-based decisions:** buffer a request's logs briefly and keep them all if the request failed or was slow, otherwise sample; more expensive but keeps exactly the interesting cases.
 
@@ -137,7 +136,7 @@ Logging cost grows with volume × indexing × retention, and commercial services
 - Volume: a busy service can produce GBs to TBs of logs a day; a large company, petabytes a month.
 - Compression of text logs: commonly 5–10x.
 - Search-index storage: often 1–1.5x the raw log size including the index, before replication.
-- Typical hot retention: 7–30 days; audit logs often 1 year or more.
+- Typical hot retention: 7–14 days; audit logs often 1 year or more.
 - Agent-to-searchable latency: usually seconds.
 
 ## Gotchas
@@ -154,7 +153,7 @@ Logging cost grows with volume × indexing × retention, and commercial services
 
 **Q (High): Design centralized logging for 500 microservices producing about 20 TB of logs a day.**
 
-Answer: Services write structured JSON to stdout, with a common schema including service, level and trace ID. A lightweight agent on each node (Fluent Bit or the OpenTelemetry Collector) tails the logs, adds metadata, buffers to disk and ships batches to Kafka, which absorbs bursts and lets several consumers read the stream. Processors parse, enrich, redact sensitive fields, sample routine logs and route by type. A hot search store (OpenSearch with daily indexes, or Loki for lower cost) keeps about a week for debugging; an archive writer stores compressed files in object storage for months or years, queryable by batch tools. Control cost with levels, sampling and per-service volume reports.
+Answer: First the volume: 20 TB a day is about 230 MB/s on average, perhaps 700 MB/s at peak (incidents and daily peaks run about 3x). Services write structured JSON to stdout, with a common schema including service, level and trace ID. A lightweight agent on each node (Fluent Bit or the OpenTelemetry Collector) tails the logs, adds metadata, buffers to disk and ships batches to Kafka, which absorbs bursts and lets several consumers read the stream: at about 10 MB/s per partition, 96–128 partitions with headroom, and a day of retention (20 TB × 3 replicas = 60 TB) so an indexer outage doesn't drop logs. Processors parse, enrich, redact sensitive fields, sample routine logs and route by type. A hot search store (OpenSearch with daily indexes, or Loki for lower cost) keeps 7 days for debugging: 140 TB raw, about 340 TB of SSD with the index (about 1.2x) and one replica; an archive writer stores compressed files in object storage for months or years, queryable by batch tools: at about 7x compression, roughly 3 TB a day, or 1 PB a year. Control cost with levels, sampling and per-service volume reports.
 
 The trap: logging everything at full volume until the pipeline is the bottleneck. 20 TB a day only stays manageable if volume is controlled at the source, not just absorbed downstream.
 
@@ -170,6 +169,12 @@ Answer: With a correlation ID: a trace ID generated at the edge, propagated in h
 
 The trap: logs with no request ID to correlate, so investigations rely on matching timestamps across services, which fails under real traffic.
 
+**Q (Medium): A service handling 100,000 requests per second produces most of your log volume. How would you sample its logs without losing the ones you need?**
+
+Answer: Sample by value, not uniformly. Keep every error, warning and audit event. For routine request logs, make a per-request decision at the edge (keep, say, 1%) and propagate it with the trace context, so a kept request has complete logs in every service and a dropped one has none, rather than random fragments everywhere. Where it matters, add tail-based keeping: buffer a request's lines briefly in the agent or collector and keep them all if the request failed or was slow. Rate-limit repeated identical messages per service, so one bug's log storm doesn't swamp the pipeline. Record the sample rate on each kept line so counts can be scaled back up, and move per-request success data into metrics, which are cheaper and exact.
+
+The trap: "keep 1% of all lines at random". It drops 99% of the errors, and it breaks correlation, since each service keeps a different 1% of the same request.
+
 **Q (Medium): Your logging bill has doubled in six months. How would you bring it down?**
 
 Answer: Measure first: volume and cost per service and per log type; one or two services usually dominate. Then, in order of impact: stop emitting low-value logs (debug left on, per-request success logs, health checks), turning them into metrics where they're useful; sample routine success logs while keeping all errors; rate-limit repetitive messages; shorten hot retention and move older logs to compressed object storage; index fewer fields, or move high-volume, rarely searched logs to a label-indexed store like Loki. Show each team its own logging cost so volume stays under control.
@@ -180,7 +185,7 @@ The trap: only negotiating a cheaper storage tier. Most cost comes from logs tha
 
 Answer: To absorb bursts and decouple stages. Log volume spikes exactly during incidents, and the search cluster can slow down during merges, upgrades or heavy queries. Without a buffer, agents fill their local buffers and start dropping logs, or block. With Kafka, the spike fills a durable topic and the indexers catch up afterwards. It also allows several consumers (search, archive, security analytics) to read the same stream independently, and replaying logs into a rebuilt index.
 
-The trap: sizing the pipeline for average log volume. Incidents multiply log volume, so a pipeline with no buffer fails at the moment it's needed.
+The trap: "agents can write straight to Elasticsearch; the bulk API is fast enough". It is on an average day; during an incident, or while the cluster merges or upgrades, the agents' buffers fill and they drop logs or block.
 
 ## Self-Assessment
 

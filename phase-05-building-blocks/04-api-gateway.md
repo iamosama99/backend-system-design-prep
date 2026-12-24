@@ -7,8 +7,7 @@
 | What it is | A reverse proxy that is the single entry point for an API, applying shared policies before requests reach services |
 | Typical jobs | Routing, authentication, rate limiting and quotas, request aggregation, protocol translation, TLS termination, observability |
 | Backend-for-frontend | One gateway per client type (web, mobile, partners), shaped to what that client needs |
-| Vs load balancer | A load balancer spreads traffic across copies of one service; a gateway decides which service and applies API policy |
-| Vs service mesh | A gateway handles traffic entering the system (north-south); a mesh handles traffic between services (east-west) |
+| Vs load balancer and mesh | A load balancer spreads traffic across copies of one service; a gateway picks the service and applies API policy to traffic entering the system (north-south); a mesh handles calls between services (east-west) |
 | Biggest trap | Putting business logic in the gateway, so it becomes a second, shared monolith |
 
 ## What Is This?
@@ -52,7 +51,7 @@ The gateway maps the public API to internal services, by path (`/orders/*` to th
 
 ### Authentication
 
-The gateway verifies who's calling before anything reaches a service. With JWTs, it checks the signature against the identity provider's public keys and checks expiry, without a network call per request. With opaque tokens or API keys, it looks them up (with a short cache) in the auth service. It then passes the verified identity to services in a trusted header, such as a user ID and scopes. Services can trust that header only if nothing can reach them except through the gateway, or if the gateway signs it.
+The gateway verifies who's calling before anything reaches a service. With JWTs, it checks the signature against the identity provider's public keys and checks expiry, without a network call per request. The catch is revocation: a JWT stays valid until it expires, even after the user logs out or is banned. Keep access tokens short-lived (minutes) and refresh them, and for sensitive routes also check a small denylist of revoked token IDs, or call the identity provider to introspect the token (9.1). With opaque tokens or API keys, it looks them up (with a short cache) in the auth service. It then passes the verified identity to services in a trusted header, such as a user ID and scopes. Services can trust that header only if nothing can reach them except through the gateway, or if the gateway signs it.
 
 Authentication (who are you?) fits well at the gateway. Fine-grained authorization (can this user see *this* order?) usually can't be done there, because it needs data the owning service has. The gateway can do coarse checks ("only admins call `/admin/*`"), but object-level checks belong in the service (9.2).
 
@@ -67,10 +66,13 @@ One client call can be turned into several backend calls whose results are combi
 ```typescript
 // Aggregation handler in a mobile backend-for-frontend.
 async function getHomeScreen(userId: string, deadline: AbortSignal): Promise<HomeScreen> {
+  // Optional parts get their own, shorter budget, so a slow one can't hold the response until the deadline.
+  const optional = AbortSignal.any([deadline, AbortSignal.timeout(150)]);
+
   const [profile, orders, recs] = await Promise.allSettled([
     userService.getProfile(userId, { signal: deadline }),
-    orderService.recentOrders(userId, { limit: 3, signal: deadline }),
-    recService.forUser(userId, { limit: 10, signal: deadline }),
+    orderService.recentOrders(userId, { limit: 3, signal: optional }),
+    recService.forUser(userId, { limit: 10, signal: optional }),
   ]);
 
   if (profile.status === "rejected") throw profile.reason; // the screen can't render without it
@@ -83,7 +85,7 @@ async function getHomeScreen(userId: string, deadline: AbortSignal): Promise<Hom
 }
 ```
 
-The code shows the two rules that keep aggregation healthy: calls run in parallel under one deadline, and optional parts degrade to empty rather than failing the whole response.
+The code shows the two rules that keep aggregation healthy: calls run in parallel under one overall deadline, with a shorter budget for the optional parts, and optional parts degrade to empty rather than failing the whole response.
 
 ### Protocol translation
 
@@ -137,7 +139,7 @@ Every external request passes through the gateway, so it must be at least as ava
 ## Numbers to Know
 
 - Added latency of a self-run gateway hop: typically around a millisecond or less for routing and local JWT checks; several milliseconds more if it calls out to an auth service or a rate-limit store per request.
-- Managed gateways often add more, on the order of 10 ms or more, and charge per million requests, which dominates cost at high volume.
+- Managed gateways usually add more latency than a self-run hop, and charge per million requests, which dominates cost at high volume.
 - A single gateway instance (Envoy, Nginx) handles thousands to tens of thousands of requests per second, depending on TLS and filters.
 
 ## Gotchas

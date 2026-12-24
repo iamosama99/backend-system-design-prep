@@ -96,6 +96,8 @@ Attempt this in 45 minutes before reading on: design a messaging app like WhatsA
 
 TTL of 30 days on every row. Rows are deleted when the device acknowledges them.
 
+That makes the mailbox a queue, with about 12 million inserts and 12 million deletes a second. In a wide-column store, deleting rows one at a time leaves tombstones, and every sync read has to skip over them. Queues built this way are a known bad pattern for these stores. Because acknowledgements are cumulative, each ack becomes **one range delete** (`inbox_seq <= N` in that device's partition). Time-window compaction lets whole expired files be dropped instead of compacted. Or use a log-structured store designed for queues.
+
 **Conversations** (sharded by `conversation_id`):
 
 | Column | Notes |
@@ -111,7 +113,7 @@ TTL of 30 days on every row. Rows are deleted when the device acknowledges them.
 
 **Devices and keys (key directory)**: `devices(user_id, device_id, identity_public_key, signed_prekey, registered_at)` and `one_time_prekeys(device_id, key_id, public_key)`, consumed one per new session.
 
-**Session registry** (in memory, Redis or a purpose-built service): `device_id → { gateway_id, connection_id, connected_at }`, with a TTL refreshed by heartbeats.
+**Session registry** (in memory, Redis or a purpose-built service): `device_id → { gateway_id, connection_id, connected_at }`, with a TTL the gateway renews in batches while the connection lives.
 
 **Last seen** (key-value): `user_id → last_seen_ts`, written on disconnect and periodically, not on every message.
 
@@ -125,7 +127,7 @@ graph LR
   CS --> DD[(Dedup table)]
   CS --> CV[(Conversations:<br/>next_seq)]
   CS --> MB[(Mailboxes<br/>by device_id)]
-  CS --> SR[(Session registry<br/>device -> gateway)]
+  CS --> SR[(Session registry<br/>device to gateway)]
   CS -->|push| GB
   CS -->|offline| PN[Push notification<br/>service: APNs/FCM]
   GM[(Group membership)] --> CS
@@ -193,41 +195,50 @@ The delivery path combines three pieces from 10.6: gateways that hold connection
 
 **Connection gateways.** Each device keeps one long-lived TLS connection to a gateway, chosen by a load balancer at connect time.
 
-- The gateway authenticates the device on connect, registers `device_id → gateway_id` in the session registry, and refreshes that entry with each heartbeat.
+- The gateway authenticates the device on connect, registers `device_id → gateway_id` in the session registry with a TTL, and renews those TTLs in batches every few minutes for all of its live connections rather than on every heartbeat.
 - It holds no state that can't be rebuilt: if it dies, its devices reconnect elsewhere and resync from their mailboxes.
 - It answers heartbeats locally. Forwarding 10 million pings per second to anything else would be pointless load.
 - On deploy, it drains: it stops accepting new connections and closes existing ones gradually, with clients reconnecting after a randomized delay, so a deploy doesn't produce a reconnect storm.
 
-**The session registry** maps each connected device to its gateway. It's an in-memory store sharded by `device_id`, with entries that expire if heartbeats stop (a device that vanished without disconnecting cleanly). It's allowed to be briefly wrong: a push to a gateway that no longer holds the device fails, and the message is still in the mailbox for the next sync.
+**The session registry** maps each connected device to its gateway. It's an in-memory store sharded by `device_id`, with entries that expire if the gateway stops renewing them (the gateway died, or the device vanished without disconnecting cleanly and the gateway dropped it after missed heartbeats). It's allowed to be briefly wrong: a push to a gateway that no longer holds the device fails, and the message is still in the mailbox for the next sync.
 
 **Store-and-forward mailboxes.** Every message copy is written to the recipient device's mailbox before any push. Pushing is an attempt to deliver sooner; the mailbox is what guarantees delivery. This is the "store first, then push" rule from 10.6, and it removes a whole class of failure cases. A gateway crash, a stale registry entry, a phone going through a tunnel: in each case the message is already stored, and the next sync delivers it.
 
 ```typescript
 export async function acceptMessage(env: SendFrame, sender: DeviceIdentity): Promise<AckFrame> {
-  // 1. Idempotency: a retry of an accepted message returns the original result.
-  const prior = await dedup.get(sender.deviceId, env.messageId);
-  if (prior) return { t: "ack", messageId: env.messageId, convSeq: prior.convSeq, serverTs: prior.serverTs };
+  // This instance owns the conversation and runs its sends one at a time (a per-conversation queue),
+  // so a retry arriving while the original is still in flight can't pass the dedup check too.
+  return conversationQueue(env.conversationId).run(async () => {
+    // 1. Idempotency: a retry of an accepted message returns the original result.
+    const prior = await dedup.get(sender.deviceId, env.messageId);
+    if (prior) return { t: "ack", messageId: env.messageId, convSeq: prior.convSeq, serverTs: prior.serverTs };
 
-  // 2. This instance owns the conversation, so it's the only writer of its sequence.
-  const conv = await conversations.loadOwned(env.conversationId);
-  await authorizeSend(sender, conv, env.envelopes); // member? envelopes cover exactly the current devices?
+    const conv = await conversations.loadOwned(env.conversationId);
+    await authorizeSend(sender, conv, env.envelopes); // member? envelopes cover exactly the current devices?
 
-  const convSeq = conv.nextSeq++;
-  const serverTs = Date.now();
+    // 2. Reserve the sequence number durably before any mailbox row carries it. The write is
+    //    conditional on this instance's lease. If the owner dies after it, the next owner starts
+    //    above it: a number can be skipped (a visible gap) but never reused for another message.
+    const convSeq = conv.nextSeq;
+    await conversations.persistSeq(conv.id, convSeq + 1, { leaseToken: conv.leaseToken });
+    conv.nextSeq = convSeq + 1;
+    const serverTs = Date.now();
 
-  // 3. Durable before acknowledging: one mailbox row per recipient device.
-  const rows = env.envelopes.map((e) => ({
-    deviceId: e.deviceId, conversationId: conv.id, convSeq,
-    messageId: env.messageId, sender: sender.deviceId, ciphertext: e.ciphertext, serverTs,
-  }));
-  await mailboxes.appendAll(rows);            // assigns inbox_seq per device; replicated write
-  await conversations.persistSeq(conv.id, conv.nextSeq);
-  await dedup.put(sender.deviceId, env.messageId, { convSeq, serverTs }, { ttlDays: 7 });
+    // 3. Durable before acknowledging: one mailbox row per recipient device.
+    const rows = env.envelopes.map((e) => ({
+      deviceId: e.deviceId, conversationId: conv.id, convSeq,
+      messageId: env.messageId, sender: sender.deviceId, ciphertext: e.ciphertext, serverTs,
+    }));
+    await mailboxes.appendAll(rows);            // assigns inbox_seq per device; replicated write
+    // A crash here, before the dedup entry, lets a retry be stored again under a new conv_seq.
+    // Receivers drop it by message_id (below), so it's never displayed twice.
+    await dedup.put(sender.deviceId, env.messageId, { convSeq, serverTs }, { ttlDays: 7 });
 
-  // 4. Best-effort push after the durable write; failures are fine, sync will catch up.
-  for (const row of rows) void pushOrNotify(row);
+    // 4. Best-effort push after the durable write; failures are fine, sync will catch up.
+    for (const row of rows) void pushOrNotify(row);
 
-  return { t: "ack", messageId: env.messageId, convSeq, serverTs }; // the single tick
+    return { t: "ack", messageId: env.messageId, convSeq, serverTs }; // the single tick
+  });
 }
 
 async function pushOrNotify(row: MailboxRow): Promise<void> {
@@ -239,7 +250,7 @@ async function pushOrNotify(row: MailboxRow): Promise<void> {
 
 **Sync on reconnect.** When a device connects, it sends the last `inbox_seq` it processed. The server streams every mailbox row after it, in order, then switches to live pushes. Because mailbox rows are only deleted after the device acknowledges them, a device that was offline for a week gets everything (up to the 30-day TTL).
 
-**Offline devices and push notifications.** A phone whose app is suspended has no connection. The chat service asks APNs or FCM to wake it (11.11), and the app connects and syncs. Since content is encrypted end to end, the push carries no message text, or carries an encrypted payload that the app decrypts locally to show a notification.
+**Offline devices and push notifications.** A phone whose app is suspended has no connection. The chat service puts a wake-up request on a message queue (5.11), and notification workers call APNs or FCM (11.11), so a slow push provider never backs up message acceptance. The app wakes, connects and syncs. Since content is encrypted end to end, the push carries no message text, or carries an encrypted payload that the app decrypts locally to show a notification.
 
 ### Message IDs and duplicates
 
@@ -264,9 +275,9 @@ Users expect everyone in a conversation to see the same order, and replies after
 **The design: one sequencer per conversation.** Each conversation is owned by exactly one chat service instance at a time (assigned by hashing `conversation_id` over instances, with leases so ownership moves cleanly on failure, 7.4). The owner assigns `conv_seq` by incrementing a counter: 1, 2, 3, .... Every device displays the conversation in `conv_seq` order. Because one place assigns the numbers, there's exactly one order, and every participant sees the same one.
 
 - **Per-sender order is preserved by the client.** A client sends its messages one at a time per conversation, or pipelines them with a client sequence number the owner checks, so two messages from the same person can't be accepted out of order.
-- **Gaps are visible.** If a device has seq 41 and receives 43, it knows 42 exists, so it can wait for it or request it rather than displaying a hole silently.
+- **Gaps are visible.** If a device has seq 41 and receives 43, it knows 42 exists, so it can wait for it or request it rather than displaying a hole silently. If 42 was reserved by an owner that died before using it, the current owner answers the request with "never used", and the device stops waiting.
 - **The timestamp is for display only.** "10:42" under a message comes from `server_ts`. Order never does.
-- **Ownership failover:** if the owner dies, another instance takes the lease, reads the persisted `next_seq` and continues. Sequence numbers are persisted with each accept (or allocated in small blocks), so a new owner never reuses one.
+- **Ownership failover:** if the owner dies, another instance takes the lease, reads the persisted `next_seq` and continues. Each number is persisted (or allocated in small blocks) *before* a mailbox row uses it, and the write is fenced by the lease, so a new owner never reuses one. A stale owner that still thinks it holds the lease has its writes rejected.
 
 One sequencer per conversation is a bottleneck only if one conversation receives thousands of messages per second, which a chat with at most 1,000 members doesn't. Across billions of conversations, the load spreads evenly.
 
@@ -297,6 +308,7 @@ A message to a group of 500 members, each with an average of 2 devices, has to r
 - Every recipient needs the message durably in their own mailbox anyway, for offline delivery.
 - Groups are capped (1,000 members), so a fan-out is at most a few thousand writes, batched per mailbox shard and pushed per gateway (one frame per gateway listing its local devices, not one network call per device).
 - Mailbox rows are deleted after delivery, so the storage cost of the fan-out is temporary.
+- The cost is the single tick. It waits for up to a couple of thousand mailbox writes across shards, so one slow shard delays a large group's send. An alternative is to acknowledge once the message is in a durable per-group log and write the mailboxes from that log asynchronously. That gives a faster tick, but the invariant becomes "in the group log", and sync must also read that log.
 
 **Membership consistency.** A message must go to exactly the members at the moment it's sent. The owner serializes membership changes into the same sequence as messages ("Ali added Sara" is `conv_seq` 812), so every message is clearly before or after each change, and the sender's envelope must match the current member list (`members_version`). If the sender's view is stale, the server rejects it with the new list, and the client re-encrypts for the right devices.
 
@@ -340,7 +352,7 @@ What this means for the server design (9.3):
 
 So spam and abuse defenses must rely on metadata and user reports. Multi-device support means encrypting for each device. Backups must be encrypted with a key the server doesn't hold. And the key directory becomes the most security-critical service in the system.
 
-### Multiple devices
+### Multiple devices (if asked)
 
 Each linked device (phone, desktop, web) is a separate device with its own keys and its own mailbox:
 
@@ -409,17 +421,17 @@ The trap: Holding undelivered messages only in the gateway's memory, or dependin
 
 Answer: Each conversation is owned by one chat service instance at a time, which assigns an increasing `conv_seq` to every accepted message. All devices order by `conv_seq`. Clients send their own messages in order, so per-sender order is preserved, and gaps in the sequence are visible to the receiver. Timestamps are shown for display only. Ownership moves with a lease on failure, and the new owner continues from the persisted counter.
 
-The trap: Ordering by timestamps from different machines, which differ by clock skew and can't break ties consistently.
+The trap: "Sort by the server timestamp; the servers run NTP." Clocks on different machines still differ by milliseconds, so two quick messages can appear in different orders on different phones, and ties have no consistent rule.
 
 **Q (High): My network drops right after I hit send, and the app retries. How do you avoid a duplicate?**
 
 Answer: The client generates a unique `message_id` when the user hits send and reuses it on every retry. The server checks `(sender_device_id, message_id)` before assigning a sequence number; if it has already accepted that message, it returns the original acknowledgement and sequence number without storing anything new. Receiving devices also ignore message IDs they've already displayed, in case a push and a sync both deliver the same row. At-least-once delivery plus deduplication at both ends gives exactly-once display.
 
-The trap: Retries without message IDs, or IDs assigned by the server, which the client never receives when the acknowledgement is lost.
+The trap: "The server assigns each message an ID when it stores it." The lost acknowledgement is exactly what would have carried that ID back, so the retry looks new and is delivered twice.
 
 **Q (High): How does a message find the server holding the recipient's connection?**
 
-Answer: Every device keeps a persistent connection to a gateway. On connect, the gateway writes `device_id → gateway_id` to a session registry, an in-memory store sharded by device, with a TTL refreshed by heartbeats. After storing a message, the chat service looks up each recipient device and sends the message to that gateway, which writes it to the socket. If the entry is missing or stale, the push fails harmlessly: the message is already in the mailbox and arrives on the next sync. Group pushes are batched per gateway.
+Answer: Every device keeps a persistent connection to a gateway. On connect, the gateway writes `device_id → gateway_id` to a session registry, an in-memory store sharded by device, with a TTL the gateway renews in batches. After storing a message, the chat service looks up each recipient device and sends the message to that gateway, which writes it to the socket. If the entry is missing or stale, the push fails harmlessly: the message is already in the mailbox and arrives on the next sync. Group pushes are batched per gateway.
 
 The trap: Broadcasting every message to every gateway, or treating the registry as authoritative so a stale entry loses messages.
 
@@ -439,7 +451,7 @@ The trap: Having the sender's phone encrypt and send 1,000 separate copies, or u
 
 Answer: Presence is subscription-based. A client subscribes to a contact's presence only while viewing a chat with them, gets the current state, and receives changes until it unsubscribes. Online is a live connection with recent heartbeats, with a grace period of 10–30 seconds before showing offline to avoid flicker. Last seen is written on disconnect, not on every action. Typing indicators go only to people viewing the conversation, are rate-limited, and are never stored or queued. Privacy settings are checked at subscription time.
 
-The trap: Pushing every presence change to every contact, which costs trillions of messages a day that almost nobody is looking at.
+The trap: "When a user comes online, notify all their contacts." That's about 12 trillion pushes a day, almost all to people who aren't looking.
 
 **Q (Medium): With end-to-end encryption, what can the server see, and how does that change the design?**
 

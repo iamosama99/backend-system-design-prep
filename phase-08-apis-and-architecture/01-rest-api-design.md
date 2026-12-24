@@ -4,8 +4,7 @@
 
 | | |
 |---|---|
-| Resources | Nouns in URLs (`/orders/123/items`), actions expressed by HTTP methods, not verbs in paths |
-| Methods | GET, PUT and DELETE are idempotent; POST isn't, so retried POSTs need an `Idempotency-Key`; PATCH is idempotent only if the patch is absolute |
+| Resources and methods | Nouns in URLs (`/orders/123/items`), verbs as HTTP methods. GET, PUT and DELETE are idempotent; POST isn't, so retried POSTs need an `Idempotency-Key`; PATCH is idempotent only if the patch is absolute |
 | Pagination | Cursor (keyset) pagination for large or changing collections; offset only for small, stable ones |
 | Versioning | Add, never change or remove; when a breaking change is unavoidable, version it (`/v2/` or a dated version header) and run both |
 | Long operations | `202 Accepted` with a status URL the client polls, or a webhook when it's done |
@@ -133,14 +132,21 @@ async function listOrders(customerId: string, limit: number, cursor?: string) {
   const after = cursor ? decode(cursor) : null;
 
   // Index on (customer_id, created_at DESC, id DESC). The id breaks ties so no row is skipped
-  // when two orders share a timestamp.
+  // when two orders share a timestamp. Two query shapes rather than `($2 IS NULL OR ...)`,
+  // so the planner always sees a plain index seek.
+  const params: unknown[] = [customerId];
+  let seek = "";
+  if (after) {
+    params.push(after.createdAt, after.id);
+    seek = "AND (created_at, id) < ($2::timestamptz, $3)";
+  }
+  params.push(pageSize + 1); // one extra row to know if there's more
   const { rows } = await db.query(
     `SELECT id, created_at, total FROM orders
-     WHERE customer_id = $1
-       AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
+     WHERE customer_id = $1 ${seek}
      ORDER BY created_at DESC, id DESC
-     LIMIT $4`,
-    [customerId, after?.createdAt ?? null, after?.id ?? null, pageSize + 1], // one extra to know if there's more
+     LIMIT $${params.length}`,
+    params,
   );
 
   const hasMore = rows.length > pageSize;
@@ -319,7 +325,7 @@ For internal APIs with known clients, versioning is often replaced by **expand a
 
 **Q (High): Design the API for listing a user's orders, when users can have hundreds of thousands of orders and new ones arrive constantly.**
 
-Answer: `GET /orders?limit=50&cursor=...`, scoped to the authenticated user, sorted by `(created_at DESC, id DESC)` with an index on `(customer_id, created_at, id)`. The response returns the page and an opaque `next_cursor` encoding the last row's `created_at` and `id`; the next query seeks with `(created_at, id) < (cursor values)`. Every page costs the same, and new orders at the top don't shift later pages. Cap `limit` at 100, support a few indexed filters (status, date range), and don't return a total count by default because `COUNT(*)` over a big table is expensive.
+Answer: `GET /orders?limit=50&cursor=...`, scoped to the authenticated user, sorted by `(created_at DESC, id DESC)` with an index on `(customer_id, created_at DESC, id DESC)`. The response returns the page and an opaque `next_cursor` encoding the last row's `created_at` and `id`; the next query seeks with `(created_at, id) < (cursor values)`. Every page costs the same, and new orders at the top don't shift later pages. Cap `limit` at 100, support a few indexed filters (status, date range), and don't return a total count by default because `COUNT(*)` over a big table is expensive.
 
 The trap: offset pagination over large or changing data, which makes deep pages slow and repeats or skips rows as new orders arrive.
 

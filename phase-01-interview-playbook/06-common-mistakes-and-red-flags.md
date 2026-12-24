@@ -8,8 +8,7 @@
 | Under-engineering | No redundancy, no plan for failure, a design that only works when everything goes right |
 | Estimates that contradict the design | Numbers from Estimation that the architecture quietly ignores |
 | Name-dropping | A tool named with no explanation of what it does or why it's there |
-| Not listening | Ignoring a stated constraint or re-asking something already answered |
-| Defensiveness | Treating a hint or pushback as an attack instead of information |
+| Not listening, defensiveness | Ignoring a stated constraint, or treating a hint or pushback as an attack instead of information |
 
 ## What Is This?
 
@@ -41,7 +40,7 @@ A design that's never asked "what happens when this component is down" hasn't ac
 
 ### Estimates that contradict the design
 
-If Estimation produced "4,000 reads/second" and the design then has no cache and a single database instance, the numbers and the architecture disagree, and an attentive interviewer will notice the gap immediately. Estimates exist to be used — a number stated early and never referenced again is a sign the estimation step was performed as a ritual, not as an input to the design (1.2's trap).
+If Estimation produced "40,000 reads/second" and the design then has no cache and a single database instance, the numbers and the architecture disagree: one Postgres instance serves a few thousand to tens of thousands of simple queries a second (4.1), so that read rate needs a cache or several replicas, and an attentive interviewer will notice the gap immediately. Estimates exist to be used — a number stated early and never referenced again is a sign the estimation step was performed as a ritual, not as an input to the design (1.2's trap).
 
 ### Name-dropping tools
 
@@ -49,7 +48,7 @@ Saying "I'd use Kafka here" without being able to explain what a partition is, w
 
 ### Not listening
 
-Re-asking something the interviewer already told you, or designing in a direction they explicitly steered you away from a few minutes earlier, signals that their input isn't being incorporated — which matters because driving the conversation (1.1) is supposed to be a back-and-forth, not two monologues running in parallel.
+Re-asking something the interviewer already told you, or designing in a direction they explicitly steered you away from a few minutes earlier, signals that their input isn't being incorporated — which matters because driving the conversation (1.1) is supposed to be a back-and-forth, not two monologues running in parallel. Asking for a repeat or a clarification is not the same thing: it's normal, and far cheaper than guessing. The red flag is re-asking something that was clearly answered a few minutes ago.
 
 ### Defensiveness
 
@@ -85,27 +84,27 @@ The trap: Stating a strong availability number in Requirements and then never re
 
 **Q (High): The interviewer asks, "what happens if the cache goes down?" and your actual answer is "it shouldn't." What's wrong with that, and what should you say instead?**
 
-Answer: "It shouldn't" isn't an answer to a failure-mode question — the interviewer is asking what happens when it does, not whether it's likely. The better answer names the actual behavior: requests fall back to the database directly, which now has to absorb load it was previously shielded from, and if that load is more than the database can take, you get a thundering herd; naming that risk and a mitigation (request coalescing, a brief rate limit, pre-warming) is the real answer.
+Answer: "It shouldn't" isn't an answer to a failure-mode question — the interviewer is asking what happens when it does, not whether it's likely. The better answer names the actual behavior: requests fall back to the database directly, which now has to absorb load it was previously shielded from, and if that load is more than the database can take, you get a thundering herd; naming that risk and a mitigation is the real answer: shed or rate-limit load to the database and coalesce duplicate requests while the cache is down, run the cache with replicas so one node failing doesn't empty it, and warm it before sending full traffic back.
 
 The trap: Treating "that shouldn't happen" as a sufficient response to a direct failure-mode question.
 
-**Q (Medium): A candidate says "I'll use DynamoDB for this" and the interviewer asks "why not Postgres?" The candidate says "DynamoDB scales better." What's missing?**
+**Q (Medium): You said "events go through Kafka." The interviewer asks how ordering works and what happens when a consumer falls behind. What does a passing answer sound like?**
 
-Answer: A reason specific to this problem's access pattern — DynamoDB's advantage over Postgres isn't "scales better" in the abstract (Postgres scales a long way with replicas and sharding, per 5.5's trap); it's usually about a specific access pattern (simple key-based lookups with very high and unpredictable write throughput, no need for joins or multi-row transactions) that suits a managed key-value store's strengths. Without naming that access pattern, the justification is just a reputation, not a reason.
+Answer: Ordering holds only within a partition, so you pick a partition key that keeps related events together (all events for one order go to the same partition) and accept no ordering across keys. A slow consumer doesn't lose data: messages stay in the log until the retention limit, the consumer's lag grows, and you fix it by adding consumers (up to one per partition) or speeding up processing. If lag outlasts retention, unread messages are deleted. If you can't say this much, name a tool you can defend, such as "a queue with at-least-once delivery," and describe its properties instead.
 
-The trap: Reaching for "it scales better" as a universal justification instead of connecting the choice to this problem's actual queries.
+The trap: Answering the follow-up with the tool's reputation ("Kafka is built for scale, it handles that") because the name was dropped without knowing how it works.
+
+**Q (Medium): You've put a cache in front of the database. The interviewer asks "what if you just added read replicas instead?" How do you respond?**
+
+Answer: Explore it out loud before deciding. Replicas keep a single source of truth with no invalidation logic, but each one costs a full database server and adds replication lag; a cache is cheaper per read and faster, but adds staleness and a failure mode. Compare the two against this design's numbers, then either keep the cache and say why ("40,000 reads a second would need several replicas; the cache does it with a couple of nodes") or switch, or combine them. The hint may be steering you toward something you missed, such as data that changes too often to cache well.
+
+The trap: "No, the cache is better," defending the original choice before considering the suggestion, which treats a hint as an attack.
 
 **Q (Medium): How do you recover gracefully from realizing, mid-interview, that an earlier decision was wrong?**
 
 Answer: Say so plainly and update it — "actually, now that we've added multi-region, I don't think single-leader replication is the right call anymore; let me switch to [alternative] because [reason]" — rather than quietly hoping it doesn't come up again, or defending it past the point it still holds. Interviewers generally read a clean correction as a strength, not a weakness, because it shows the design is actually being reasoned about live rather than recited.
 
 The trap: Noticing the problem internally and saying nothing, hoping the interviewer doesn't notice either.
-
-**Q (Low): Is asking the interviewer to repeat or clarify something a red flag?**
-
-Answer: No — asking for a repeat or a clarification is normal and much better than guessing or silently proceeding on a wrong assumption. The red flag version is asking something that was already answered a few minutes earlier and clearly wasn't retained, which is different from a genuine request to repeat something that was unclear the first time.
-
-The trap: Avoiding a clarifying question out of a feeling that asking makes you look unprepared, when guessing wrong costs much more.
 
 ## Self-Assessment
 

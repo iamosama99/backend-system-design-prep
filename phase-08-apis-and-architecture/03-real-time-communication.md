@@ -4,8 +4,7 @@
 
 | | |
 |---|---|
-| Short polling | Client asks every few seconds. Simple and stateless, but slow to notice changes and wasteful when nothing changes |
-| Long polling | Server holds each request open until there's data or a timeout, then the client asks again. Near real-time over plain HTTP |
+| Polling | Short polling asks on a timer: simple and stateless, but slow and wasteful. Long polling holds each request until there's data or a timeout: near real-time over plain HTTP |
 | Server-sent events (SSE) | One long HTTP response streaming events from server to client. One-way, auto-reconnects with `Last-Event-ID`. The default for server-to-client updates |
 | WebSockets | A full-duplex connection upgraded from HTTP. For two-way, frequent, low-latency messages: chat, games, collaborative editing |
 | Webhooks | Server-to-server: your server POSTs an event to a URL the customer registered. Needs signatures, retries and idempotent receivers |
@@ -98,17 +97,29 @@ app.get("/streams/orders/:orderId", async (req, res) => {
   });
   res.flushHeaders();
 
-  const send = (e: { seq: number; type: string; data: unknown }) =>
-    res.write(`id: ${e.seq}\nevent: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
-
-  // 1. Replay anything missed while disconnected, from durable storage, not from memory.
+  type Ev = { seq: number; type: string; data: unknown };
   const lastSeen = Number(req.header("Last-Event-ID") ?? 0);
+  let sentUpTo = lastSeen;
+  const send = (e: Ev) => {
+    if (e.seq <= sentUpTo) return; // replay and live overlap: dedupe by seq
+    sentUpTo = e.seq;
+    res.write(`id: ${e.seq}\nevent: ${e.type}\ndata: ${JSON.stringify(e.data)}\n\n`);
+  };
+
+  // 1. Subscribe first, buffering live events, so nothing published during the replay is missed.
+  //    Pub-sub means any server can serve this connection.
+  const buffered: Ev[] = [];
+  let replaying = true;
+  const unsubscribe = pubsub.subscribe(`order:${orderId}`, (e: Ev) => (replaying ? buffered.push(e) : send(e)));
+
+  // 2. Then replay anything missed while disconnected, from durable storage, not from memory.
   for (const e of await eventStore.since(orderId, lastSeen)) send(e);
 
-  // 2. Then follow live events through pub-sub, so any server can serve this connection.
-  const unsubscribe = pubsub.subscribe(`order:${orderId}`, send);
+  // 3. Drain the buffer and go live; send() drops whatever the replay already covered.
+  for (const e of buffered) send(e);
+  replaying = false;
 
-  // 3. A comment line every 15 s keeps proxies and load balancers from closing an idle connection.
+  // 4. A comment line every 15 s keeps proxies and load balancers from closing an idle connection.
   const heartbeat = setInterval(() => res.write(": ping\n\n"), 15_000);
 
   req.on("close", () => {
@@ -118,7 +129,7 @@ app.get("/streams/orders/:orderId", async (req, res) => {
 });
 ```
 
-(A production version subscribes before replaying and drops duplicates by sequence number, so an event published between the two steps isn't missed.)
+The order matters: subscribe first, then replay, dedupe by seq. Replaying first would miss any event published between the end of the replay and the start of the subscription. This relies on `seq` increasing per order.
 
 SSE's strengths: it's plain HTTP, so it passes through proxies, load balancers, authentication middleware and HTTP/2 multiplexing unchanged; reconnection and resume are built into the browser; and it's simple to implement. Its limits: it's one-way (the client sends anything else with normal HTTP requests), text only, and the browser `EventSource` can only make GET requests without custom headers, so authentication uses cookies or a short-lived token in the URL. Over HTTP/1.1, browsers allow about 6 connections per origin, which SSE streams can use up when a user opens several tabs; HTTP/2 removes that limit by multiplexing. LLM token streaming is a common modern use (5.20).
 
@@ -141,7 +152,8 @@ What it leaves to you:
 
 - **Reconnection.** The browser API doesn't reconnect. Your client must detect the drop, reconnect with backoff and jitter, and resume.
 - **Resume.** There's no `Last-Event-ID`; you design your own sequence numbers and replay.
-- **Liveness.** Ping/pong frames exist in the protocol, but you must send them and act on missing replies; otherwise a dead connection (a phone that walked into a tunnel) looks open for minutes.
+- **Liveness.** The server sends protocol ping frames and closes connections that don't answer with a pong; otherwise a dead connection (a phone that walked into a tunnel) looks open for minutes. Browser JavaScript can't send protocol pings, so a client that wants to detect a dead server needs an app-level heartbeat message.
+- **Authentication and origin.** The browser `WebSocket` API can't set an `Authorization` header. Authenticate with a cookie, a short-lived single-use ticket in the URL (fetched over a normal authenticated request), or a token in the first message, accepting nothing else until it's verified. Browsers send cookies on cross-site upgrade requests, so check the `Origin` header against an allowlist; otherwise any website can open a connection as the logged-in user (cross-site WebSocket hijacking). Long-lived connections also outlive tokens: re-check or close when the session expires.
 - **A message protocol.** WebSockets carry raw frames; you define message types, acknowledgments, errors and versioning.
 - **Infrastructure fit.** Proxies and load balancers must support the upgrade, and HTTP-level middleware (auth, rate limiting, logging) sees only the initial request.
 
@@ -166,6 +178,7 @@ A request-response server is stateless between requests: any server can take any
 - **Heartbeats.** Load balancers, NATs and proxies close connections that look idle (AWS ALB's default idle timeout is 60 seconds). Send a heartbeat more often than the shortest idle timeout on the path.
 - **Uneven load.** Load balancers balance new connections, not existing ones. After a scale-out, new servers sit empty while old ones stay full, until connections churn. Some systems ask a fraction of clients on overloaded servers to reconnect.
 - **Deploys.** Restarting a server drops every connection on it. Drain gradually: stop accepting new connections, tell clients to reconnect elsewhere (a close message, or just closing them in batches), and wait.
+- **Slow consumers.** A client on a poor network reads more slowly than messages are published. Its socket's outbound buffer grows (the `ws` library reports it as `bufferedAmount`), and thousands of such clients exhaust memory. Bound each connection's outbound queue; when it's full, drop or coalesce messages that newer ones supersede (typing indicators, positions, counters), or close the connection and let the client resume from its sequence number. This is backpressure (8.7) applied per connection.
 - **Reconnect storms.** If a server with 100,000 connections dies, or a network blip drops everyone, all those clients reconnect at once and hit authentication, the connection registry and the replay store together. Clients must reconnect with exponential backoff and **jitter** (8.6), and the server should be able to shed reconnections (8.7).
 
 ### Scaling WebSockets (and SSE)
@@ -190,7 +203,7 @@ graph LR
 1. **Connection servers** terminate WebSockets or SSE, authenticate, and track which users and channels each local connection is subscribed to. They don't own any data.
 2. **App services** handle the logic (store a chat message, update a document) over normal request paths, and write the durable record first.
 3. **Fan-out** goes through pub-sub (5.12): the app publishes "new message in conversation 42"; every connection server subscribed to that channel receives it and writes it to its local sockets. Alternatively, a **connection registry** maps user ID to connection server, so a message for one user is routed to exactly the right server.
-4. **On reconnect**, the client lands on any connection server, sends its last sequence number, and is replayed what it missed **from the durable store**. The connection server holds nothing that can't be rebuilt.
+4. **On reconnect**, the client lands on any connection server and sends its last sequence number. The server subscribes first, then replays what was missed **from the durable store**, deduping by seq. The connection server holds nothing that can't be rebuilt.
 
 That last point is the difference between a system that survives server restarts and one that loses messages: if the only copy of "messages not yet delivered to Ana" is in the memory of the server Ana was connected to, a deploy loses them. Sticky sessions aren't needed for WebSockets after the upgrade (the connection itself is pinned), and shouldn't be relied on to route reconnects back to "their" server. 10.6 covers fan-out to millions of connections in depth.
 
@@ -219,15 +232,16 @@ const TOLERANCE_SECONDS = 300;
 
 function verifyWebhook(rawBody: Buffer, headers: Record<string, string>, secret: string): boolean {
   const id = headers["webhook-id"];
+  const signatures = headers["webhook-signature"];
   const timestamp = Number(headers["webhook-timestamp"]);
-  if (!id || !Number.isFinite(timestamp)) return false;
+  if (!id || !signatures || !Number.isFinite(timestamp)) return false;
   if (Math.abs(Date.now() / 1000 - timestamp) > TOLERANCE_SECONDS) return false; // replay protection
 
   // Sign the raw bytes as received. Re-serializing parsed JSON changes whitespace and key order.
   const expected = createHmac("sha256", secret).update(`${id}.${timestamp}.${rawBody}`).digest();
 
   // The header can carry several signatures during secret rotation: accept any valid one.
-  return headers["webhook-signature"].split(" ").some((sig) => {
+  return signatures.split(" ").some((sig) => {
     const [, value] = sig.split(",");
     const given = Buffer.from(value ?? "", "base64");
     return given.length === expected.length && timingSafeEqual(given, expected); // constant-time compare
@@ -237,6 +251,8 @@ function verifyWebhook(rawBody: Buffer, headers: Record<string, string>, secret:
 
 **Retries.** The receiver's server will sometimes be down, slow or returning errors. The sender treats any non-2xx response or timeout as a failure and retries with exponential backoff over hours or days (Stripe retries for up to three days). Deliveries go through a queue (5.11), with a per-endpoint delivery log customers can inspect and replay from, and endpoints that fail for days are disabled with a notification. One slow customer endpoint must not hold up deliveries to others, so isolate delivery per endpoint (8.6 bulkheads).
 
+**Safe delivery.** The customer chooses the URL, so the delivery workers make HTTP requests to arbitrary addresses from inside your network. A customer who registers `http://169.254.169.254/...` (the cloud metadata endpoint) or an internal admin host can read the responses through the delivery log: server-side request forgery (SSRF). Resolve the hostname and reject private, loopback and link-local addresses at delivery time, not only at registration, because DNS can change in between. Don't follow redirects, send traffic out through an egress proxy from an isolated network, and don't show full response bodies.
+
 **Idempotent receivers.** Retries mean duplicates: the receiver processed an event but its 200 was lost, so the sender sends it again. Receivers deduplicate by event ID (7.6), recording it in the same transaction as the effect. Receivers should also acknowledge fast (return 200 after storing the event) and process asynchronously, so slow processing doesn't trigger timeouts and retries. Webhooks aren't ordered either: `payment.refunded` can arrive before `payment.succeeded` after a retry. Receivers that care about order check a version or timestamp, or treat the webhook as a nudge and fetch the current state from the API.
 
 **Check yourself:** A connection server holding 80,000 WebSocket connections is restarted during a deploy. Walk through what each client does, and what makes sure no chat message is lost.
@@ -245,7 +261,7 @@ function verifyWebhook(rawBody: Buffer, headers: Record<string, string>, secret:
 
 - **Polling vs push:** polling is stateless and trivial to scale, but wastes requests and adds latency up to the interval. Push delivers instantly, but every connected client costs a held connection and the system must handle reconnects.
 - **SSE vs WebSockets:** SSE is plain HTTP with built-in reconnect and resume, and works with existing HTTP infrastructure; it's one-way and text-only. WebSockets are two-way and binary-capable, with lower per-message overhead, but you build reconnection, resume, heartbeats and a message protocol yourself. Choose WebSockets when the client sends frequently on the same channel.
-- **Pub-sub broadcast vs connection registry:** broadcasting every event to every connection server is simple but sends each server messages it mostly drops. A registry routes each message to the one server holding the user, at the cost of keeping the registry correct as connections come and go. Channels with many subscribers (a live sports score) suit broadcast; per-user delivery suits a registry.
+- **Subscription pub-sub vs connection registry:** with subscription pub-sub, each connection server subscribes to the channels its clients are in, and every subscribed server receives each event. It's simple and suits channels with many subscribers (a live sports score). For per-user delivery it means millions of tiny channels with constant subscribe and unsubscribe traffic. A registry routes each message to the one server holding the user, at the cost of keeping the registry correct as connections come and go.
 - **Webhooks vs polling for integrations:** webhooks deliver promptly and save the customer from polling, but require signatures, retries, delivery logs and customers with a reachable, idempotent endpoint. Many providers offer both: webhooks as the trigger, plus a list endpoint (`GET /events?after=`) for catching up after an outage.
 - **Webhook payload: full data vs thin notification:** full payloads save a round trip but can be stale or out of order by the time they're processed; thin "something changed, fetch it" notifications always lead to current data, at the cost of an extra API call.
 
@@ -261,13 +277,14 @@ function verifyWebhook(rawBody: Buffer, headers: Record<string, string>, secret:
 ## Gotchas
 
 - **WebSockets for one-way updates where SSE is simpler.** Notifications, dashboards and progress bars only need server-to-client. SSE gives reconnection and resume for free and passes through HTTP infrastructure; client actions go over normal requests.
-- **Connection state in app servers with no plan for reconnects.** Connections drop on every deploy, network change and server failure. Keep connection servers stateless apart from sockets, give every event a sequence number, and replay missed events from a durable store on reconnect.
+- **Connection state in app servers with no plan for reconnects.** Connections drop on every deploy, network change and server failure. Keep connection servers stateless apart from sockets, give every event a sequence number, and on reconnect subscribe first, then replay from a durable store, deduping by seq.
 - **Webhooks without signature checks or retries.** Without signatures, anyone who learns the URL can forge events ("payment succeeded"). Without retries, every blip on the receiver's side loses events. Sign with HMAC over timestamp and raw body, verify in constant time, and retry with backoff for days.
 - **No heartbeats,** so load balancers silently close idle connections and servers keep dead ones open.
 - **Reconnecting without jitter,** so every client hammers the servers at the same instant after an outage.
 - **Webhook receivers that do slow work before returning 200,** causing timeouts, retries and duplicate processing.
 - **Verifying signatures over re-serialized JSON** instead of the raw body, so valid requests fail verification.
 - **Assuming webhooks arrive in order.**
+- **Delivering webhooks to any URL a customer registers,** letting them reach internal hosts and the cloud metadata endpoint (SSRF).
 
 **Check yourself:** You receive `subscription.cancelled` and then, ten seconds later, a retried `subscription.renewed` for the same subscription. What should your receiver do, and how does it know?
 
@@ -287,13 +304,13 @@ The trap: connection state in app servers with no plan for reconnects, so a rest
 
 **Q (High): How do you design webhooks so customers can trust and rely on them?**
 
-Answer: Sign every request: HMAC-SHA256 over an event ID, a timestamp and the raw body, with a per-customer secret, sent in a header; receivers verify in constant time and reject timestamps older than about 5 minutes to stop replays. Support multiple active secrets for rotation. Deliver through a queue with retries and exponential backoff over a few days, per-endpoint isolation so one slow customer doesn't delay others, a delivery log with manual replay, and automatic disabling with notification after persistent failure. Document that delivery is at-least-once and unordered: receivers deduplicate on event ID and return 200 quickly before processing. Offer an events list endpoint to catch up.
+Answer: Sign every request: HMAC-SHA256 over an event ID, a timestamp and the raw body, with a per-customer secret, sent in a header; receivers verify in constant time and reject timestamps older than about 5 minutes to stop replays. Support multiple active secrets for rotation. Because customers choose the URLs, block deliveries to private and metadata addresses (checked at delivery time) and send through an egress proxy. Deliver through a queue with retries and exponential backoff over a few days, per-endpoint isolation so one slow customer doesn't delay others, a delivery log with manual replay, and automatic disabling with notification after persistent failure. Document that delivery is at-least-once and unordered: receivers deduplicate on event ID and return 200 quickly before processing. Offer an events list endpoint to catch up.
 
 The trap: webhooks without signature checks or retries.
 
 **Q (High): A user's WebSocket connection drops for 30 seconds in a tunnel. How do they get the messages they missed?**
 
-Answer: Every message is written to a durable store with a per-conversation (or per-user) sequence number before it's pushed. The client tracks the highest sequence it has processed. On reconnect, to any server, it sends that number; the server replays everything after it from the store, then switches to live delivery, deduplicating by sequence number around the switch. The connection server's memory is never the only copy.
+Answer: Every message is written to a durable store with a per-conversation (or per-user) sequence number before it's pushed. The client tracks the highest sequence it has processed. On reconnect, to any server, it sends that number. The server subscribes to live events first, buffering them, then replays everything after that number from the store, then drains the buffer, deduping by seq so the overlap isn't delivered twice. The connection server's memory is never the only copy.
 
 The trap: relying on the connection server's memory or on sticky sessions to get the user back to "their" server.
 
@@ -305,7 +322,7 @@ The trap: sizing connection servers by requests per second rather than by concur
 
 **Q (Medium): You're the receiver of a payment provider's webhooks. How do you handle them?**
 
-Answer: Read the raw body, verify the signature and timestamp, and reject failures with 400 before parsing. Insert the event ID into a processed-events table with a unique constraint, store the event, and return 200 immediately; process asynchronously from a queue. Processing is idempotent on the event ID. Don't assume order: check the object's version or timestamp, or treat the webhook as a trigger and fetch the current state from the provider's API. Run a periodic reconciliation against the provider's events list in case deliveries were missed.
+Answer: Read the raw body, verify the signature and timestamp, and reject failures with 400 before parsing. Insert the event ID into a dedup table with a unique constraint, store the event, and return 200 immediately; process asynchronously from a queue. Processing is idempotent on the event ID. Don't assume order: check the object's version or timestamp, or treat the webhook as a trigger and fetch the current state from the provider's API. Run a periodic reconciliation against the provider's events list in case deliveries were missed.
 
 The trap: doing the business work before responding, so slow processing causes timeouts, retries and duplicates.
 

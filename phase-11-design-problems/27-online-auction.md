@@ -5,9 +5,9 @@
 | | |
 |---|---|
 | Core problem | Accept bids on millions of auctions so the highest valid bid always wins, even when thousands of bids hit one auction in its final seconds; show every watcher the current price live; and close each auction exactly on time |
-| Accepting bids | The auction row holds the current price, leader and version. A bid is applied by one **conditional update** (`WHERE version = ?` or `WHERE status = 'open' AND end_at > now()`), together with an append to the bids table, in one transaction. Never read-check-write in application code |
+| Accepting bids | The auction row holds the current price, leader and version. A bid is applied by one **conditional update** (`WHERE version = ?` or `WHERE status = 'open' AND end_at > clock_timestamp()`), together with an append to the bids table, in one transaction. Never read-check-write in application code |
 | Proxy bidding | Bidders give a hidden maximum; the system bids for them by the minimum increment. The leader's maximum is part of the auction state that the conditional update protects |
-| Time | **The server's clock decides.** A bid counts if it commits before `end_at` by the database's clock. Client countdowns are display only, corrected by a server time offset. Optional soft close extends the end when late bids arrive |
+| Time | **The server's clock decides.** A bid counts if its conditional update executes before `end_at` by the database's clock (`clock_timestamp()`, not the transaction-start `now()`). Client countdowns are display only, corrected by a server time offset. Optional soft close extends the end when late bids arrive |
 | Live updates | Watchers hold WebSocket or SSE connections; gateways subscribe per auction and receive **coalesced state** (latest price, leader, end time) a few times a second. Outbid alerts go to the user's own channel and push notifications |
 | Closing | Bids are already refused after `end_at`, so closing is safe even if late. A scheduler with a time-indexed job table runs an idempotent close (winner, reserve check, order, notifications) at `end_at` |
 | Biggest traps | Read-then-write bid checks that lose updates; trusting client clocks for the deadline; watchers polling for new bids |
@@ -98,15 +98,17 @@ Attempt this in 45 minutes before reading on: design an online auction site with
 | `auction_id`, `bid_id` | `bid_id` is a time-ordered ID |
 | `bidder_id`, `max_amount_minor` | what the bidder offered |
 | `received_at` | server time at acceptance |
-| `outcome` | `leading`, `outbid`, `rejected_too_low`, `rejected_closed` |
+| `outcome` | `pending` (while being decided), `leading`, `outbid`, `rejected_too_low`, `rejected_closed` |
 | `price_after_minor`, `auction_version` | the auction state this bid produced |
-| `idempotency_key` | unique per bidder, so retried submissions apply once |
+| `idempotency_key` | unique per `(auction_id, idempotency_key)`; inserting the row is the claim, so retried submissions apply once |
 
 **Close jobs** (scheduler, 5.17): `close_jobs(auction_id, run_at, status, lease_owner, lease_until, attempts)`, indexed on `(status, run_at)`.
 
 **Results:** `auction_results(auction_id, winner_id, final_price_minor, reserve_met, closed_at, order_id)`.
 
 **Watch lists:** `watches(user_id, auction_id)` for notifications and "my watched items"; live viewers aren't stored, they're connections.
+
+**Connection registry** (Redis, as in 10.6): `conn:{user_id} → set of gateway IDs`, written by gateways on connect with a short TTL refreshed by heartbeats. It's how a personal `outbid` message finds the user's live connections.
 
 **Outbox** for events: `BidAccepted`, `Outbid`, `AuctionExtended`, `AuctionClosed`.
 
@@ -121,16 +123,19 @@ graph LR
   PUB --> GW[Gateways<br/>subscribed per auction]
   GW -->|WebSocket / SSE| B
   K --> NOTIF[Notifications<br/>outbid, won, ending soon]
-  NOTIF --> B
+  NOTIF --> REG[(Connection registry<br/>user to gateways)]
+  NOTIF -->|personal outbid| GW
+  NOTIF -->|mobile push| B
+  GW -.register on connect.-> REG
   SCH[Scheduler<br/>close_jobs by run_at] --> CLOSE[Close worker<br/>idempotent]
   CLOSE --> DB
   CLOSE --> ORD[Order + payment]
-  API --> TIME[Server time in every response]
 ```
 
 - **Bids** go to the bid service, which applies them to the auction row with a conditional update and appends the bid, in one transaction, then publishes an event through the outbox.
 - **Live updates:** a publisher consumes auction events, keeps the latest state per auction, and sends coalesced updates to the gateways subscribed to that auction, which push them to viewers.
-- **Notifications:** outbid alerts go to the affected bidder's live connection and as push notifications.
+- **Notifications:** outbid alerts go to the affected bidder's live connections (found in the connection registry) and as push notifications.
+- **Server time:** every API response and live message carries `server_time`, so clients can correct their countdowns.
 - **Closing:** a scheduler fires close jobs at each auction's end time; the close worker finalises the result idempotently.
 
 ## API Design
@@ -186,10 +191,12 @@ UPDATE auctions
 SET current_price_minor = $bid, leader_id = $user, bid_count = bid_count + 1, version = version + 1
 WHERE auction_id = $id
   AND status = 'open'
-  AND end_at > now()                                    -- the database's clock, see below
+  AND end_at > clock_timestamp()                        -- the database's clock at this moment, see below
   AND $bid >= current_price_minor + $min_increment
 RETURNING version;
 ```
+
+`clock_timestamp()` rather than `now()`: in Postgres, `now()` is the time the **transaction started**. A bid whose transaction began at 19:59:59.9 and then waited a second for the row lock would still see `now()` before `end_at` and be accepted after the end. `clock_timestamp()` reads the clock when the condition is evaluated.
 
 If no row is updated, the bid lost the race or was too low or too late, and the service re-reads to tell the bidder which. Two concurrent bids serialise on the row lock: the second one's `WHERE` is evaluated against the first one's result, so 110 can't overwrite 120.
 
@@ -206,30 +213,45 @@ That logic is easiest in code, protected by **optimistic concurrency**: read the
 export async function placeBid(auctionId: string, bidderId: string, maxMinor: number, idemKey: string): Promise<BidResult> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const result = await db.tx(async tx => {
-      const dup = await tx.oneOrNone(`SELECT outcome, price_after_minor FROM bids WHERE auction_id = $1 AND idempotency_key = $2`,
-                                     [auctionId, idemKey]);
-      if (dup) return { kind: "done", value: fromStoredBid(dup) };                   // retried request
+      // Claim the idempotency key by inserting the bid row first. A concurrent retry with the same
+      // key blocks on the unique index until this transaction ends, then inserts nothing.
+      const bidId = newId("bid");
+      const claim = await tx.exec(
+        `INSERT INTO bids (auction_id, bid_id, bidder_id, max_amount_minor, received_at, outcome, idempotency_key)
+         VALUES ($1, $2, $3, $4, clock_timestamp(), 'pending', $5)
+         ON CONFLICT (auction_id, idempotency_key) DO NOTHING`,
+        [auctionId, bidId, bidderId, maxMinor, idemKey]);
+      if (claim.rowCount === 0) {                                                    // retried request
+        const prior = await tx.one(`SELECT outcome, price_after_minor FROM bids WHERE auction_id = $1 AND idempotency_key = $2`,
+                                   [auctionId, idemKey]);
+        return { kind: "done", value: fromStoredBid(prior) };
+      }
+      const record = (outcome: string, price: number | null, version: number | null) => tx.exec(
+        `UPDATE bids SET outcome = $3, price_after_minor = $4, auction_version = $5 WHERE auction_id = $1 AND bid_id = $2`,
+        [auctionId, bidId, outcome, price, version]);
 
-      const a = await tx.one(`SELECT *, now() AS db_now FROM auctions WHERE auction_id = $1`, [auctionId]);
-      if (a.status !== "open" || a.end_at <= a.db_now) return { kind: "done", value: { outcome: "rejected_closed" } };
+      const a = await tx.one(`SELECT *, clock_timestamp() AS db_now FROM auctions WHERE auction_id = $1`, [auctionId]);
+      if (a.status !== "open" || a.end_at <= a.db_now) {
+        await record("rejected_closed", null, null);                                // rejected bids are recorded too
+        return { kind: "done", value: { outcome: "rejected_closed" } };
+      }
 
-      const next = decide(a, bidderId, maxMinor);                                    // the proxy rules above
-      if (next.outcome === "rejected_too_low") return { kind: "done", value: next };
+      const next = decide(a, bidderId, maxMinor);       // the proxy rules above; soft close uses a.db_now
+      if (next.outcome === "rejected_too_low") {
+        await record("rejected_too_low", null, null);
+        return { kind: "done", value: next };
+      }
 
       const updated = await tx.exec(
         `UPDATE auctions SET current_price_minor = $1, leader_id = $2, leader_max_minor = $3,
                 bid_count = bid_count + 1, version = version + 1, end_at = $4
-         WHERE auction_id = $5 AND version = $6 AND status = 'open' AND end_at > now()`,
+         WHERE auction_id = $5 AND version = $6 AND status = 'open' AND end_at > clock_timestamp()`,
         [next.price, next.leaderId, next.leaderMax, next.endAt, auctionId, a.version]);
-      if (updated.rowCount === 0) return { kind: "retry" };                          // someone else changed it
+      if (updated.rowCount === 0) return { kind: "retry" };   // someone else changed it: roll back, claim included
 
-      await tx.exec(
-        `INSERT INTO bids (auction_id, bid_id, bidder_id, max_amount_minor, received_at, outcome,
-                           price_after_minor, auction_version, idempotency_key)
-         VALUES ($1, $2, $3, $4, now(), $5, $6, $7, $8)`,
-        [auctionId, newId("bid"), bidderId, maxMinor, next.outcome, next.price, a.version + 1, idemKey]);
+      await record(next.outcome, next.price, a.version + 1);
       await tx.exec(`INSERT INTO outbox (event_id, type, payload) VALUES ($1, 'BidAccepted', $2)`,
-                    [newId("evt"), { auctionId, version: a.version + 1, price: next.price, outbid: next.outbidUserId }]);
+                    [`bid:${bidId}`, { auctionId, version: a.version + 1, price: next.price, outbid: next.outbidUserId }]);
       return { kind: "done", value: next };
     });
     if (result.kind === "done") return result.value;
@@ -239,7 +261,8 @@ export async function placeBid(auctionId: string, bidderId: string, maxMinor: nu
 }
 ```
 
-- The `UPDATE` re-checks `version`, `status` and `end_at`, so the check and the write are one atomic step.
+- The `UPDATE` re-checks `version`, `status` and `end_at` (against `clock_timestamp()`), so the check and the write are one atomic step.
+- The bid row is inserted **first**, as the idempotency claim. A retry can't slip past a read that found nothing, because the unique index on `(auction_id, idempotency_key)`, not a prior read, decides. If the transaction rolls back for a version conflict, the claim rolls back with it and the next attempt claims again.
 - **Every bid is recorded,** including outbid and rejected ones, with the auction version it produced. That gives an audit trail and a deterministic history for disputes.
 - `SELECT ... FOR UPDATE` (pessimistic locking) works too: it locks the row while deciding, so there are no retries, but concurrent bidders queue behind the lock. With short transactions, a single row handles a few thousand bids a second either way.
 
@@ -257,15 +280,15 @@ Most auctions never need more than the conditional update. The single-writer pat
 
 **Whose clock?** Client clocks are wrong by seconds or minutes, and anyone can change theirs. If the server trusted a client-supplied timestamp ("I bid at 19:59:59"), a bidder could submit after the end with a forged time. So:
 
-- **A bid is in time if it commits before `end_at` by the database's clock.** The check is inside the conditional update (`end_at > now()`), so there's one clock and one atomic decision. Application servers' clocks don't matter, and neither do clients'.
-- If bids go through a single-writer queue instead, the bid's acceptance time is stamped by the bid service on receipt (servers are NTP-synchronised to within milliseconds), and the close event goes through the **same ordered queue**, so every bid stamped before the end is processed before the close.
+- **A bid is in time if its conditional update executes before `end_at` by the database's clock.** The check is inside the update (`end_at > clock_timestamp()`), so there's one clock and one atomic decision. Application servers' clocks don't matter, and neither do clients'. The close worker locks the same row, so a bid and the close are strictly ordered: once the row is `closed`, no later update can match.
+- If bids go through a single-writer actor instead, the bid's acceptance time is stamped by the bid service on receipt (servers are NTP-synchronised to within milliseconds). Queue position is **not** the deciding factor: a bid stamped at 19:59:59.998 on one host can reach the queue after a close event enqueued at 20:00:00.000. So the actor compares each bid's stamp with `end_at` itself, and on the close event it waits out a short grace period (longer than the worst stamp-to-queue delay) before finalising, then rejects anything stamped after `end_at`.
 
 **Client countdowns.** The countdown shown to users is computed from `end_at` and the client's estimate of server time. Each response includes `server_time`; the client keeps an offset (`server_time − local_time`, adjusted by half the round trip) and displays `end_at − (local_now + offset)`. A wrong phone clock then doesn't show a misleading countdown. The display is a convenience; the server decides.
 
 **Sniping and fairness.** In a hard-close auction, the winning strategy is to bid in the last second, giving others no time to respond. That rewards fast connections and bidding bots, and frustrates everyone else. Two design answers:
 
 - **Proxy bidding** makes sniping less useful: bidders enter the most they'll pay, and the system responds instantly on their behalf, so a sniper still has to beat everyone's true maximum.
-- **Soft close (anti-sniping):** if a bid is accepted in the final 2 minutes, `end_at` moves to 2 minutes after that bid. The auction ends only after 2 minutes with no bids, so everyone has a chance to respond. The extension happens in the same conditional update as the bid (`end_at = greatest(end_at, now() + interval '2 minutes')`) and is broadcast like any other state change. A cap on extensions prevents an auction running forever.
+- **Soft close (anti-sniping):** if a bid is accepted in the final 2 minutes, `end_at` moves to 2 minutes after that bid. The auction ends only after 2 minutes with no bids, so everyone has a chance to respond. The extension happens in the same conditional update as the bid (`end_at = greatest(end_at, clock_timestamp() + interval '2 minutes')`) and is broadcast like any other state change. A cap on extensions prevents an auction running forever.
 
 Which to use is a product decision; the system supports both. Network latency still differs between bidders, but with soft close it stops deciding outcomes.
 
@@ -303,7 +326,7 @@ Which to use is a product decision; the system supports both. Network latency st
 ```typescript
 export async function closeAuction(auctionId: string): Promise<void> {
   await db.tx(async tx => {
-    const a = await tx.one(`SELECT *, now() AS db_now FROM auctions WHERE auction_id = $1 FOR UPDATE`, [auctionId]);
+    const a = await tx.one(`SELECT *, clock_timestamp() AS db_now FROM auctions WHERE auction_id = $1 FOR UPDATE`, [auctionId]);
     if (a.status === "closed") return;                                   // already done: run twice safely
     if (a.end_at > a.db_now) {                                           // extended by a late bid
       await scheduler.reschedule(tx, auctionId, a.end_at);
@@ -328,7 +351,7 @@ export async function closeAuction(auctionId: string): Promise<void> {
 - **Reserve not met:** no winner; the seller can relist or make a second-chance offer to the highest bidder.
 - **Winner doesn't pay** by the deadline: the order is cancelled, the bidder gets a strike, and the seller can offer the item to the next-highest bidder at their maximum bid.
 
-### Integrity of bidding
+### Integrity of bidding (if asked)
 
 - **Shill bidding** (sellers or their friends bidding up their own items) is checked: sellers can't bid on their own auctions; patterns of accounts that bid on one seller's items and never win are flagged.
 - **Bid retraction** is rare and controlled (an obvious typo, within limits). It's an explicit event that recomputes the auction state from the remaining bids, not a deletion.
@@ -341,7 +364,7 @@ export async function closeAuction(auctionId: string): Promise<void> {
 |---|---|---|
 | Concurrent bids | Lower bid overwrites higher | Conditional update with version or status/end checks; bid append in the same transaction |
 | Hot auction | Retries and lock queues | Pessimistic lock with tiny transactions; single writer per hot auction; edge rejection of stale bids |
-| Late bids | Bids accepted after the end | `end_at > now()` by the database clock inside the update; close events in the same ordered queue |
+| Late bids | Bids accepted after the end | `end_at > clock_timestamp()` inside the update; in the single-writer path, the actor checks each bid's stamp against `end_at` |
 | Client clock skew | Misleading countdowns, forged times | Server time decides; clients correct their display with a server time offset |
 | Sniping | Unfair outcomes | Proxy bidding; optional soft close with capped extensions |
 | Polling watchers | Massive read load, late updates | Gateways with per-auction subscriptions; coalesced state pushes |
@@ -372,7 +395,8 @@ export async function closeAuction(auctionId: string): Promise<void> {
 ## Gotchas
 
 - **Read-then-write bid checks that lose updates.** Two bidders read the same price, both pass the check, and the later write wins even if it's lower. Decide with a conditional update (version or status and price conditions) or a row lock.
-- **Trusting client clocks for the deadline.** Clients are wrong or lying. Decide "in time" with `end_at > now()` on the database's clock inside the update, and use server time only to correct the displayed countdown.
+- **Trusting client clocks for the deadline.** Clients are wrong or lying. Decide "in time" with `end_at > clock_timestamp()` on the database's clock inside the update, and use server time only to correct the displayed countdown.
+- **Checking the deadline against `now()` in Postgres,** which is the transaction's start time, so a bid that waited on the row lock past the end still passes.
 - **Watchers polling for new bids.** A million watchers polling every 2 seconds is 500,000 requests a second for one auction. Push coalesced, versioned state through gateways subscribed per auction.
 - **A close job that's the only thing preventing late bids,** so a delayed scheduler lets bids in after the end.
 - **Non-idempotent closes,** producing two orders when the job runs twice.
@@ -383,15 +407,15 @@ export async function closeAuction(auctionId: string): Promise<void> {
 
 **Q (High): Two bids arrive on the same auction at the same moment. How do you make sure the higher one wins?**
 
-Answer: The decision is made atomically in the database. The bid service reads the auction with its version, computes the new state (including proxy rules), and writes it with `UPDATE ... WHERE auction_id = ? AND version = ? AND status = 'open' AND end_at > now()`, appending the bid in the same transaction. The second writer matches zero rows, re-reads the new state and re-decides against it. So 110 can never overwrite 120. A `SELECT ... FOR UPDATE` lock achieves the same by queueing.
+Answer: The decision is made atomically in the database. The bid service reads the auction with its version, computes the new state (including proxy rules), and writes it with `UPDATE ... WHERE auction_id = ? AND version = ? AND status = 'open' AND end_at > clock_timestamp()`, with the bid row claimed in the same transaction. The second writer matches zero rows, re-reads the new state and re-decides against it. So 110 can never overwrite 120. A `SELECT ... FOR UPDATE` lock achieves the same by queueing.
 
 The trap: Read-then-write bid checks that lose updates.
 
 **Q (High): A bid arrives right at the end. Who decides whether it counts?**
 
-Answer: The database's clock, inside the same conditional update: `end_at > now()`. One clock, one atomic decision, no matter how many application servers there are. Clients never supply the bid time: their clocks are wrong or can be changed. Each response carries `server_time` so the client can correct its countdown display, but the display is cosmetic. With a single-writer queue, bids are stamped on receipt by synchronised servers, and the close goes through the same queue, after every earlier-stamped bid.
+Answer: The database's clock, inside the same conditional update: `end_at > clock_timestamp()`. In Postgres that has to be `clock_timestamp()`, because `now()` is fixed at transaction start, and a bid that waited on the row lock would be judged by when it started waiting. One clock, one atomic decision, no matter how many application servers there are. Clients never supply the bid time: their clocks are wrong or can be changed. Each response carries `server_time` so the client can correct its countdown display, but the display is cosmetic. With a single-writer actor, bids are stamped on receipt by synchronised servers, and the actor compares each stamp with `end_at` rather than trusting queue order.
 
-The trap: Trusting client clocks for the deadline.
+The trap: Accepting the client's "I bid at 19:59:59" timestamp, or letting the countdown on the user's phone decide whether the bid was in time.
 
 **Q (High): A million people watch an auction's final minute. How do they see new bids?**
 

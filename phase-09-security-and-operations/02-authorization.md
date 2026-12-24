@@ -4,7 +4,6 @@
 
 | | |
 |---|---|
-| The question | Authentication (9.1) says who the caller is; authorization decides whether that caller may do this action on this specific object |
 | Three models | RBAC: permissions come from roles. ABAC: rules over attributes of user, resource and context. ReBAC: permissions follow relationships between objects (Google's Zanzibar) |
 | Where checks run | Coarse checks at the gateway (route, scope); object-level checks in the service that owns the data, on every read and write |
 | Policy engines | Move rules out of code into a policy decision point (OPA, Cedar, or a Zanzibar-style service like SpiceDB or OpenFGA) that services ask |
@@ -112,7 +111,7 @@ definition document { relation parent: folder
 Two problems Zanzibar solved that any centralized permission service faces:
 
 - **Latency at scale:** checks must be fast enough to run on every request, including for lists of results. Zanzibar caches heavily, denormalizes nested groups, and reported checks at millions of queries per second with 95th-percentile latency under 10 ms.
-- **The "new enemy" problem:** Alice removes Bob from a folder, then adds a secret document to it. If the permission system evaluates Bob's access to the new document against a stale replica where he's still a member, he sees it. Zanzibar returns a consistency token (a **zookie**) with each write; the application stores it with the content, and later checks pass it back so the evaluation uses data at least that fresh.
+- **The "new enemy" problem:** Alice removes Bob from a folder, then adds a secret document to it. If the permission system evaluates Bob's access to the new document against a stale replica where he's still a member, he sees it. Zanzibar's answer is a consistency token, the **zookie**: when content changes, the application asks Zanzibar for one (it encodes a current timestamp) and stores it with that version of the content; later checks on the content pass it back, so they are evaluated against permission data at least as fresh as the content.
 
 Open-source and hosted implementations include SpiceDB, OpenFGA and Ory Keto. ReBAC is worth it when sharing and inheritance are central to the product; for a product with "owner" and "admin" and nothing more, it's a heavy dependency.
 
@@ -144,6 +143,18 @@ The fix for IDOR is to make it hard to load an object without checking access. P
 - **Deny by default:** a handler with no explicit authorization fails a test or a lint check.
 - **Return 404 for objects the caller can't see** (not 403), so IDs can't be probed for existence; use 403 when the caller can see the object but not perform this action.
 - **Don't rely on unguessable IDs.** UUIDs make enumeration harder but leak through URLs, logs, emails and shared links; they don't replace a check.
+- **Check the function, not just the object.** A normal user calling `POST /admin/users/42/suspend` or `DELETE /orgs/{id}` must be refused even with a valid ID of their own; every admin or privileged route needs its own role check (broken function-level authorization, OWASP API5).
+
+**Checking fields, not just objects.** A user may be allowed to update their own profile but not every field on it. A handler that copies the request body straight onto the record (`Object.assign(user, req.body)`, or an ORM `update(req.body)`) lets them send `{ "role": "admin", "tenantId": "other", "emailVerified": true }` along with their new display name. This is **mass assignment**, which OWASP's API list files under broken object property-level authorization. The same applies to reads: returning the whole record exposes fields like `passwordHash` or internal notes. The fix is an explicit allowlist of writable and readable fields per action and role:
+
+```typescript
+const SELF_EDITABLE = ["displayName", "avatarUrl", "timezone"] as const;
+
+function profilePatch(body: Record<string, unknown>) {
+  // Only allowlisted fields pass; role, tenantId, emailVerified are silently dropped (or rejected with 400).
+  return Object.fromEntries(Object.entries(body).filter(([k]) => (SELF_EDITABLE as readonly string[]).includes(k)));
+}
+```
 
 ```typescript
 type Actor = { userId: string; tenantId: string; roles: string[] }; // from the verified token (9.1), never the body
@@ -191,14 +202,17 @@ In a multi-tenant SaaS product, the worst authorization bug is a cross-tenant le
 
 - **Tenant ID from the token, never from the request.** The URL or body may name a tenant, but the service compares it with the tenant in the verified token and rejects a mismatch.
 - **Every query scoped by tenant,** enforced by a data-access layer that adds the filter automatically, so a developer can't forget it.
-- **Row-level security in the database** (Postgres RLS): the app sets `app.tenant_id` per transaction and a policy filters every query, so even an unscoped query returns only that tenant's rows.
+- **Row-level security in the database** (Postgres RLS): the app sets `app.tenant_id` per transaction and a policy filters every query, so even an unscoped query returns only that tenant's rows. Two details decide whether it actually works: table owners, superusers and roles with `BYPASSRLS` skip policies, so the app must connect as a separate non-owner role (or the table must use `FORCE ROW LEVEL SECURITY`); and the setting must be per transaction (`SET LOCAL`), or a pooled connection carries the previous request's tenant.
 - **Schema or database per tenant:** stronger isolation and easy per-tenant export or deletion, at the cost of operating many schemas or databases and running migrations across all of them. Often used for large or regulated customers.
 - **Everything else carries the tenant too:** cache keys, search indexes, object storage paths, queue messages, logs and analytics exports. A cache key `invoice:88213` shared across tenants is a leak waiting to happen; use `t:acme:invoice:88213`.
 
 ```sql
 ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;   -- applies to the table owner too
 CREATE POLICY tenant_isolation ON invoices
-  USING (tenant_id = current_setting('app.tenant_id')::uuid);
+  USING (tenant_id = current_setting('app.tenant_id', true)::uuid);
+  -- missing_ok = true: with no tenant set, the value is NULL (no rows) or '' (cast error): either way it fails closed
+-- the app connects as a role that doesn't own the table and lacks BYPASSRLS
 -- per request, inside the transaction:
 SET LOCAL app.tenant_id = '6d1f...';
 ```
@@ -246,6 +260,8 @@ Further trade-offs:
 - **Trusting IDs from the request without an object-level check.** A valid token plus someone else's invoice ID returns their invoice. Load objects through queries scoped to the caller's tenant and ownership, use one access function per resource type, and return 404 for objects the caller can't see. Unguessable IDs are not a control.
 - **Role explosion.** Encoding region, department or object state into roles creates hundreds of roles that no one can audit. Keep roles for job functions, and move conditions to attributes and ownership or sharing to relationships.
 - **Tenant ID taken from the URL or body** instead of the verified token.
+- **Mass assignment:** request bodies copied onto records, so a user sets their own `role` or `tenantId`; whole records returned, exposing internal fields.
+- **Privileged routes with no role check of their own** (function-level authorization), because "the UI only shows them to admins".
 - **Caches, search indexes and exports not keyed by tenant** or filtered by permission.
 - **List endpoints and search that skip the checks** applied to single-object reads.
 - **Hiding UI controls as the only check.**
@@ -260,7 +276,7 @@ Further trade-offs:
 
 Answer: Broken object-level authorization: the service authenticated the user but never checked that the order belongs to them. Prevent it structurally. Take the user and tenant only from the verified token; load objects with queries scoped by tenant and ownership (`WHERE id = ? AND tenant_id = ? AND customer_id = ?`) rather than fetching by ID and checking later; route every handler through one access function per resource type; deny by default and test it (automated tests that call each endpoint with another user's IDs); return 404 for objects the caller can't see; and add database row-level security as a backstop for tenant scoping.
 
-The trap: relying on unguessable UUIDs, or on the gateway, instead of checking ownership in the service on every read and write.
+The trap: "switch the IDs to UUIDs so they can't be guessed" or "the gateway already checks the token". Both still trust an ID taken from the request; only an object-level ownership check in the service, on every read and write, fixes it.
 
 **Q (High): Should authorization happen at the API gateway or in the services?**
 
@@ -280,6 +296,12 @@ Answer: It's what happens when every new condition is expressed by creating anot
 
 The trap: answering with "a better role naming scheme", which keeps the explosion.
 
+**Q (Medium): A user can edit their own profile. The handler loads the user by the token's user ID and applies the request body. Is that safe?**
+
+Answer: The object check is right, but the field check is missing. Applying the whole body is mass assignment: the user can include `role`, `tenantId`, `emailVerified` or `plan` and grant themselves privileges or move into another tenant. Use an explicit allowlist of fields each role may write for this action (and a separate list of fields each may read, so responses don't leak `passwordHash` or internal notes), reject or drop everything else, and test that privileged fields can't be set through self-service endpoints.
+
+The trap: "it only loads the caller's own record, so there's no IDOR". The object is correct; the properties being written are not checked.
+
 **Q (Medium): How do you keep tenants' data isolated in a multi-tenant SaaS?**
 
 Answer: Derive the tenant only from the verified token. Scope every query by tenant through a data-access layer that adds the filter automatically, and back it with database row-level security so a forgotten filter returns nothing. Carry the tenant into cache keys, search indexes, storage paths, queue messages and exports. Use separate schemas or databases for large or regulated tenants that need stronger isolation or data residency. Test with cross-tenant requests in CI, and log access with the tenant for audits.
@@ -294,7 +316,7 @@ The trap: adding a central policy service called over the network on every reque
 
 **Q (Low): What is the "new enemy" problem in permission systems?**
 
-Answer: A revocation followed by new content, evaluated in the wrong order. Alice removes Bob from a folder, then adds a confidential document to it. If Bob's access check for the new document reads a replica or cache that still has him as a member, he sees content that was added only after he was removed. Zanzibar addresses it by returning a consistency token with each permission write; the application stores it alongside the content and passes it with later checks, so the evaluation uses permission data at least as new as that write. More generally: read-your-writes consistency for permission changes, and short cache lifetimes or explicit invalidation for revocations.
+Answer: A revocation followed by new content, evaluated in the wrong order. Alice removes Bob from a folder, then adds a confidential document to it. If Bob's access check for the new document reads a replica or cache that still has him as a member, he sees content that was added only after he was removed. Zanzibar addresses it with a consistency token (zookie): when content is changed, the application obtains one and stores it with that content version, and later checks on the content pass it back, so they use permission data at least as new as the content. More generally: read-your-writes consistency for permission changes, and short cache lifetimes or explicit invalidation for revocations.
 
 The trap: caching permission decisions for minutes with no invalidation, so revocations lag behind content changes.
 

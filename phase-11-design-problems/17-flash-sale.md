@@ -74,6 +74,7 @@ Attempt this in 45 minutes before reading on: design a flash sale system. At 12:
 |---|---|
 | `sale:{id}:stock:{bucket}` | remaining units in this bucket (integer) |
 | `sale:{id}:buyer:{user_id}` | reservation ID, with a TTL: enforces one per user |
+| `sale:{id}:wins:{bucket}` | a Redis stream: every win and every undo, written by the same scripts; the reconciler's input |
 | `sale:{id}:soldout` | flag, also published to the edge |
 
 **Reservations** (database; the durable record of every win):
@@ -132,7 +133,7 @@ POST /v1/sales/{id}/reserve
   409: { "error": "already_reserved", "reservation_id": "rv_81723" }     // per-user limit
   410: { "error": "sold_out" }
   429: { "error": "slow_down", "retry_after_s": 2 }
-  425: { "error": "not_started" }
+  403: { "error": "not_started" }
 
 POST /v1/checkout
   headers: Idempotency-Key: <uuid>
@@ -169,7 +170,8 @@ The fix is to move the decision to something that can make it in microseconds, a
 Redis executes commands one at a time on a single thread, and a Lua script runs atomically: no other command interleaves with it. A reserve script can therefore check the per-user limit, decrement the stock if positive and record the buyer as one indivisible step:
 
 ```typescript
-// KEYS[1] = stock bucket, KEYS[2] = buyer key for this user; ARGV[1] = reservation ID, ARGV[2] = TTL seconds
+// KEYS[1] = stock bucket, KEYS[2] = buyer key, KEYS[3] = wins log
+// ARGV[1] = reservation ID, ARGV[2] = TTL seconds, ARGV[3] = user ID
 const RESERVE_LUA = `
   if redis.call('EXISTS', KEYS[2]) == 1 then
     return {-1, redis.call('GET', KEYS[2])}          -- this user already has a reservation
@@ -178,7 +180,17 @@ const RESERVE_LUA = `
   if left <= 0 then return {0, ''} end               -- this bucket is empty
   redis.call('DECR', KEYS[1])
   redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2]) -- one per user, expires with the reservation
+  redis.call('XADD', KEYS[3], '*', 'rid', ARGV[1], 'user', ARGV[3])  -- the win is logged atomically
   return {1, ARGV[1]}
+`;
+
+// Undo a win that never became durable: only if the buyer key still belongs to this reservation.
+const UNRESERVE_LUA = `
+  if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+  redis.call('DEL', KEYS[2])
+  redis.call('INCR', KEYS[1])
+  redis.call('XADD', KEYS[3], '*', 'undo', ARGV[1])
+  return 1
 `;
 ```
 
@@ -218,11 +230,17 @@ export async function reserve(saleId: string, userId: string): Promise<ReserveRe
   const order = [first, ...sampleOthers(first, BUCKETS, PROBES - 1)];     // own bucket, then a few random ones
 
   for (const b of order) {
-    const [code, value] = await redisFor(b).eval(RESERVE_LUA,
-      [`sale:${saleId}:stock:${b}`, `sale:${saleId}:buyer:${userId}`],   // per-user key co-located via hash tag
-      [reservationId, "600"]);
+    const keys = keysFor(saleId, b, userId);                              // [stock, buyer, wins] on bucket b's instance
+    const [code, value] = await redisFor(b).eval(RESERVE_LUA, keys, [reservationId, "600", userId]);
     if (code === 1) {
-      await kafka.send("flash-reservations", { key: saleId, value: { reservationId, saleId, userId, bucket: b } });
+      try {
+        // Durable before the user is told: Kafka with acks from all in-sync replicas.
+        await kafka.send("flash-reservations", { key: userId, value: { reservationId, saleId, userId, bucket: b } });
+      } catch {
+        // Redis took the unit, but nothing durable knows. Give it back and free the user's slot.
+        await redisFor(b).eval(UNRESERVE_LUA, keys, [reservationId]);
+        return { status: "retry", retryAfterS: 1 };                        // 503 with Retry-After
+      }
       return { status: "reserved", reservationId, expiresAt: Date.now() + 600_000 };
     }
     if (code === -1) return { status: "already_reserved", reservationId: value };
@@ -232,7 +250,24 @@ export async function reserve(saleId: string, userId: string): Promise<ReserveRe
 }
 ```
 
-The per-user key must be checked atomically with the decrement, so it has to live on the same shard as the bucket (a Redis Cluster hash tag), which means a user's buyer key is per bucket. To enforce one per user across buckets, the per-user check happens once more durably in the database (`UNIQUE (sale_id, user_id)` on reservations), and a duplicate found there is rejected and its unit returned. Routing each user to a fixed first bucket keeps this rare.
+Redis and Kafka are two systems, so this is a write across two stores, and the code doesn't pretend otherwise. A failed send is compensated on the spot. A crash between the script and the send can't be compensated by the process that crashed, so a **reconciler** covers it: the reserve script logged every win to a per-bucket stream in the same atomic step, and the reconciler undoes any win that, well after it happened, is still missing from the database.
+
+```typescript
+// Every 10 s during the sale.
+export async function reconcileWins(saleId: string): Promise<void> {
+  const cutoff = Date.now() - 30_000;
+  if ((await orderWorkers.consumedUpTo("flash-reservations")) < cutoff) return; // workers behind: wait for them
+  for (let b = 0; b < BUCKETS; b++) {
+    for (const win of await winsLog(saleId, b).olderThan(cutoff)) {
+      if (win.undone || (await db.reservations.exists(win.reservationId))) continue;
+      // Won in Redis, never made durable: return the unit and free the user's slot.
+      await redisFor(b).eval(UNRESERVE_LUA, keysFor(saleId, b, win.userId), [win.reservationId]);
+    }
+  }
+}
+```
+
+Each bucket is its own Redis instance (`redisFor(b)`), so the buyer key used by the script is per instance, next to that bucket's stock. In Redis Cluster the same effect needs one hash tag per bucket (`sale:{s1:b7}:stock`, `sale:{s1:b7}:buyer:u1`), because a script may only touch keys in one slot. Either way, a user's buyer key is per bucket. To enforce one per user across buckets, the per-user check happens once more durably in the database (`UNIQUE (sale_id, user_id)` on reservations), and a duplicate found there is rejected and its unit returned. Routing each user to a fixed first bucket keeps this rare.
 
 **An alternative: hand tokens to app servers.** Instead of a central counter, split stock into batches handed out to each sale API server ahead of time (each server gets 200 "tokens" in memory). A server sells from its local batch with no network call at all, and asks for more when it runs out. It's even faster, but a crashed server takes its unsold tokens with it until they're reclaimed, and load balancing must be even or some servers sell out early. Either way, the idea is the same: split the hot counter so no single point handles all the traffic.
 
@@ -255,7 +290,7 @@ Because Kafka holds the wins durably, a worker crash or a slow database delays o
 
 Even the Redis gate shouldn't receive 2 million requests per second if most of them are retries, duplicates and bots. The front door sheds load in layers, cheapest first (8.7):
 
-1. **The CDN serves everything static:** the product page, images, the countdown. The client computes the countdown from `server_time` in the response, so users with wrong clocks don't click early. The buy button's API isn't called before the start time; early calls get `425 Too Early` from the edge.
+1. **The CDN serves everything static:** the product page, images, the countdown. The client computes the countdown from `server_time` in the response, so users with wrong clocks don't click early. The buy button's API isn't called before the start time; early calls get `403 not_started` from the edge.
 2. **Sold out is answered at the edge.** Once all buckets are empty, the sold-out flag is published to the CDN (a short-TTL cached response or edge configuration), and every further request gets `410` from the edge without touching any server. For a sale that sells out in 8 seconds, everything after second 8 costs nothing.
 3. **Rate limits per account and device** at the gateway (5.13): one reserve attempt per second per account, a few per device. Keying on the account and device fingerprint, not just IP, matters because bots rotate IPs (9.4).
 4. **An admission gate or waiting room:** for very large sales, all users go into a queue at the start time with randomized positions among those present at start, and are admitted at the rate the sale API can handle (as in 11.15). For smaller sales, a simple token bucket on the sale API, returning 429 with jittered `Retry-After`, is enough.
@@ -282,7 +317,7 @@ No single defense works alone; together they make buying at scale expensive enou
 
 Users who win still have to pay, which takes minutes:
 
-- The reservation has a **payment window** (10 minutes). The user enters their address and payment details; checkout submits the payment with an idempotency key derived from the reservation ID and returns 202.
+- The reservation has a **payment window** (10 minutes). The user enters their address and payment details; checkout submits the payment with an idempotency key derived from the reservation ID and returns 202. When payment succeeds, the user's buyer key is extended to the end of the sale (`EXPIRE`), so a paying customer can't win a second unit in Redis once the window's TTL runs out.
 - The payment service authorizes and captures asynchronously (11.24); the order moves from `payment_pending` to `paid`, or to `payment_failed` with a chance to retry within the window.
 - **Expiry:** when the window passes without payment, an expiry job (indexed by `expires_at`, 5.17) moves the reservation to `expired` with a conditional update (only if still unpaid), decrements `sale_inventory.reserved`, and returns the unit to a Redis bucket (`INCR`). Returning units immediately reopens the sale for a moment, which can cause a burst of activity; some sales instead collect expired units and release them in a scheduled "second chance" round.
 - **Race between payment and expiry:** the conditional status change decides. If payment completes first, the expiry's update matches nothing. If expiry wins, the late payment is refunded or voided.
@@ -298,6 +333,7 @@ Users who win still have to pay, which takes minutes:
 | Bots | Stock taken by resellers | Pre-verification, challenges, device and account limits, randomized ordering, post-sale review |
 | Users don't pay | Units locked up | 10-minute window; expiry returns units; second-chance rounds |
 | Duplicate reserve or checkout requests | Double reservations or charges | Per-user key in Redis, unique constraints in the database, idempotency keys on checkout and payment |
+| Crash or Kafka failure after a Redis win | A unit taken with no durable record | Immediate compensation on a failed send; a reconciler over the wins log returns units missing from the database |
 | Sale melts down | Main store affected | Dedicated fleet, Redis and limits; the rest of the store never shares the hot path |
 
 ## Distinctive Component
@@ -331,6 +367,7 @@ Users who win still have to pay, which takes minutes:
 - **Answering "sold out" from servers** instead of the edge after stock runs out.
 - **Running the sale on the main store's infrastructure.**
 - **Reservations that never expire,** locking units with unpaid orders.
+- **Telling the user "reserved" before the win is durable,** with no compensation if the publish fails, so units leak and users hold reservations that exist nowhere.
 
 ## Interview Questions
 
@@ -338,19 +375,19 @@ Users who win still have to pay, which takes minutes:
 
 Answer: It's correct, but it can't survive the load. Every request locks the same row until commit, so a million requests per second serialize on one lock; connection pools fill, requests time out, clients retry, and the database, shared with the rest of the store, falls over. Most of that work is for requests that will lose anyway. Instead, an atomic decrement-if-positive in Redis decides in microseconds; only the 10,000 winners go through a queue to the database, which keeps its own conditional update as the final guard.
 
-The trap: Decrementing stock in the relational database on every request at peak.
+The trap: "It's an atomic `UPDATE`, so it's safe": correct, but decrementing stock in the relational database on every request at peak serializes a million requests a second on one row lock.
 
 **Q (High): How do you make sure you never sell unit 10,001?**
 
 Answer: Every stock decision is atomic. In Redis, a Lua script checks the stock and decrements only if it's positive, so no two requests can both take the last unit. Behind it, order workers conditionally increment the database's reserved count (`reserved + sold < total`), so even if Redis lost writes in a failover and allowed an extra reservation, the database rejects it and that user is told it sold out. Reading the stock and then decrementing as two steps would oversell.
 
-The trap: Overselling through check-then-decrement, or treating Redis as the only source of truth.
+The trap: "`GET` the stock, and if it's above zero, `DECR` it": overselling through check-then-decrement, because thousands of requests read the same positive value; or treating Redis as the only source of truth.
 
 **Q (High): Bots buy most of the stock in the first 100 milliseconds. How do you stop that?**
 
 Answer: Layered defenses. Before the sale: only accounts verified days ahead, and pre-registration or a lottery for the most hyped drops. At entry: a challenge token required by the reserve call, and bot management at the edge using device and behavioral signals. At request: rate limits per account, device and payment instrument, not just IP, and randomized ordering among simultaneous arrivals so speed matters less. At checkout: one per card, address and phone. Afterwards: review orders for bot patterns and cancel them, returning stock to verified users.
 
-The trap: Letting bots take the stock, or relying only on IP rate limits that bots bypass by rotating addresses.
+The trap: "Rate-limit by IP and add a CAPTCHA on checkout": bots rotate IPs and take the stock at reserve time, long before checkout.
 
 **Q (High): A single Redis key can't take a million requests a second. What do you do?**
 
@@ -396,7 +433,7 @@ The trap: Assuming first-come-first-served is fair when bots and connection spee
 
 **Q (Low): How does a winner learn they've won and proceed?**
 
-Answer: The reserve call returns the reservation ID and expiry immediately after the Redis script succeeds and the win is published to Kafka. The client goes to checkout with a countdown. The order row appears a second or two later when the worker processes the win; checkout waits briefly if the user is faster, or reads the reservation from Redis. Payment is submitted with an idempotency key, and the order status updates asynchronously.
+Answer: The reserve call returns the reservation ID and expiry immediately after the Redis script succeeds and the win is published to Kafka; if the publish fails, the win is undone and the client is told to retry. The client goes to checkout with a countdown. The order row appears a second or two later when the worker processes the win; checkout waits briefly if the user is faster, or reads the reservation from Redis. Payment is submitted with an idempotency key, and the order status updates asynchronously.
 
 The trap: Making the user wait for order creation and payment inside the reserve request.
 

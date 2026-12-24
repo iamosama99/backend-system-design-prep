@@ -18,7 +18,7 @@ The interview question is rarely "which is better?" It's "which fits this data a
 
 ## Why Does It Exist?
 
-Relational databases were built for one machine. They are very good at flexible queries and strong guarantees, but historically they scaled up (a bigger machine) rather than out. In the late 2000s, companies like Amazon and Google had workloads that didn't fit on one machine and didn't need joins: a shopping cart looked up by user ID, a web page looked up by URL. They built systems (Dynamo, Bigtable) that partitioned data across many machines from the start and gave up joins and multi-row transactions to do it. The open-source databases that followed (Cassandra, MongoDB, DynamoDB, HBase, Redis) made these trade-offs available to everyone.
+Relational databases were built for one machine. They are very good at flexible queries and strong guarantees, but historically they scaled up (a bigger machine) rather than out. In the late 2000s, companies like Amazon and Google had workloads that didn't fit on one machine and didn't need joins: a shopping cart looked up by user ID, a web page looked up by URL. They built systems (Dynamo, Bigtable) that partitioned data across many machines from the start and gave up joins and multi-row transactions to do it. The databases that followed, open-source ones like Cassandra, HBase and MongoDB and managed services like DynamoDB, made these trade-offs available to everyone.
 
 Since then the gap has narrowed: Postgres and MySQL scale much further with replicas, partitioning and sharding tools, and support JSON documents; many NoSQL databases have added transactions and secondary indexes; and distributed SQL databases (Spanner, CockroachDB) offer SQL with horizontal scaling. So the choice is about fit, not about one side being modern.
 
@@ -73,6 +73,7 @@ graph TD
   K -->|yes, simple values| KV[Key-value]
   K -->|yes, time-ordered per key, huge writes| WC[Wide-column]
   K -->|no, records read whole with varying fields| D[Document]
+  K -->|no, multi-hop traversals| G[Graph]
   Q --> T{Text search or relevance?}
   T -->|yes| S[Add a search index]
 ```
@@ -83,7 +84,7 @@ The diagram is a starting point. The real test is to take each listed query and 
 
 **Relational databases** scale in steps: a bigger machine (vertical scaling goes a long way: tens of cores, hundreds of GB of RAM), read replicas for read volume (6.7), partitioning large tables within one database, and finally sharding across several databases by a key (6.8), either in the application or with tools like Vitess or Citus. Writes to one shard still go through one primary. Distributed SQL databases (Spanner, CockroachDB, YugabyteDB) partition and replicate automatically while keeping SQL and transactions, at the cost of higher write latency from consensus.
 
-**Most NoSQL databases** are built to partition from the start: data is split by a partition key across many nodes, nodes can be added and data rebalances, and each item is replicated to several nodes. This makes scaling out routine, but only for queries that include the partition key. A query that doesn't has to ask every node.
+**Most NoSQL databases** are built to partition from the start: data is split by a partition key across many nodes, nodes can be added and data rebalances, and each item is replicated to several nodes. This makes scaling out routine, but only for queries that include the partition key. A query that doesn't has to ask every node. Secondary indexes show the same limit: a local index lives on each partition, so a query by the indexed field still asks every partition, while a global index is partitioned by the indexed field itself and is usually updated asynchronously, so it can lag the main data (DynamoDB's global secondary indexes are eventually consistent).
 
 ### A first look at replication and partitioning
 
@@ -96,11 +97,11 @@ Replication is about copies; partitioning is about splitting. Large systems use 
 
 ```mermaid
 graph TB
-  subgraph Partition 1: users A-M
+  subgraph P1["Partition 1: users A-M"]
     P1L[(Leader)] --> P1F1[(Follower)]
     P1L --> P1F2[(Follower)]
   end
-  subgraph Partition 2: users N-Z
+  subgraph P2["Partition 2: users N-Z"]
     P2L[(Leader)] --> P2F1[(Follower)]
     P2L --> P2F2[(Follower)]
   end

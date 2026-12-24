@@ -49,13 +49,15 @@ State has to go *somewhere*, though — it doesn't disappear by making the app s
 
 The app tier being stateless doesn't mean the system has no state — it means the state lives in a place designed to be shared across instances, instead of pinned to whichever instance happened to handle an earlier request.
 
+**Sticky sessions** (the load balancer pins each client to one instance) are the usual shortcut for keeping in-memory sessions. They work until that instance dies or is redeployed, when every user pinned to it loses their session. They also stop the load from spreading evenly, because a busy client stays on its instance. They put off moving the state; they don't remove the need to.
+
 ### Scaling for load, data size, and geography
 
 Scaling isn't only about requests per second:
 
 - **Load**: more concurrent requests — solved mainly by more (or bigger) app server instances, since they're typically the easy part to scale once stateless.
 - **Data size**: more data than one database can hold or index efficiently — solved by partitioning/sharding (6.8) or moving cold data to cheaper storage tiers (3.8).
-- **Geography**: users far from your servers pay real latency (2.1's round trips) — solved by multi-region deployment, CDNs (5.7), or geo-distributed databases, which is a different problem from "more of the same machine."
+- **Geography**: users far from your servers pay real latency (2.1's round trips) — solved by multi-region deployment, CDNs (5.7), or geo-distributed databases, which is a different problem from "more of the same machine." Serving reads nearby is the easy half. Accepting writes in several regions means two regions can update the same record concurrently, so you need a conflict strategy, and data residency rules may decide where some users' data is allowed to live (9.7).
 
 A design that only scales load (more app servers) while the database still holds everything on one instance in one region has not actually solved data-size or geography scaling — those are separate axes.
 
@@ -66,13 +68,6 @@ A model for the three independent ways to scale:
 - **X-axis**: run multiple identical copies of the whole system behind a load balancer (clone everything) — the simplest, what horizontal scaling usually means by default.
 - **Y-axis**: split by function — separate services for separate responsibilities (e.g. an orders service and a search service instead of one monolith) — each can then scale independently based on its own load.
 - **Z-axis**: split by data — shard the same logical dataset across multiple databases/instances by some key (e.g. user ID range), so no single instance holds all the data.
-
-```mermaid
-graph TB
-  X[X-axis: clone the whole app, N times]
-  Y[Y-axis: split into services by function]
-  Z[Z-axis: split data by shard key]
-```
 
 Real systems combine all three: a sharded database (Z), behind several independently-scaled services (Y), each running multiple cloned instances (X).
 
@@ -118,7 +113,7 @@ Vertical scaling is simpler to operate (no distributed-systems problems) but has
 
 Answer: It has to be stateless with respect to anything that matters across requests — no per-user data held only in that instance's memory, no assumption that the same client always lands on the same instance. Whatever state exists has to live somewhere shared and reachable by every instance: a database, a shared cache, or round-tripped through the client itself. Without that, adding instances doesn't help, because a request landing on the "wrong" instance gets wrong or missing data.
 
-The trap: assuming "stateless" means "the system has no state" — it means the *app tier* doesn't hold state locally; the state still exists, just relocated somewhere shareable.
+The trap: answering "turn on sticky sessions" so in-memory sessions keep working. Every user pinned to an instance loses their session when it crashes or is redeployed, and load stops spreading evenly. Adding servers only helps once the state lives off them.
 
 **Q (High): A team scales their app tier from 5 to 50 instances but sees no latency improvement. What's the likely cause, and how would you check?**
 
@@ -144,11 +139,11 @@ Answer: Whenever the bigger machine is still available and the component is hard
 
 The trap: treating vertical scaling as unsophisticated. Buying a bigger database server to postpone sharding by two years is often the right call, as long as you know where the ceiling is.
 
-**Q (Medium): You make app servers stateless. Where does the state go, and what new bottleneck does that create?**
+**Q (Medium): You moved sessions from app-server memory into a single Redis instance. What did you just create, and what do you do about it?**
 
-Answer: Into shared stores every server can reach: user sessions into Redis or a signed cookie or token, uploaded files into object storage, the business data into the database, in-progress jobs into a queue. Any server can now handle any request, so servers can be added, removed or replaced freely. The bottleneck moves to those shared stores: every request now makes a network hop to fetch its session, and the session store and database must scale and be highly available, because every app server depends on them. That's why the next steps on the scaling path (5.1) are about caches, replicas and sharding: they're all ways to scale the place the state moved to.
+Answer: A shared single point of failure, and a hop on every request. Before, losing one app server logged out a slice of users; now, losing Redis logs out everyone and may fail every request that checks a session. Every request also pays a network round trip to read its session. Fixes: run the session store replicated across zones with automatic failover; size it for the full request rate, not the user count; or move the session into a signed cookie or token (JWT), so most requests need no lookup at all, at the cost of harder revocation. Decide what happens when the store is down: fail closed for checkout, maybe treat users as logged out for browsing. The same applies to the database, file storage and queues the state moved into. That's why the next steps on the scaling path (5.1) are caches, replicas and sharding: they scale the place the state went.
 
-The trap: assuming "stateless" makes the state problem disappear. It relocates it to a tier that is now shared by every server, so that tier becomes the thing to scale and protect.
+The trap: answering "the app tier is stateless now, so it scales" and stopping there. The state moved into one shared tier that every request depends on, and that tier is now the thing to scale and make redundant.
 
 **Q (Low): Why does coordination overhead put a practical ceiling on horizontal scaling, even though it has no hard ceiling in principle?**
 
@@ -161,6 +156,8 @@ The trap: assuming horizontal scaling is linear just because it's not vertical �
 - [ ] I can explain precisely what "stateless" does and doesn't mean for an app server.
 - [ ] I can name the three axes of the scale cube and give an example of each.
 - [ ] I can identify, given a bottleneck description, whether scaling the app tier would actually help.
+- [ ] I can explain why sticky sessions are not a substitute for moving state off the app servers.
+- [ ] I can use Amdahl's law to explain why a serialized step caps how far horizontal scaling goes.
 
 ## Links
 

@@ -6,7 +6,7 @@
 |---|---|
 | Core problem | A photo-sharing feed where media, not text, drives storage, bandwidth and latency |
 | Upload pipeline | Client gets a presigned URL, uploads straight to the blob store, a storage event queues processing: validate, strip metadata, resize into variants, scan. The post becomes visible only when the media is ready |
-| Variants | A fixed set of widths (e.g. 150, 320, 640, 1080 px) in modern formats (AVIF/WebP) with a JPEG fallback, plus a tiny blur placeholder |
+| Variants | A fixed set of widths (e.g. 150, 320, 640, 1080 px) pre-generated in AVIF and WebP; a JPEG fallback for old clients is resized on demand; plus a tiny blur placeholder |
 | Delivery | Immutable, content-addressed URLs on a CDN with year-long cache lifetimes; the API picks the variant for the device's width; private accounts use signed URLs |
 | Feed | The hybrid fan-out from 11.3 and the ranking pipeline from 11.4, with media URLs chosen at hydration and the next images prefetched |
 | Biggest traps | Serving original-size images; processing images inside the upload request; copying the Twitter design without discussing media |
@@ -74,7 +74,7 @@ Before replication, media is about 70 PB a year. That's why storage tiering matt
 - With the right variant (average ≈100 KB for a feed-sized WebP), that's 580,000 × 100 KB ≈ 58 GB/s ≈ 460 Gbps on average.
 - Serving the 1.5 MB master instead would be about 7 Tbps on average: 15 times the bandwidth, 15 times the egress bill, and images that take seconds each on a mobile connection.
 
-No origin serves 460 Gbps, so delivery is a CDN problem. The origin's job is to serve the CDN's misses: with a 95% hit ratio, about 30,000 requests per second reach the origin, which is manageable with an origin shield in front.
+No origin serves 460 Gbps, so delivery is a CDN problem. The origin's job is to serve the CDN's misses: with a 95% hit ratio, about 30,000 requests per second reach the origin on average and about 75,000 at peak, which is manageable with an origin shield in front.
 
 **Metadata traffic.** Feed loads: 500M × 7 sessions × 2 pages ≈ 7 billion/day ≈ 80,000/s; each page hydrates about 10 posts. That's similar in shape to Twitter (11.3) and handled the same way.
 
@@ -118,21 +118,21 @@ No origin serves 460 Gbps, so delivery is a CDN problem. The origin's job is to 
 
 ```mermaid
 graph LR
-  C[Mobile client] -->|1. create upload| API[Media API]
+  C[Mobile client] -->|Step 1: create upload| API[Media API]
   API -->|presigned URL| C
-  C -->|2. PUT bytes| UP[(Uploads bucket)]
-  UP -->|3. object created event| Q[[Processing queue]]
+  C -->|Step 2: PUT bytes| UP[(Uploads bucket)]
+  UP -->|Step 3: object created event| Q[[Processing queue]]
   Q --> W[Image workers<br/>validate, strip EXIF,<br/>resize, encode, scan]
   W --> MB[(Media bucket:<br/>variants)]
   W --> MDB[(Media metadata)]
   W -->|media.ready| K[[Kafka]]
-  C -->|4. create post| PS[Post service]
+  C -->|Step 4: create post| PS[Post service]
   PS --> PDB[(Posts)]
   K --> PS
   PS -->|post.published| FO[Fan-out workers] --> IN[(Feed inboxes)]
   C -->|feed| FD[Feed service] --> IN
   FD --> HYD[Hydration: posts,<br/>users, media URLs]
-  C -->|5. GET image| CDN[CDN edge] --> SH[Origin shield] --> MB
+  C -->|Step 5: GET image| CDN[CDN edge] --> SH[Origin shield] --> MB
 ```
 
 The two halves are deliberately separate:
@@ -200,7 +200,7 @@ sequenceDiagram
   W->>B: read master
   W->>W: validate, strip EXIF, orient, resize, encode, placeholder
   W->>W: moderation scan
-  W->>A: write variants + status ready
+  W->>W: write variants, mark media ready
   W->>P: media.ready event
   P->>P: all media ready? publish, start fan-out
 ```
@@ -216,24 +216,27 @@ sequenceDiagram
 1. **Validate:** decode the image with a hardened library (a sandboxed process, since image decoders are a classic attack surface). Check that it's really an image of the declared type, that its dimensions are within limits (to reject "decompression bombs", small files that decode into enormous bitmaps), and that the hash matches.
 2. **Normalize:** apply the EXIF orientation to the pixels, convert to a standard color profile (sRGB) and **strip metadata**, especially GPS coordinates, which would otherwise reveal where the photo was taken, often someone's home.
 3. **Resize into variants:** each target width with a high-quality downscaling filter, never upscaling beyond the master.
-4. **Encode** each variant in AVIF and WebP, plus JPEG for old clients, with quality tuned per format.
+4. **Encode** each variant in AVIF and WebP, with quality tuned per format. JPEG for the few clients that support neither comes from the on-demand resizer (below), so it isn't stored for every photo.
 5. **Placeholder:** compute a blurhash or tiny preview for the metadata.
 6. **Scan:** perceptual-hash matching against known illegal content databases and classifiers for policy violations. A blocked result sets the media to `rejected` and stops publishing.
 7. **Write** variants to the media bucket under content-hashed keys, then update the media row to `ready` with the variant list (one conditional update, `WHERE status = 'processing'`), then emit `media.ready`.
 
 **5. Publish.** The post was created in `pending_media` state. When the post service sees every media item of a post become `ready`, it flips the post to `published` and emits `post.published`, which starts fan-out. If any item is rejected or fails permanently, the post moves to `failed` and the user is notified.
 
+Because uploads start early, the media often becomes `ready` *before* the user taps Share, so `media.ready` can arrive when no post references the media yet. Both orders must work. On `POST /posts`, the post service reads the media rows, and if all are already `ready` it publishes at once (the `201` then says `published`). On `media.ready`, it looks up posts by media ID (a small `media_id → post_id` index written when the post is created) and publishes any whose media are now all ready. Publishing is a conditional update from `pending_media` to `published`, so when both paths fire, only one wins.
+
 Processing is **idempotent by `media_id`**. The queue delivers at least once, so a second worker may process the same media. Variant keys are deterministic for the same input, so a re-run overwrites identical objects, and the conditional status update means only one run moves the media to `ready`.
 
 ```typescript
 const WIDTHS = [150, 320, 640, 1080] as const;
-const FORMATS = ["avif", "webp", "jpeg"] as const;
+const FORMATS = ["avif", "webp"] as const; // JPEG fallback is resized on demand, not stored
 
 export async function processMedia(mediaId: string): Promise<void> {
   const media = await mediaDb.get(mediaId);
   if (media.status === "ready" || media.status === "rejected") return; // duplicate delivery
 
-  await mediaDb.transition(mediaId, ["uploaded", "processing"], "processing");
+  // The storage event proves the bytes arrived, so a row still in `initiated` may move on too.
+  await mediaDb.transition(mediaId, ["initiated", "uploaded", "processing"], "processing");
   const master = await uploads.get(media.masterKey);
 
   const img = await sandboxedDecode(master, { maxPixels: 50_000_000 }); // rejects decompression bombs
@@ -266,7 +269,7 @@ export async function processMedia(mediaId: string): Promise<void> {
 }
 ```
 
-**Why not process in the upload request?** Resizing one photo into 4 widths × 3 formats, encoding AVIF (which is slow) and running classifiers takes from several hundred milliseconds to a few seconds of CPU per photo, more for carousels. Doing it synchronously:
+**Why not process in the upload request?** Resizing one photo into 4 widths × 2 formats, encoding AVIF (which is slow) and running classifiers takes from several hundred milliseconds to a few seconds of CPU per photo, more for carousels. Doing it synchronously:
 
 - makes the user wait, on a mobile connection, for CPU work they don't care about;
 - ties up app server threads or event loops on CPU-bound work (2.7), so request capacity collapses at peak;
@@ -287,7 +290,7 @@ A feed image on a phone is displayed at the screen's width in device pixels: abo
 | 640 px | feed on lower-density screens, previews | ≈60 KB |
 | 1080 px | feed on high-density screens, full view | ≈150 KB |
 
-Hydration picks the smallest variant at least as wide as `viewport_w × dpr` and returns its URL plus a `srcset` for the others. **Format** is chosen by client capability: AVIF where supported (smallest), WebP otherwise, JPEG for the rest. A native app knows what it supports and asks for it. For web clients, the CDN can choose using the `Accept` header, with the response varying on a normalized form of it so the cache key doesn't explode.
+Hydration picks the smallest variant at least as wide as `viewport_w × dpr` and returns its URL plus a `srcset` for the others. **Format** is chosen by client capability: AVIF where supported (smallest), WebP otherwise, and for the rest a JPEG from the on-demand resizer, cached at the CDN like any variant. A native app knows what it supports and asks for it. For web clients, the CDN can choose using the `Accept` header, with the response varying on a normalized form of it so the cache key doesn't explode.
 
 **Pre-generated variants vs resizing on demand at the edge.** An alternative is an image service that resizes on request (`/img/{id}?w=640&fmt=webp`) and caches the result at the CDN:
 
@@ -314,6 +317,8 @@ At Instagram's scale, the feed variants are requested for almost every photo, so
 
 **Private accounts.** Unguessable keys aren't enough: URLs leak (screenshots of developer tools, copied links, a follower sharing a URL). Media for private accounts is served through **signed CDN URLs**: hydration checks that the viewer is allowed to see the post, then issues URLs with a short expiry (a few hours) and a signature the CDN verifies. The cached object is still shared at the edge, since the signature is checked and stripped from the cache key. Someone who isn't a follower can't produce a valid signature, and a leaked URL stops working when it expires. Public accounts can use plain URLs.
 
+**Switching an account to private** is the edge case. Its media was served from plain, immutable URLs cached for a year, so those URLs would keep working in caches and in anyone's hands. Making the account private therefore re-keys its media: a background job copies the variants under a signed-only path prefix with new keys, updates the media rows and purges the old public URLs from the CDN. Until the job finishes, hydration already issues only signed URLs, so no new viewer gets a plain one.
+
 **Deletion.** Deleting a post marks it deleted (feeds and hydration drop it immediately) and queues deletion of the blobs. Public URLs may stay in edge caches until evicted or purged, so for deletions that matter (a user removing something they regret, legal takedowns), issue a CDN purge for those keys. For private media, short-lived signed URLs bound the exposure even without a purge.
 
 ### Reusing the feed design
@@ -327,7 +332,7 @@ The feed is the hybrid fan-out from 11.3 feeding the ranking pipeline from 11.4.
 - **Celebrities:** a post from an account with 300 million followers is pulled at read time, not fanned out. Its images are the hottest objects on the CDN, served from every edge.
 - **Profile grids** read the per-author post index and return 320 px thumbnails.
 
-### Storage cost
+### Storage cost (if asked)
 
 Media is about 70 PB a year, before replication, and it never stops growing. The levers, in order of impact:
 
@@ -390,13 +395,13 @@ The read path's critical dependencies are the feed service, caches and the CDN. 
 
 Answer: Because it's far bigger than any screen needs. Even after client-side resizing, the master is about 1.5 MB; a feed image on a phone needs about 640–1,080 pixels in WebP or AVIF, around 60–150 KB. Serving masters would multiply bandwidth by 10–15×, from roughly 460 Gbps to 7 Tbps on average, make every scroll slow on mobile, drain battery and multiply CDN costs. Generate a fixed set of variants in modern formats and pick one at hydration from the device's viewport width and pixel density, with a JPEG fallback for old clients.
 
-The trap: Serving original-size images and scaling them down in the client.
+The trap: "Store the upload and let the phone scale it to fit the screen." Every scroll then downloads 10–15× the bytes it displays.
 
 **Q (High): Why not resize the photo while handling the upload request?**
 
 Answer: Resizing into several widths and formats, encoding AVIF and running moderation takes CPU-seconds per photo. In the request, the user waits on a mobile connection; request threads are tied up with CPU-bound work, so capacity collapses during peaks; there's no queue to absorb bursts; and a timeout or disconnect loses the work. Instead, the client uploads straight to the blob store, a storage event enqueues processing, workers scale on queue depth and retry idempotently, and the post is published when its media is ready.
 
-The trap: Processing images inside the upload request because "it's only a resize".
+The trap: "The upload handler resizes the photo and returns when the variants are saved, since it's only a resize." That's CPU-seconds per photo on the request tier, with no queue to absorb a burst.
 
 **Q (High): Walk through what happens from tapping Share to followers seeing the photo.**
 
@@ -408,7 +413,7 @@ The trap: Sending the image bytes through the app servers, or fanning out the po
 
 Answer: The feed mechanics carry over: hybrid fan-out, ranked candidates and session snapshots. What's different is media. Uploads must bypass app servers and be processed asynchronously. A post's lifecycle needs a state machine so it isn't visible before its images are ready. Delivery needs variants per device, modern formats, immutable URLs on a CDN, prefetching and placeholders. Privacy needs signed URLs. Storage cost is dominated by media and needs tiering. I'd spend five minutes on the feed by reference and the rest on these.
 
-The trap: Copying the Twitter design and spending the interview on fan-out without discussing media.
+The trap: "It's Twitter with a photo URL on each post", followed by thirty minutes on fan-out and nothing on uploads, variants or CDN delivery.
 
 **Q (Medium): The user taps Share before processing finishes. What state is the post in, and what do followers see?**
 
@@ -424,9 +429,9 @@ The trap: Allowing arbitrary `?w=` parameters on an on-demand resizer, which is 
 
 **Q (Medium): How do you keep a private account's photos private when they're served from a CDN?**
 
-Answer: Authorization happens at hydration: the feed or profile API checks that the viewer follows the account, then returns signed CDN URLs with a short expiry. The CDN verifies the signature and expiry before serving and excludes the signature from the cache key, so the object is still cached once per edge. A non-follower can't produce a valid URL, and a leaked one stops working when it expires. When an account becomes private, existing URLs expire on their own; when a follower is removed, they can't get new ones.
+Answer: Authorization happens at hydration: the feed or profile API checks that the viewer follows the account, then returns signed CDN URLs with a short expiry. The CDN verifies the signature and expiry before serving and excludes the signature from the cache key, so the object is still cached once per edge. A non-follower can't produce a valid URL, and a leaked one stops working when it expires. When a public account becomes private, its old plain URLs are immutable and cached for a year, so the media is re-keyed under a signed-only prefix and the old URLs are purged. When a follower is removed, they can't get new signed URLs, and the ones they hold expire within hours.
 
-The trap: Relying on unguessable URLs, which leak through sharing and logs and never expire.
+The trap: "The URLs are random, so only followers will ever see them." URLs leak through sharing and logs and never expire, and that includes public URLs issued before the account went private.
 
 **Q (Medium): A user with 300 million followers posts a photo. What happens to the system?**
 

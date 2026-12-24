@@ -4,11 +4,10 @@
 
 | | |
 |---|---|
-| Authentication vs authorization | Authentication proves who the caller is; authorization (9.2) decides what they may do. Every request needs both |
-| Sessions vs tokens | Session: an opaque ID in a cookie, looked up in a server-side store (easy to revoke). Token (JWT): signed claims the server verifies locally (no lookup, hard to revoke) |
+| Sessions vs tokens | Authentication proves who the caller is (authorization, 9.2, decides what they may do). Session: an opaque ID in a cookie, looked up in a server-side store (easy to revoke). Token (JWT): signed claims the server verifies locally (no lookup, hard to revoke) |
 | JWT rules | Short-lived access token (5–15 min) plus a refresh token that is stored server-side, rotated on use and revocable; verify signature, `iss`, `aud`, `exp` and pin the algorithm |
 | OAuth 2.0 and OIDC | OAuth 2.0 grants an app access to an API (authorization code + PKCE for users, client credentials for services). OpenID Connect adds an ID token that says who the user is: that's what login needs |
-| Passwords and MFA | Hash with a slow, salted, memory-hard function (Argon2id, scrypt, bcrypt); add a second factor, preferably phishing-resistant (passkeys, WebAuthn) |
+| Passwords and MFA | Hash with a slow, salted function (Argon2id or scrypt, which are also memory-hard, or bcrypt); add a second factor, preferably phishing-resistant (passkeys, WebAuthn) |
 | Biggest traps | Long-lived JWTs with no way to revoke them; OAuth alone as login; hashing passwords with a fast hash like SHA-256 |
 
 ## What Is This?
@@ -48,7 +47,7 @@ If you store passwords at all (many products delegate this to an identity provid
 Rules:
 
 - **Hash, don't encrypt.** Encryption is reversible by whoever has the key. A password only needs to be compared, so store a one-way hash (hashing vs encryption is covered in 9.3).
-- **Use a slow, salted, memory-hard function:** **Argon2id** (current first choice), **scrypt**, or **bcrypt**. They are designed to take tens to hundreds of milliseconds and, for Argon2id and scrypt, a lot of memory per guess, which makes mass guessing on GPUs expensive.
+- **Use a slow, salted function:** **Argon2id** (current first choice), **scrypt**, or **bcrypt**. They are designed to take tens to hundreds of milliseconds and, for Argon2id and scrypt, a lot of memory per guess, which makes mass guessing on GPUs expensive.
 - **Salt every hash.** A random per-user salt (these functions generate and store it inside the hash string) means two users with the same password get different hashes, and precomputed tables (rainbow tables) are useless.
 - **Never use a fast hash** like MD5, SHA-1 or SHA-256 on its own. They are built to be fast: one GPU computes billions of SHA-256 hashes per second, so most real passwords in a leaked table fall within hours.
 - **Optionally add a pepper:** a secret key, kept outside the database (in a secrets manager or HSM, 9.3), mixed in with an HMAC. A database leak without the pepper is then useless for cracking.
@@ -100,7 +99,16 @@ Properties:
 - **Every request costs a lookup.** In a monolith that's one Redis call (well under a millisecond). Across many services, each needs access to the store, or the gateway resolves the session once and passes an identity downstream.
 - **The store becomes critical:** if Redis is down, nobody is logged in. Replicate it, and never keep sessions in one app server's memory (that forces sticky sessions and logs users out on every deploy).
 
-Cookie flags matter: `HttpOnly` (JavaScript can't read it, so cross-site scripting can't steal it), `Secure` (HTTPS only), `SameSite=Lax` or `Strict` (not sent on most cross-site requests, which blunts cross-site request forgery). Rotate the session ID at login and at privilege changes, so an ID planted before login (session fixation) is worthless afterwards.
+Cookie flags matter: `HttpOnly` (JavaScript can't read it, so cross-site scripting can't steal it), `Secure` (HTTPS only), `SameSite=Lax` or `Strict` (not sent on most cross-site requests). Rotate the session ID at login and at privilege changes, so an ID planted before login (session fixation) is worthless afterwards.
+
+### Cross-site request forgery (CSRF)
+
+Because the browser attaches cookies automatically, any site the user visits can make the browser send a request to your API with the user's session: a hidden form that posts to `/account/email`, for example. The attacker can't read the response, but the state change happens. That's **CSRF**, and it's the price of cookie-based authentication. A bearer token in an `Authorization` header is immune, because the browser never adds it on its own.
+
+- **`SameSite=Lax`** stops cookies on cross-site `POST`s and subresource requests, which removes most CSRF. It still sends them on top-level `GET` navigations (so `GET` must never change state), and "site" means the registrable domain, so a compromised or user-content subdomain (`uploads.example.com`) counts as same-site.
+- **Check the origin** of every state-changing request: reject it unless the `Origin` header (or `Sec-Fetch-Site: same-origin`) matches your own origin.
+- **CSRF tokens** for forms and older browsers: a random value tied to the session, embedded in the page and required on every state-changing request; a cross-site page can't read it.
+- **No state changes on `GET`,** and require JSON content types for APIs, which a plain cross-site form can't send without a CORS preflight.
 
 ### Tokens and JWTs: state in the token
 
@@ -177,18 +185,34 @@ Revocation then works at two speeds:
 
 ```typescript
 async function refresh(presented: string) {
-  const row = await db.refreshTokens.findByHash(sha256(presented)); // fast hash is fine: it's random, not a password
-  if (!row || row.expiresAt < Date.now()) throw new Unauthorized();
-  if (row.usedAt) {
-    await db.refreshTokens.revokeFamily(row.familyId); // reuse: a copy exists, kill every descendant
-    throw new Unauthorized();
-  }
-  await db.refreshTokens.markUsed(row.id);
-  const next = randomToken(32);
-  await db.refreshTokens.insert({ hash: sha256(next), familyId: row.familyId, userId: row.userId });
-  return { accessToken: await signAccessToken(row.userId), refreshToken: next };
+  const hash = sha256(presented); // a fast hash is fine: the token is random, not a password
+  const result = await db.transaction(async (tx) => {
+    // Claim the token atomically: only one caller can flip used_at from NULL.
+    const claimed = await tx.query(
+      `UPDATE refresh_tokens SET used_at = now()
+        WHERE hash = $1 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > now()
+        RETURNING id, family_id, user_id`, [hash]);
+    if (claimed.rowCount === 1) {
+      const { family_id, user_id } = claimed.rows[0];
+      const next = randomToken(32);
+      await tx.query(
+        `INSERT INTO refresh_tokens (hash, family_id, user_id, expires_at)
+         VALUES ($1, $2, $3, now() + interval '30 days')`, [sha256(next), family_id, user_id]);
+      return { accessToken: await signAccessToken(user_id), refreshToken: next };
+    }
+    // Not claimable: unknown, expired, revoked, or already used. Already used means a copy exists.
+    const old = await tx.query(`SELECT family_id FROM refresh_tokens WHERE hash = $1 AND used_at IS NOT NULL`, [hash]);
+    if (old.rowCount === 1) {
+      await tx.query(`UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1`, [old.rows[0].family_id]);
+    }
+    return null; // return, don't throw, so the family revocation commits
+  });
+  if (!result) throw new Unauthorized();
+  return result;
 }
 ```
+
+The conditional `UPDATE` is what makes rotation safe under concurrency: a read-then-write version lets two simultaneous refreshes with the same token both succeed and fork the family. The sketch has one known limit: a legitimate client that refreshes twice in parallel (two browser tabs, a mobile retry after a timeout) looks like reuse and gets logged out. Production systems usually allow a short grace window, a few seconds in which the previous token may be presented again and gets the same successor back, or they serialize refreshes in the client.
 
 Where the browser keeps tokens matters too. A token in `localStorage` can be read by any script injected into the page. The safer pattern for web apps is to keep tokens on the server side of the web app (a backend-for-frontend) and give the browser only an `HttpOnly` session cookie, which brings back the session model for the browser while services still use tokens behind it.
 
@@ -219,11 +243,11 @@ sequenceDiagram
   C->>AS: POST /token code=abc + code_verifier (+ client secret if it has one)
   AS->>AS: SHA256(code_verifier) == stored code_challenge?
   AS-->>C: access token (+ refresh token, + ID token with OIDC)
-  C->>RS: API call with Authorization: Bearer <access token>
+  C->>RS: API call with Authorization: Bearer ACCESS_TOKEN
 ```
 
 - The short-lived **code** travels through the browser, where it could be intercepted; the **tokens** travel only on the direct back-channel call to `/token`.
-- **PKCE** (Proof Key for Code Exchange, RFC 7636) stops an intercepted code from being useful: only the client that made the original `code_verifier` can redeem it. It was designed for apps that can't keep a secret (mobile and browser apps), and current guidance (RFC 9700, and OAuth 2.1) requires it for all clients.
+- **PKCE** (Proof Key for Code Exchange, RFC 7636) stops an intercepted code from being useful: only the client that made the original `code_verifier` can redeem it. It was designed for apps that can't keep a secret (mobile and browser apps). The OAuth security best practice (RFC 9700) makes it mandatory for public clients and recommends it for confidential ones too, and the OAuth 2.1 draft builds it into the flow. Use the `S256` challenge method (base64url of the SHA-256 hash), never `plain`.
 - **`state`** ties the response to the request the client started, blocking forged redirects (CSRF on the login flow). The `redirect_uri` must match a pre-registered value exactly.
 
 **Client credentials** is the flow for a service acting **as itself**, with no user: it authenticates to the authorization server with its own credentials (a secret, or better a signed JWT assertion or mTLS) and gets an access token with the scopes granted to that service. It's common for partner APIs and machine-to-machine calls.
@@ -314,6 +338,7 @@ Other trade-offs:
 - **Not checking `aud` and `iss`, or trusting the token's `alg`.** A valid token for another service, or one signed with `none`, gets accepted.
 - **Sensitive data in the JWT payload,** forgetting it's only base64-encoded.
 - **Tokens in `localStorage`,** where any injected script can read them; prefer `HttpOnly` cookies with a backend-for-frontend.
+- **Cookie sessions with no CSRF defence,** or state changes on `GET`: `SameSite`, an `Origin` check and CSRF tokens for forms.
 - **Session IDs not rotated at login,** allowing session fixation.
 - **Login and reset endpoints that reveal whether an account exists,** through different messages or response times.
 - **Trusting identity headers from inside the network** without mTLS, a signed token, or strict isolation.
@@ -333,7 +358,7 @@ The trap: picking JWTs "because they're stateless" and then issuing day-long tok
 
 Answer: You can't change a signed token, so limit how long it lives and control its renewal. Issue access tokens for 5–15 minutes and pair them with refresh tokens kept server-side; revoking the refresh token (logout, password change, admin action) stops new access tokens, so access ends within one access-token lifetime. Rotate refresh tokens on every use and revoke the whole family if an old one is reused. For immediate cut-off, keep a denylist of revoked `jti`s or user IDs in Redis until those tokens would expire, or a per-user token version checked against a cache; both add a lookup, so apply them where the risk justifies it.
 
-The trap: long-lived JWTs verified by signature alone, with no plan for revocation.
+The trap: "JWTs are stateless, so you can't revoke them; just give them a day's expiry". That leaves long-lived JWTs verified by signature alone, valid after logout, password change or account suspension.
 
 **Q (High): What's the difference between OAuth 2.0 and OpenID Connect? Can you use OAuth for "Log in with Google"?**
 
@@ -349,9 +374,9 @@ The trap: salted SHA-256. The salt stops precomputed tables but not GPUs testing
 
 **Q (High): Walk through the OAuth authorization code flow with PKCE. Why is PKCE needed?**
 
-Answer: The client generates a random `code_verifier` and sends its SHA-256 hash as the `code_challenge`, with `state`, scopes and a registered `redirect_uri`, when redirecting the user to the authorization server. The user logs in and consents; the server redirects back with a short-lived code. The client checks `state`, then posts the code and the original `code_verifier` to the token endpoint over a direct connection; the server checks the hash matches and returns tokens. The code passes through the browser and could be intercepted (by a malicious app registered for the same redirect scheme, logs, or history); PKCE makes an intercepted code useless without the verifier, which never left the client. It's required for all clients under current guidance.
+Answer: The client generates a random `code_verifier` and sends its SHA-256 hash as the `code_challenge`, with `state`, scopes and a registered `redirect_uri`, when redirecting the user to the authorization server. The user logs in and consents; the server redirects back with a short-lived code. The client checks `state`, then posts the code and the original `code_verifier` to the token endpoint over a direct connection; the server checks the hash matches and returns tokens. The code passes through the browser and could be intercepted (by a malicious app registered for the same redirect scheme, logs, or history); PKCE makes an intercepted code useless without the verifier, which never left the client. Current guidance (RFC 9700) makes it mandatory for public clients such as mobile apps and SPAs, and recommends it for server-side clients as well.
 
-The trap: the implicit flow or the password grant for mobile and single-page apps, both now deprecated.
+The trap: "a mobile app or SPA should use the implicit flow, since it can't keep a client secret", or collecting the password with the password grant. Both are deprecated; the answer is authorization code with PKCE.
 
 **Q (Medium): How do microservices authenticate each other, and how does a downstream service know which user a request is for?**
 
@@ -364,6 +389,12 @@ The trap: "it's inside the VPC, so it's trusted". One compromised service can th
 Answer: Preferably not in the browser at all. Run a thin backend-for-frontend that performs the OAuth flow, keeps the access and refresh tokens server-side, and gives the browser an `HttpOnly`, `Secure`, `SameSite` session cookie; the BFF attaches tokens when it calls APIs. If tokens must live in the browser, keep the access token in memory only, use short lifetimes and rotating refresh tokens, and lock down cross-site scripting with a strict content security policy. `localStorage` is readable by any script that runs on the page.
 
 The trap: storing a long-lived token in `localStorage`, where one XSS bug exposes every user's session.
+
+**Q (Medium): You moved the web app from tokens in `localStorage` to an `HttpOnly` session cookie. What new attack must you now defend against, and how?**
+
+Answer: Cross-site request forgery. The browser attaches the cookie to any request to your domain, including one triggered by a form or script on an attacker's page, so the attacker can make a logged-in user change their email or transfer money without reading anything. Defend in layers: `SameSite=Lax` or `Strict` on the session cookie; never change state on `GET`; check the `Origin` header (or `Sec-Fetch-Site`) on every state-changing request and reject foreign origins; require a JSON content type on APIs, which forces a CORS preflight for cross-origin callers; and use CSRF tokens for HTML forms. Remember that `SameSite` treats subdomains of the same registrable domain as same-site.
+
+The trap: "the cookie is `HttpOnly` and `Secure`, so we're safe". Those flags stop scripts reading it and plain-HTTP leaks; neither stops another site making the browser send it.
 
 **Q (Medium): Which MFA methods would you offer, and what's the weakest part of most MFA setups?**
 

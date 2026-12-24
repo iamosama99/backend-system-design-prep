@@ -7,8 +7,7 @@
 | The problem | When work arrives faster than it can be served, queues grow without limit, latency climbs until everything times out, and the system serves nobody |
 | Bounded queues | Every queue has a maximum size (or maximum wait); when it's full, new work is rejected immediately instead of waiting to fail |
 | Backpressure | Telling the sender to slow down: 429 or 503 with `Retry-After`, a blocked or rejected enqueue, a consumer that pulls only what it can handle |
-| Load shedding | Deliberately dropping some work so the rest succeeds, lowest priority first, as early and cheaply as possible |
-| Degradation | Serve stale data, simplify responses or turn features off to cut the cost of each request during overload |
+| Shedding and degradation | Deliberately drop some work so the rest succeeds, lowest priority first and as early as possible; make each request cheaper with stale data, simpler responses or features turned off |
 | Biggest traps | Unbounded queues ("we'll catch up"); autoscaling as the only plan for spikes; shedding load at random instead of by priority |
 
 ## What Is This?
@@ -71,7 +70,12 @@ Two refinements make queues behave much better under overload:
 - **Serve newest first under overload (adaptive LIFO).** In a normal FIFO queue, overloaded servers serve the oldest requests, the ones most likely to have already timed out. Switching to LIFO when the queue is long serves requests that still have time left, while the oldest are dropped. Facebook used this in combination with CoDel.
 
 ```typescript
-type Job = { deadline: number; priority: 0 | 1 | 2; run: () => Promise<void> }; // 0 = most important
+type Job = {
+  deadline: number;
+  priority: 0 | 1 | 2; // 0 = most important
+  run: () => Promise<void>;
+  reject: (reason: "evicted" | "expired") => void; // answers the waiting caller (503 + Retry-After)
+};
 
 class BoundedQueue {
   private items: Job[] = [];
@@ -85,7 +89,8 @@ class BoundedQueue {
     // Full: make room only by evicting something less important than the new job.
     const worst = this.items.reduce((w, j, i) => (j.priority > this.items[w].priority ? i : w), 0);
     if (this.items[worst].priority > job.priority) {
-      this.items.splice(worst, 1, job);
+      const [evicted] = this.items.splice(worst, 1, job);
+      evicted.reject("evicted"); // its caller gets a fast 503 instead of waiting until it times out
       return true;
     }
     return false; // caller returns 503 with Retry-After
@@ -93,8 +98,13 @@ class BoundedQueue {
 
   take(): Job | undefined {
     const now = Date.now();
-    // Drop anything whose caller has already given up, without doing its work.
-    this.items = this.items.filter((j) => j.deadline - now > 10);
+    // Drop anything whose caller has given up (or nearly), without doing its work.
+    const live: Job[] = [];
+    for (const j of this.items) {
+      if (j.deadline - now > 10) live.push(j);
+      else j.reject("expired"); // frees the handler holding the connection
+    }
+    this.items = live;
     return this.items.shift();
   }
 }
@@ -127,6 +137,8 @@ async function exportRows(rows: AsyncIterable<Row>, out: Writable) {
 
 Backpressure only works if senders respect it. Clients must honour `Retry-After`, back off exponentially with jitter (8.6), and limit retries; otherwise a 503 just triggers an immediate retry, and rejection itself becomes a load.
 
+Even a cheap rejection costs the server something, and at ten times capacity the rejections alone can saturate it. **Client-side adaptive throttling**, described in Google's SRE book, moves the rejection to the client. Each client tracks, over the last couple of minutes, how many requests it sent and how many the backend accepted, and rejects new requests locally, without sending them, with probability max(0, (requests − K × accepts) / (requests + 1)), where K is typically 2. While the backend accepts everything, nothing is throttled; as it starts rejecting, clients stop sending most of the traffic that would have been rejected anyway.
+
 ### Load shedding by priority
 
 When a service has to drop work, what it drops matters more than how much. Shedding at random drops checkout requests as readily as prefetches.
@@ -138,7 +150,7 @@ Give every request a **priority** (or criticality) and shed from the bottom up:
 | Critical | Checkout, payments, login, a user's direct action | Last; only when nothing else is left |
 | Normal | Browsing, search, viewing a page | When load passes a high threshold |
 | Sheddable | Recommendations, analytics events, prefetches, thumbnails | First |
-| Background | Batch jobs, reindexing, retries, health of non-critical caches | As soon as load rises |
+| Background | Batch jobs, reindexing, retries, cache warming | As soon as load rises |
 
 Google's SRE book describes criticality values carried on every RPC (`CRITICAL_PLUS`, `CRITICAL`, `SHEDDABLE_PLUS`, `SHEDDABLE`) and propagated to downstream calls, so a backend knows whether it's serving a user waiting on checkout or a batch job.
 
@@ -255,7 +267,7 @@ The trap: shedding load at random instead of by priority, so critical requests a
 
 **Q (Medium): How does a service signal backpressure to its callers?**
 
-Answer: Over HTTP, 429 when a specific client exceeds its quota and 503 when the service is overloaded, both with `Retry-After`; over gRPC, `RESOURCE_EXHAUSTED` or `UNAVAILABLE`. In pipelines, a bounded queue blocks or rejects the producer, and stream APIs expose it directly (Node's `write()` returning false until `drain`). In pull-based systems like Kafka, consumers fetch only what they can handle and the backlog shows up as lag. For any of these to work, clients must honour the signal: back off with jitter, respect `Retry-After`, and cap retries.
+Answer: Over HTTP, 429 when a specific client exceeds its quota and 503 when the service is overloaded, both with `Retry-After`; over gRPC, `RESOURCE_EXHAUSTED` or `UNAVAILABLE`. In pipelines, a bounded queue blocks or rejects the producer, and stream APIs expose it directly (Node's `write()` returning false until `drain`). In pull-based systems like Kafka, consumers fetch only what they can handle and the backlog shows up as lag. For any of these to work, clients must honour the signal: back off with jitter, respect `Retry-After`, and cap retries. At heavy overload, clients can also throttle themselves, dropping requests locally in proportion to how many the backend has been rejecting.
 
 The trap: signalling with a 500 or a timeout, which clients treat as a reason to retry immediately.
 

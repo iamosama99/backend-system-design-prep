@@ -70,8 +70,21 @@ Other geohash caveats: cells aren't square away from the equator (a degree of lo
 ```typescript
 import { encode, neighbors } from "./geohash";   // any geohash library
 
+// Cell size at the equator in meters: [width (east-west), height (north-south)].
+const CELL_M: Record<number, [number, number]> = { 4: [39_100, 19_500], 5: [4_890, 4_890], 6: [1_220, 610] };
+
+function precisionFor(radiusM: number, lat: number): number {
+  // The 3 × 3 block covers the circle only if the radius fits in one cell in both directions,
+  // and cells get narrower east-west with latitude.
+  for (const p of [6, 5, 4]) {
+    const [w, h] = CELL_M[p];
+    if (radiusM <= Math.min(w * Math.cos((lat * Math.PI) / 180), h)) return p;
+  }
+  throw new Error("radius too large for a 3 × 3 geohash search; use a coarser covering or PostGIS");
+}
+
 async function nearbyPlaces(lat: number, lng: number, radiusM: number, limit = 20) {
-  const precision = radiusM <= 600 ? 6 : radiusM <= 2400 ? 5 : 4;
+  const precision = precisionFor(radiusM, lat);
   const center = encode(lat, lng, precision);
   const cells = [center, ...neighbors(center)];          // 9 cells
 
@@ -142,7 +155,7 @@ For most products, PostGIS is the right first answer: it's correct at cell edges
 
 **S2** (from Google) projects the sphere onto the six faces of a cube and orders each face with a Hilbert curve, which keeps locality better than geohash's curve. Cells form a hierarchy of 31 levels, from a cube face down to about a square centimeter, and each cell has a 64-bit ID. Its **region coverer** approximates any circle or polygon with a small set of cells of mixed sizes, which become a handful of ID ranges to scan in an ordinary B-tree or key-value store. Cells are close to equal-area everywhere, avoiding geohash's distortion near the poles. MongoDB's `2dsphere` index is built on S2, and it's widely used in mapping and location services.
 
-**H3** (from Uber) tiles the Earth with hexagons at 16 resolutions. Hexagons have one property squares don't: all six neighbors are the same distance from the center, so "cells within k steps" (a k-ring) approximates a circle well, and movement between cells is uniform in every direction. That makes H3 good for aggregating and analyzing by area: supply and demand per hexagon for surge pricing, delivery time by zone, heat maps. Hexagons don't subdivide exactly into seven children, so containment across resolutions is approximate.
+**H3** (from Uber) tiles the Earth with hexagons at 16 resolutions. Hexagons have one property squares don't: all six neighbors are the same distance from the center, so "cells within k steps" (a k-ring) approximates a circle well, and movement between cells is uniform in every direction. That makes H3 good for aggregating and analyzing by area: supply and demand per hexagon for surge pricing, delivery time by zone, heat maps. Hexagons don't subdivide exactly into seven children, so containment across resolutions is approximate. And a sphere can't be tiled by hexagons alone: each resolution has 12 pentagons, with five neighbors instead of six, which neighbor code must handle.
 
 | | Geohash | Quadtree | R-tree (PostGIS) | S2 | H3 |
 |---|---|---|---|---|---|

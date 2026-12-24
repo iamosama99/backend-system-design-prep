@@ -44,7 +44,7 @@ Attempt this in 45 minutes before reading on: design the click-counting system f
 - Redirect latency under 50 ms at p99; a failure in counting must never break the redirect.
 - Dashboards fresh within about a minute.
 - Billing figures exact and auditable; streaming figures may differ slightly until reconciled.
-- No click lost once recorded.
+- No click lost once Kafka has acknowledged it (or it's in the tracker's fsynced spool). A tracker crash may lose the last few milliseconds of clicks still in its send buffer; that loss is bounded and accepted, because the alternative is making redirects wait.
 
 ### Out of scope
 
@@ -68,7 +68,7 @@ Attempt this in 45 minutes before reading on: design the click-counting system f
 
 **Relational alternative.** 500,000 indexed inserts a second is beyond a single primary, and sharding it still leaves dashboards running `GROUP BY` over billions of rows on the transactional store. The analytical queries alone would bury it.
 
-**Dedup state.** If duplicates are tracked by impression ID for one hour in the stream: 115,000/s × 3,600 s ≈ 400 million keys at about 50 bytes each ≈ **20 GB of state**, spread across the stream processor's workers in RocksDB. Very manageable. A full-day exact dedup is left to the batch path.
+**Dedup state.** Duplicates are tracked by impression ID for one hour in the stream, and the state must be sized for the busiest hour, not the average. At a peak of 500,000/s sustained for an hour: 500,000 × 3,600 ≈ 1.8 billion keys at about 50 bytes each ≈ **90 GB**, more with RocksDB overhead, so plan on 100–150 GB spread across the stream processor's workers (the daily average would be about 20 GB). Still manageable on local SSDs. A full-day exact dedup is left to the batch path.
 
 ## Storage Schema
 
@@ -174,7 +174,8 @@ export async function handleClick(req: Request): Promise<Response> {
     signatureValid: valid,
   };
 
-  // Fire-and-confirm with a tight budget; never block the redirect on Kafka.
+  // Send asynchronously; never block the redirect on Kafka. Until Kafka acks, the click lives only
+  // in this process's send buffer: a crash here loses it (a bounded, accepted window).
   producer.send("clicks.raw", { key: q.imp, value: event }).catch(err => spool.append(event, err));
 
   return redirect(302, valid ? landingUrlFor(q.adId) : FALLBACK_URL);
@@ -182,7 +183,8 @@ export async function handleClick(req: Request): Promise<Response> {
 ```
 
 - **Producer settings:** `acks=all` with `min.insync.replicas=2`, so an acknowledged click survives a broker loss; the idempotent producer, so the producer's own retries don't duplicate messages in Kafka.
-- **Never block the redirect.** The send happens asynchronously with a short timeout. If Kafka is unreachable, the event goes to a **local disk spool**, which a background process replays to Kafka when it recovers. The user is redirected either way. The spool is fsynced in batches, so a crash loses at most a few milliseconds of clicks.
+- **Never block the redirect.** The send happens asynchronously with a short timeout. If Kafka is unreachable, the event goes to a **local disk spool**, which a background process replays to Kafka when it recovers. The user is redirected either way.
+- **Be precise about the loss window.** A click is durable once Kafka acknowledges it, or once it's in the spool and the spool's batched fsync has run. Until then it exists only in the producer's in-memory buffer (a few milliseconds with a small `linger.ms`), and a tracker crash loses it. The spool doesn't cover that window, because only failed sends go to it. If even that loss is unacceptable, write every click to a local append-only log first and ship the log to Kafka, at the cost of a disk write per click on the tracker. For billing it rarely matters: a lost click is never billed, so the error is in the advertiser's favour.
 - **Partition key:** `impression_id`. It spreads evenly (no hot partitions even for a huge campaign) and keeps all clicks for an impression in one partition, which is what deduplication needs.
 - **The redirect target** comes from a cache of ad landing URLs, refreshed from the ad platform, not from a database per click.
 
@@ -220,7 +222,7 @@ export class DedupByImpression implements KeyedProcessFunction<string, ClickEven
 ```
 
 - Duplicates aren't silently dropped; they're **marked**, so they're counted as `invalid_clicks`, which advertisers see and auditors can verify.
-- **Window length:** most duplicates arrive within seconds. One hour of state (about 20 GB across the cluster) catches nearly all of them. A click on the same impression three hours later is rare, and the batch path, which deduplicates across the whole day (and a margin into the previous day), catches it.
+- **Window length:** most duplicates arrive within seconds. One hour of state (up to about 100 GB across the cluster in the busiest hour) catches nearly all of them. A click on the same impression three hours later is rare, and the batch path, which deduplicates across the whole day (and a margin into the previous day), catches it.
 - **Why not a Bloom filter?** It would use less memory, but a false positive marks a legitimate click as a duplicate, which under-bills. Exact keyed state is affordable here, so there's no reason to accept that error. A Bloom filter could sit in front as a fast "definitely new" check, with exact state consulted on "maybe".
 
 **Invalid traffic.** After dedup, rule-based checks run with keyed state too: too many clicks from one IP or device on one advertiser in a minute, known data-centre IP ranges, user agents of known bots, clicks arriving implausibly soon after the impression. Matching clicks are marked `invalid`, not billed, and counted separately. Heavier fraud models run in the batch path, with more history.
@@ -265,14 +267,10 @@ End to end, that's effectively-once counts: at-least-once delivery everywhere, w
 
 ### Hot ads
 
-Re-keying by `ad_id` sends every click for an ad to one worker. A Super Bowl ad drawing 100,000 clicks a second would overload that worker and back up its partition (10.3), delaying every other ad on that worker too.
+Re-keying by `ad_id` sends every click for one ad to one worker, so a Super Bowl ad becomes a hot key (10.3). The fix is the same as for viral items in Top K trending: **pre-aggregate per ad for a second before the keyed shuffle**, and salt the key of ads known to be hot. The full walkthrough is in [11.19 Top K trending](19-top-k-trending.md#hot-items-and-pre-aggregation). Two points are specific to this pipeline:
 
-Fixes, usually combined:
-
-- **Local pre-aggregation before the shuffle.** Each upstream worker (keyed by impression after dedup) sums clicks per ad for a short interval (a second, or per mini-batch) and forwards one partial aggregate per ad per interval. 100,000 clicks a second from 100 upstream workers becomes 100 partial sums a second for the hot ad's worker. Flink supports this as local-global aggregation.
-- **Key salting:** aggregate on `(ad_id, salt)` with a salt from 0 to N−1 for ads known to be hot (from the campaign's expected volume or detected rates), then a second, small aggregation merges the N partial results per minute.
-
-Dedup isn't affected, because it's keyed by impression ID, which is never hot.
+- Pre-aggregation happens **after** dedup and validation, so the partial sums carry only `ok` clicks, `invalid_clicks` and cost, never raw clicks that could still turn out to be duplicates.
+- Dedup itself is never hot, because it's keyed by impression ID, which is unique per ad view.
 
 ### Budget pacing
 
@@ -293,20 +291,24 @@ The streaming numbers are good, but they aren't the numbers to put on an invoice
 2. Validate signatures; **deduplicate exactly** by `impression_id` across the whole range.
 3. Apply the full invalid-traffic models (device fingerprints, click patterns across advertisers, IP reputation, conversion-less click farms).
 4. Aggregate to per-ad per-hour and per-day counts and cost, with the same dimensions as the stream.
-5. Write `billing_daily` and overwrite the day's rows in the OLAP tables with `source = batch`, `is_final = true`.
+5. Write `billing_daily` and overwrite the day's hourly and daily rows in the OLAP tables with `source = batch`, `is_final = true`. Batch rows carry a version above any stream version (for example the batch run's timestamp in the high bits), so the upsert-by-highest-version rule always keeps them, and a late stream re-emission can never overwrite a final number.
 
 **Reconciliation** compares the two paths per advertiser, campaign and day:
 
 ```typescript
 export function reconcile(stream: DailyCount[], batch: DailyCount[], tolerancePct = 0.5): ReconResult[] {
-  const byKey = new Map(stream.map(s => [`${s.advertiserId}|${s.date}`, s]));
-  return batch.map(b => {
-    const s = byKey.get(`${b.advertiserId}|${b.date}`);
-    const streamClicks = s?.clicks ?? 0;
-    const diffPct = b.clicks === 0 ? (streamClicks === 0 ? 0 : 100) : (100 * (streamClicks - b.clicks)) / b.clicks;
+  const key = (c: DailyCount) => `${c.advertiserId}|${c.date}`;
+  const s = new Map(stream.map(c => [key(c), c]));
+  const b = new Map(batch.map(c => [key(c), c]));
+  // Union of keys: an advertiser present on only one side (say, all of its clicks were
+  // judged fraudulent in batch) is exactly the case that most needs a look.
+  return [...new Set([...s.keys(), ...b.keys()])].map(k => {
+    const streamClicks = s.get(k)?.clicks ?? 0;
+    const batchClicks = b.get(k)?.clicks ?? 0;
+    const [advertiserId, date] = k.split("|");
+    const diffPct = batchClicks === 0 ? (streamClicks === 0 ? 0 : 100) : (100 * (streamClicks - batchClicks)) / batchClicks;
     return {
-      advertiserId: b.advertiserId, date: b.date,
-      streamClicks, batchClicks: b.clicks, diffPct,
+      advertiserId, date, streamClicks, batchClicks, diffPct,
       status: Math.abs(diffPct) <= tolerancePct ? "ok" : "investigate",
     };
   });

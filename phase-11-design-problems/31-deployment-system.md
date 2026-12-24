@@ -57,7 +57,7 @@ Attempt this in 45 minutes before reading on: design the deployment platform for
 
 **Deploys.**
 
-- 5,000/day, mostly during working hours across time zones: about 10 rollouts starting per minute at peak, with hundreds in progress at once (each takes hours with bake times).
+- 5,000/day, mostly during working hours across time zones: about 10 rollouts starting per minute at peak. Each takes about 5 hours with bake times, so 5,000 × 5 h ÷ 24 h ≈ **1,000 rollouts in progress** at once on average, more during the working day. The orchestrator is a scheduler of about a thousand long-lived state machines, which is why their timers and state must be durable, not held in memory.
 
 **Hosts and agents.**
 
@@ -69,7 +69,9 @@ Attempt this in 45 minutes before reading on: design the deployment platform for
 - The largest services run on 5,000 hosts: one deploy is **2.5 TB**. From a single registry endpoint at 10 Gbit/s (1.25 GB/s), that's over 30 minutes just to serve the bytes, and it starves every other deploy meanwhile.
 - With layer deduplication (often only the top layer, a few tens of MB, changes), regional caches and peer-to-peer distribution, the origin serves each new layer about once per region.
 
-**Rollout duration.** Canary bake 30 minutes, first zone 30 minutes, rest of the first region 1 hour, then the remaining regions one or two at a time with 30-minute bakes: **4–6 hours** for a careful global rollout. Emergency fixes use a faster plan with shorter bakes, still in waves.
+**Rollout duration.** Canary bake 30 minutes, first zone 30 minutes, rest of the first region 1 hour, then the remaining four regions one at a time with 30–60-minute bakes: **4–6 hours** for a careful global rollout. Emergency fixes use a faster plan with shorter bakes, still in waves.
+
+**Canary size for small services.** The average service has 50 hosts, about 3 per zone, so "1% of one zone" is a fraction of a host. The canary is therefore the larger of 1% of the zone and a **floor**: at least 1 host, and enough traffic during the bake for the gates to mean something. To tell a 0.1% error rate from 0.2% with reasonable confidence, the canary needs about **10,000 requests** (10 expected errors vs 20). A host serving 20 requests/s gets there in under 10 minutes; a low-traffic service needs a longer bake instead of more hosts. For a 50-host service, one canary host is 2% of capacity: small services accept a larger first step, which the "in most cases" in the requirement allows for.
 
 **Rollback budget.** Under 10 minutes for 5,000 hosts means rollback can't wait for downloads or for a wave-by-wave schedule: the previous version must already be on each host, and rollback must proceed in large, fast batches.
 
@@ -167,15 +169,15 @@ Deploying to everything at once means a bad change hits **100% of capacity at on
 
 | Wave | Targets | Bake | Purpose |
 |---|---|---|---|
-| 0: canary | 1% of hosts in one zone of one (lower-traffic) region | 30 min | Catch crashes and obvious regressions on real traffic |
+| 0: canary | 1% of hosts in one zone of one (lower-traffic) region, with a floor of 1 host and about 10,000 requests during the bake | 30 min | Catch crashes and obvious regressions on real traffic |
 | 1 | The rest of that zone | 30 min | More traffic, still one zone |
 | 2 | The rest of that region | 60 min | Region-level behaviour |
-| 3 | One zone in each other region | 30 min | Different traffic mixes |
-| 4… | Remaining regions, one or two at a time | 30 min each | Never all regions at once |
+| 3 | One zone of a second region | 30 min | A different traffic mix, still one region |
+| 4… | The rest of that region, then each remaining region in turn | 30–60 min each | One region at a time |
 
 Rules applied in every wave:
 
-- **Zones and regions are isolation boundaries.** A wave never spans more than one region at a time (after the canary), so a bad change can't take out multiple regions simultaneously. Regional redundancy keeps serving traffic.
+- **Zones and regions are isolation boundaries.** A wave never spans more than one region, and the next region starts only after the previous one has passed its gates, so a bad change can't take out multiple regions simultaneously. Regional redundancy keeps serving traffic.
 - **Max unavailable:** within a wave, hosts are switched in batches so no more than, say, 10% of a service's capacity in a zone is out of rotation at once. Each host drains (stops receiving new requests and finishes in-flight ones) before switching.
 - **Bake time** after each wave lets problems that take time to appear (memory leaks, cache expiry, daily jobs, slow data corruption) show up before the next wave.
 - **One rollout per service at a time.** A per-service lock prevents two releases interleaving; a newer release can supersede an older one explicitly.
@@ -183,6 +185,8 @@ Rules applied in every wave:
 
 ```typescript
 // Orchestrator: drive one release through its waves. Runs only on the elected leader (see below).
+// Every step is resumable: wave state and timer deadlines are stored, so after a failover the new leader
+// calls driveRelease again and skips waves already passed (transitionWave is a conditional update).
 export async function driveRelease(rel: Release, plan: RolloutPlan): Promise<void> {
   for (const wave of plan.waves) {
     if (await isPausedOrAborted(rel.id)) return;
@@ -198,7 +202,8 @@ export async function driveRelease(rel: Release, plan: RolloutPlan): Promise<voi
     }
 
     await transitionWave(rel.id, wave.no, "deploying", "baking");
-    const verdict = await gates.evaluate(rel, wave, { bake: wave.bakeTime });   // canary vs baseline
+    await durableTimer.waitUntil(rel.id, wave.no, "bake_done", { after: wave.bakeTime });  // persisted deadline: a new leader resumes the wait
+    const verdict = await gates.evaluate(rel, wave);                                 // canary vs baseline
     await recordGateResults(rel.id, wave.no, verdict);
     if (verdict.outcome === "fail") return rollback(rel, verdict.reason);
     if (verdict.outcome === "inconclusive") { await pause(rel.id); await page(rel.owner, verdict); return; }
@@ -223,8 +228,8 @@ Without automated gates, someone watches dashboards after each deploy. They get 
 **Compare against a baseline, not a fixed threshold.** A 1% error rate might be normal at 3 a.m. and terrible at noon. The gate compares hosts running the new version with hosts running the old version **in the same zone at the same time**, serving the same mix of traffic. That cancels out time of day, traffic spikes and incidents elsewhere. For the canary, keep a matching baseline group on the old version, ideally freshly restarted too, so "new process" effects (cold caches) don't bias the comparison.
 
 ```typescript
-export async function evaluate(rel: Release, wave: Wave, opts: { bake: Duration }): Promise<GateVerdict> {
-  await sleep(opts.bake);
+export async function evaluate(rel: Release, wave: Wave): Promise<GateVerdict> {
+  // Called after the persisted bake deadline has passed; it only reads metrics, so re-running it after a failover is safe.
   const canary = hostsRunning(rel.artifactDigest, wave.targets);
   const baseline = hostsRunning(previousDigest(rel.service), sameZones(wave.targets));
   if (baseline.length === 0) return { outcome: "inconclusive", reason: "no baseline hosts" };
@@ -234,6 +239,7 @@ export async function evaluate(rel: Release, wave: Wave, opts: { bake: Duration 
     compare("latency_p99_ms", canary, baseline, { maxRelativeIncrease: 0.15 }),
     compare("cpu_utilisation", canary, baseline, { maxRelativeIncrease: 0.25 }),
     compare("restarts", canary, baseline, { maxAbsolute: 0 }),
+    minTraffic(canary, { requests: 10_000 }),                         // too little traffic -> insufficient_data, not pass
     sloBurnRate(rel.service, wave.targets, { window: "30m", maxBurn: 2 }),
   ];
   const results = await Promise.all(checks);
@@ -310,8 +316,11 @@ graph TB
 export async function reconcile(svc: string): Promise<void> {
   const desired = await controlPlane.desired(svc).catch(() => null);
   if (!desired) return;                                           // control plane unreachable: keep running as-is
-  const running = await local.running(svc);
-  if (running?.digest === desired.artifactDigest && running.config === desired.configVersion) return report(svc, "healthy");
+  const running = await local.running(svc);                       // undefined on a host's first install
+  if (running?.digest === desired.artifactDigest && running.config === desired.configVersion)
+    return report(svc, await local.isReady(svc) ? "healthy" : "unhealthy");
+  if (await local.failedRecently(svc, desired.generation))         // this generation already failed here:
+    return report(svc, "unhealthy", "awaiting new desired state");  // don't retry it in a loop; the orchestrator decides
 
   const artifact = await local.ensure(desired.artifactDigest);    // cached, or fetched via mirror and peers
   if (!verify(artifact, desired.artifactDigest, TRUSTED_SIGNERS)) return report(svc, "unhealthy", "verification failed");
@@ -320,7 +329,11 @@ export async function reconcile(svc: string): Promise<void> {
   await local.switchTo(svc, desired.artifactDigest, desired.configVersion);   // previous version kept on disk
   const healthy = await local.waitReady(svc, { timeout: "60s" });
   if (!healthy) {
-    await local.switchTo(svc, running!.digest, running!.config);    // local safety: back to what worked
+    await local.markFailed(svc, desired.generation);                // remembered across reconcile loops
+    if (running) {
+      await local.switchTo(svc, running.digest, running.config);    // local safety: back to what worked
+      if (await local.waitReady(svc, { timeout: "60s" })) await lb.undrain(svc);   // back in rotation
+    }
     return report(svc, "unhealthy", "failed readiness after switch");
   }
   await lb.undrain(svc);

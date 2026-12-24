@@ -4,10 +4,10 @@
 
 | | |
 |---|---|
-| Forward proxy | Sits in front of clients, hides them from the server (corporate proxy, VPN) |
+| Forward proxy | Sits in front of clients, hides them from the server (corporate web proxy, a backend's egress proxy) |
 | Reverse proxy | Sits in front of servers, hides them from the client (Nginx, Envoy, HAProxy) |
 | Common jobs | TLS termination, caching, compression, routing, request buffering |
-| Vs load balancer | A reverse proxy can load-balance, but "load balancer" implies that's its primary job; "reverse proxy" implies routing/termination duties too |
+| Vs load balancer | An L7 load balancer is a reverse proxy whose main job is spreading load; an L4 load balancer forwards connections or packets and doesn't read HTTP at all |
 | Vs API gateway | A gateway adds auth, rate limiting and request shaping on top of what a plain reverse proxy does — see 5.4 |
 
 ## What Is This?
@@ -16,7 +16,7 @@ A proxy is an intermediary that forwards requests on behalf of someone else. Whi
 
 ## Why Does It Exist?
 
-A forward proxy exists to control or hide what's on the client side: a company proxy enforcing browsing policy and logging, or a VPN hiding a user's real IP from the sites they visit. A reverse proxy exists to control what's on the server side: hiding how many servers there are, terminating TLS in one place instead of every server managing its own certificate, caching repeated responses, and routing a path to whichever backend actually serves it — without the client needing to know any of that topology.
+A forward proxy exists to control or hide what's on the client side: a company proxy enforcing browsing policy and logging, or a privacy proxy hiding a user's real IP from the sites they visit (a VPN plays a similar role, though it tunnels at the network layer rather than proxying requests). In a backend, the same idea appears as an **egress proxy**: services send their outbound calls through it, so one place enforces which external hosts may be called, logs them, and gives them a fixed source IP that partners can allow-list. A reverse proxy exists to control what's on the server side: hiding how many servers there are, terminating TLS in one place instead of every server managing its own certificate, caching repeated responses, and routing a path to whichever backend actually serves it — without the client needing to know any of that topology.
 
 **Check yourself:** If a client sends a request through a reverse proxy, does the client know which specific backend server actually handled it?
 
@@ -24,14 +24,14 @@ A forward proxy exists to control or hide what's on the client side: a company p
 
 ```mermaid
 graph LR
-  subgraph "Forward proxy"
+  subgraph fwd["Forward proxy"]
     C1[Client] --> FP[Forward proxy] --> S1[Internet / origin servers]
   end
 ```
 
 ```mermaid
 graph LR
-  subgraph "Reverse proxy"
+  subgraph rev["Reverse proxy"]
     C2[Clients] --> RP[Reverse proxy] --> S2a[Backend server 1]
     RP --> S2b[Backend server 2]
     RP --> S2c[Backend server 3]
@@ -46,17 +46,23 @@ graph LR
 - **Routing**: directs a request to the right backend based on path, hostname or headers (`/api/*` to one service, `/static/*` to another).
 - **Buffering**: can accept a slow client's request fully before forwarding it, so a backend thread isn't held open waiting on a slow upload — and buffer a backend's response so a slow client doesn't hold a backend connection open either.
 
-Nginx, Envoy and HAProxy are the common software reverse proxies. Envoy in particular is also the proxy typically run as a **sidecar** — a proxy process deployed alongside each service instance (one per pod, in Kubernetes terms) rather than as one shared layer in front of everything. A fleet of sidecars, centrally configured, is what forms a service mesh: each service talks to its local sidecar, and the sidecars handle TLS, retries, and routing between services uniformly.
+Nginx, Envoy and HAProxy are the common software reverse proxies, with different strengths:
+
+- **Nginx**: a web server and reverse proxy; good at serving static files, TLS termination and caching, configured with files that are reloaded.
+- **HAProxy**: a dedicated high-performance load balancer at L4 (TCP) or L7 (HTTP), known for detailed health checks and connection handling.
+- **Envoy**: built for service-to-service traffic. Its configuration is pushed over an API (xDS) while it runs, and it emits detailed metrics and traces per request.
+
+Envoy in particular is also the proxy typically run as a **sidecar** — a proxy process deployed alongside each service instance (one per pod, in Kubernetes terms) rather than as one shared layer in front of everything. A fleet of sidecars, centrally configured, is what forms a service mesh: each service talks to its local sidecar, and the sidecars handle TLS, retries, and routing between services uniformly.
 
 ### How proxies relate to load balancers and API gateways
 
 These three overlap in behavior but differ in primary intent:
 
 - A **reverse proxy** is about routing and intermediation generally — it might send every request to the same single backend.
-- A **load balancer** (5.3) is specifically about distributing requests across *multiple* backend instances to spread load — most load balancers are, mechanically, a specialized reverse proxy, but the term implies that distributing-load is the primary job.
+- A **load balancer** (5.3) is specifically about distributing requests across *multiple* backend instances to spread load. An L7 load balancer is mechanically a specialized reverse proxy: it ends the client's HTTP connection and opens its own to a backend. An L4 load balancer is not: it forwards TCP connections or even individual packets without reading HTTP, and in direct-server-return setups the response skips it entirely.
 - An **API gateway** (5.4) adds concerns above plain proxying: authentication, rate limiting, request aggregation across multiple backend calls, protocol translation. A gateway is usually built on reverse-proxy mechanics but does more.
 
-In practice: a reverse proxy *can* load-balance, and a load balancer *is* a reverse proxy doing one job well. The terms get used loosely, but an interviewer listening for precision wants you to name which of these three jobs — plain intermediation, load distribution, or API-level concerns — a given component is actually doing.
+In practice: a reverse proxy *can* load-balance, and an L7 load balancer *is* a reverse proxy doing one job well. The terms get used loosely, but an interviewer listening for precision wants you to name which of these three jobs — plain intermediation, load distribution, or API-level concerns — a given component is actually doing.
 
 **Check yourself:** Is Envoy running as a per-service sidecar a "reverse proxy," a "load balancer," both, or neither?
 
@@ -75,7 +81,7 @@ A reverse proxy adds a hop and, if misconfigured, a bottleneck or single point o
 
 **Q (High): What's the difference between a forward proxy and a reverse proxy?**
 
-Answer: A forward proxy represents and sits in front of the client — the server being contacted doesn't know who the real client is, only that a proxy is asking. A reverse proxy represents and sits in front of the server(s) — the client doesn't know which actual backend handled its request. Forward proxies are about controlling/hiding what's on the client side (corporate browsing policy, VPNs); reverse proxies are about controlling what's on the server side (TLS termination, routing, caching, hiding backend topology).
+Answer: A forward proxy represents and sits in front of the client — the server being contacted doesn't know who the real client is, only that a proxy is asking. A reverse proxy represents and sits in front of the server(s) — the client doesn't know which actual backend handled its request. Forward proxies are about controlling/hiding what's on the client side (corporate browsing policy, a backend's egress proxy); reverse proxies are about controlling what's on the server side (TLS termination, routing, caching, hiding backend topology).
 
 The trap: defining them only by position ("in front of X") without saying whose identity each one is hiding from the other side — that's the part that actually distinguishes them.
 
@@ -85,21 +91,21 @@ Answer: A single point of failure. Before, losing one app server cost a third of
 
 The trap: treating a single proxy instance as resilient because "it's just Nginx and it never crashes". Hosts get rebooted, patched and lose their zone; a box every request depends on needs redundancy regardless of how stable the software is.
 
-**Q (Medium): How is a reverse proxy different from a load balancer, if a load balancer is also "in front of" multiple servers?**
+**Q (Medium): A partner API only accepts calls from IP addresses on its allow-list, but your services run on autoscaled instances whose IPs change. What do you do?**
 
-Answer: Mechanically, most load balancers *are* reverse proxies — intermediaries between client and backend. The distinction is intent: "load balancer" implies the primary job is distributing load across multiple equivalent backend instances; "reverse proxy" is the broader term for any server-side intermediary, which might route to a single backend, cache responses, or terminate TLS without doing any load distribution at all. A component can be accurately called both.
+Answer: Send those outbound calls through a fixed egress point: a NAT gateway with static IPs, or an egress forward proxy (a small redundant pool with fixed addresses). The partner allow-lists those few addresses, and instances can come and go freely. A forward proxy also gives you one place to restrict which external hosts services may call, to log every outbound call, and to hold the partner's credentials so they aren't spread across services. Like any shared hop it needs at least two instances, or the partner integration has a single point of failure.
 
-The trap: treating the two terms as mutually exclusive, or assuming every reverse proxy must be balancing load across multiple servers.
+The trap: allow-listing each instance's IP, or pinning the service to fixed instances so its IPs don't change. Both break the moment the group autoscales or a host is replaced.
 
 **Q (Medium): What problem does running a proxy as a per-service sidecar solve that a single shared reverse proxy doesn't?**
 
-Answer: A shared reverse proxy is a single piece of infrastructure every service depends on — a bottleneck and a blast radius for misconfiguration or capacity limits. A sidecar runs one proxy instance per service instance, so TLS, retries and routing logic are applied uniformly but the failure and capacity domain is per-instance, not shared. This pattern, scaled across a fleet with central configuration, is what a service mesh is.
+Answer: A shared reverse proxy is a single piece of infrastructure every service depends on — a bottleneck and a blast radius for misconfiguration or capacity limits. A sidecar runs one proxy instance per service instance, so TLS, retries and routing logic are applied uniformly but the failure and capacity domain is per-instance, not shared. This pattern, scaled across a fleet with central configuration, is what a service mesh is. The costs are real, though: every call between services now passes through two proxies (the caller's and the callee's), each adding a small amount of latency; every pod carries the proxy's CPU and memory, which across thousands of pods adds up to a large share of the fleet; and upgrading the proxy means rolling every pod. This is why some meshes now run one shared proxy per node instead of one per pod.
 
-The trap: assuming a sidecar adds meaningfully more latency than a shared proxy — it's typically a local (same-host or same-pod) hop, far cheaper than a network hop to a centralized proxy tier.
+The trap: saying sidecars are free because the hop is local. The hop is cheap, but there are two per call, and the per-pod CPU and memory, multiplied across the fleet, is usually the cost that decides whether a mesh is worth it.
 
 **Q (Medium): Where does a reverse proxy end and an API gateway begin?**
 
-Answer: An API gateway is a reverse proxy specialized for APIs. A reverse proxy forwards requests and handles transport concerns: TLS termination, compression, caching, buffering, routing by host or path. An API gateway adds API-level concerns on top: authenticating the caller, per-client rate limits and quotas, request and response transformation, aggregating several backend calls into one, and API keys and usage analytics. Many gateways are built on reverse-proxy engines (Envoy, Nginx), so the line is about responsibility, not software. In a typical architecture, a load balancer spreads traffic, the gateway applies API policy, and service-level proxies or sidecars handle internal hops.
+Answer: An API gateway is a reverse proxy specialized for APIs, and an L7 load balancer is a reverse proxy specialized for spreading load (an L4 one isn't a reverse proxy at all: it forwards connections without reading HTTP). A reverse proxy forwards requests and handles transport concerns: TLS termination, compression, caching, buffering, routing by host or path. An API gateway adds API-level concerns on top: authenticating the caller, per-client rate limits and quotas, request and response transformation, aggregating several backend calls into one, and API keys and usage analytics. Many gateways are built on reverse-proxy engines (Envoy, Nginx), so the line is about responsibility, not software. In a typical architecture, a load balancer spreads traffic, the gateway applies API policy, and service-level proxies or sidecars handle internal hops.
 
 The trap: mixing up reverse proxy, load balancer and API gateway as interchangeable names. In an interview, say which job each box does; one product can do all three, but the jobs are different.
 
@@ -114,6 +120,8 @@ The trap: assuming buffering is only about responses — it protects backend cap
 - [ ] I can say, for any given proxy, whose side it represents and whose identity it's hiding from the other party.
 - [ ] I can distinguish reverse proxy, load balancer and API gateway by primary intent, not just position in the request path.
 - [ ] I can explain why an unreplicated reverse proxy is a new single point of failure.
+- [ ] I can say when a backend uses a forward (egress) proxy and what it gives you.
+- [ ] I can state what a sidecar costs, not just what it solves.
 
 ## Links
 

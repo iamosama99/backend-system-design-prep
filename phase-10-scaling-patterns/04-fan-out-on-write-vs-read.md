@@ -6,8 +6,7 @@
 |---|---|
 | Fan-out on write (push) | When someone posts, insert the post ID into every follower's precomputed timeline. Reads are one lookup; writes cost one insert per follower |
 | Fan-out on read (pull) | Store each post once; when someone opens their feed, fetch recent posts from everyone they follow and merge. Writes are cheap; reads cost one query per followee |
-| Hybrid | Push for ordinary accounts, pull for accounts with huge followings, merged at read time. The standard answer for Twitter-style feeds |
-| Cost math | Push ≈ posts × average followers writes; pull ≈ feed loads × followees reads. Pick the side that's cheaper for your traffic, per account |
+| Hybrid and cost math | Push for ordinary accounts, pull for accounts with huge followings, merged at read time: the standard answer for Twitter-style feeds. Push ≈ posts × followers writes; pull ≈ feed loads × followees reads |
 | Storing timelines | A capped list of post IDs per user in an in-memory store (hundreds of entries), hydrated from a post cache on read; only for active users |
 | Biggest traps | Pure fan-out on write for accounts with millions of followers; pure fan-out on read for heavy readers; precomputing timelines for users who never log in |
 
@@ -128,6 +127,16 @@ The standard design combines both, choosing per author:
 
 ```typescript
 const CELEBRITY_THRESHOLD = 1_000_000;
+const TIMELINE_TTL_SEC = 30 * 86_400; // a timeline lives 30 days past its user's last read
+
+// Append only to timelines that already exist. Fan-out never creates a partial timeline, and an
+// inactive user's timeline expires and stops receiving writes: "active" has one definition.
+const ADD_IF_EXISTS = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+  redis.call('ZADD', KEYS[1], ARGV[1], ARGV[2])
+  redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -801) -- keep only the newest 800 entries
+  return 1
+`;
 
 // Write path: called by fan-out workers from a queue.
 export async function fanOut(post: { id: string; authorId: string; createdAt: number }) {
@@ -135,25 +144,24 @@ export async function fanOut(post: { id: string; authorId: string; createdAt: nu
   if (author.followerCount >= CELEBRITY_THRESHOLD) return; // pulled at read time instead
 
   for await (const page of followGraph.followersOf(post.authorId, { pageSize: 5_000 })) {
-    const active = page.filter((f) => f.lastActiveAt > Date.now() - 30 * 86_400_000); // skip inactive users
-    const pipeline = redis.pipeline();
-    for (const f of active) {
-      pipeline.zadd(`timeline:${f.id}`, post.createdAt, post.id);
-      pipeline.zremrangebyrank(`timeline:${f.id}`, 0, -801); // keep only the newest 800 entries
-    }
+    const pipeline = redis.pipeline(); // on Redis Cluster, use a client that splits pipelines by node
+    for (const f of page) pipeline.eval(ADD_IF_EXISTS, 1, `timeline:${f.id}`, post.createdAt, post.id);
     await pipeline.exec();
   }
 }
 
 // Read path: precomputed timeline + celebrity posts, merged.
 export async function homeTimeline(userId: string, limit = 50): Promise<Post[]> {
-  if (!(await redis.exists(`timeline:${userId}`))) await rebuildTimeline(userId); // returning inactive user
+  const key = `timeline:${userId}`;
+  if (!(await redis.exists(key))) await rebuildTimeline(userId); // returning user or lost timeline: full pull, sets the TTL
+  else await redis.expire(key, TIMELINE_TTL_SEC);                 // reading keeps the timeline (and its fan-out) alive
 
   const [pushedIds, celebIds] = await Promise.all([
     redis.zrevrange(`timeline:${userId}`, 0, limit * 2, "WITHSCORES"),
     followGraph.celebritiesFollowedBy(userId), // usually a short list
   ]);
   const celebPosts = (await Promise.all(celebIds.map((id) => recentPosts.get(id, limit)))).flat(); // hot, cached
+  // Dedupe by post ID: an author who just crossed the threshold has older posts pushed and newer ones pulled.
   const merged = mergeByTime(parseScored(pushedIds), celebPosts.map((p) => ({ id: p.id, score: p.createdAt })));
   return hydrate(merged.slice(0, limit)); // multi-get from post cache; drop deleted or blocked
 }
@@ -168,16 +176,16 @@ Precomputed timelines live in an in-memory store (Redis or a purpose-built cache
 - **Store IDs, not posts.** A timeline entry is a post ID (8 bytes) plus perhaps the author ID and a timestamp or score, not the post body. Content is hydrated from a post cache, so edits and deletions apply everywhere without touching timelines.
 - **Cap the length.** Keep the newest few hundred entries per user (Twitter described keeping about 800). Almost nobody scrolls further; older items are served by falling back to pull or a slower archive query.
 - **Use an ordered structure:** a sorted set by timestamp or a list with trim on insert.
-- **Estimate memory:** 100 million active users × 800 entries × ~20 bytes ≈ 1.6 TB before data-structure overhead and replicas, so a sharded cache cluster (sharded by user ID). The cap and the active-user filter are what keep this affordable.
+- **Estimate memory:** 100 million active users × 800 entries × ~20 bytes ≈ 1.6 TB of raw entries, so a sharded cache cluster (sharded by user ID). Real usage is several times that: a Redis sorted set with more than 128 entries switches from its compact encoding to a skiplist plus hash table, which adds on the order of 100 bytes per entry, one reason large feeds use compact list encodings or purpose-built stores. Replicas double it again. The cap and the active-user filter are what keep this affordable.
 - **Treat it as a cache, not the source of truth.** If a timeline is lost (node failure, eviction), rebuild it from the follow graph and authors' recent posts, the same way as for a returning user.
 
 ### Skipping inactive users
 
 On most platforms, a large share of accounts are inactive: they signed up and left, or visit monthly. Fanning out to them wastes writes and memory on timelines nobody reads.
 
-- **Fan out only to recently active users** (for example, active in the last 30 days), or only to users whose timeline currently exists in the cache.
-- **Let inactive timelines expire** with a TTL or LRU eviction.
-- **Rebuild on return:** when an inactive user logs in and has no timeline, build it with a pull (recent posts from their followees, merged) and store it; from then on they receive fan-out again. The first load is slower, which is acceptable for a returning user.
+- **Fan out only to active users,** and define "active" once. The simplest rule: a timeline exists only while its user is active (every read refreshes a 30-day TTL), and fan-out writes only into timelines that exist, as in the code above. Filtering on a separate `lastActiveAt` instead lets the two drift apart: a timeline that outlives the activity window stops receiving posts but is never rebuilt, so a returning user sees a feed with a month-long hole.
+- **Let inactive timelines expire** with that TTL (eviction under memory pressure is just an early expiry).
+- **Rebuild on return:** when a user opens the app and has no timeline, build it in full with a pull (recent posts from their followees, merged) and store it; from then on they receive fan-out again. The first load is slower, which is acceptable for a returning user.
 
 This alone often cuts fan-out work and timeline memory by half or more.
 
@@ -218,7 +226,7 @@ Other trade-offs:
 - Pull cost: feed loads per second × average followees. 50,000 loads/s × 300 = 15 million lookups/s.
 - A 50-million-follower post at 100,000 inserts/s takes over 8 minutes to fan out, and blocks the queue for others if not separated.
 - Timeline cap: hundreds of entries (Twitter described about 800). Entry size: about 8–20 bytes (IDs and a score).
-- Timeline memory: 100 million active users × 800 × 20 bytes ≈ 1.6 TB, plus overhead and replicas.
+- Timeline memory: 100 million active users × 800 × 20 bytes ≈ 1.6 TB of raw entries; several times more as Redis sorted sets, plus replicas.
 - Celebrity threshold: commonly somewhere around 100,000 to 1 million followers, tuned to the traffic.
 - Active-user filter: fanning out only to users active in the last ~30 days often removes half or more of the work.
 
@@ -257,13 +265,13 @@ The trap: pure fan-out on read for heavy readers, assuming caching makes it chea
 
 **Q (Medium): How do you store precomputed timelines, and how much memory do they take?**
 
-Answer: As a capped, ordered list of post IDs per user (a Redis sorted set or list), trimmed to a few hundred entries on insert, sharded by user ID. Store only IDs (and perhaps author and score) and hydrate content from a post cache, so edits and deletions apply without touching timelines. Memory is roughly active users × cap × entry size: 100 million × 800 × 20 bytes is about 1.6 TB plus overhead and replicas. It's a cache: if lost, rebuild from the follow graph and authors' recent posts.
+Answer: As a capped, ordered list of post IDs per user (a Redis sorted set or list), trimmed to a few hundred entries on insert, sharded by user ID. Store only IDs (and perhaps author and score) and hydrate content from a post cache, so edits and deletions apply without touching timelines. Memory is roughly active users × cap × entry size: 100 million × 800 × 20 bytes is about 1.6 TB of raw entries, several times that once data-structure overhead and replicas are added. It's a cache: if lost, rebuild from the follow graph and authors' recent posts.
 
 The trap: storing full post content in every timeline, multiplying storage and making edits a new fan-out.
 
 **Q (Medium): Most of your accounts are inactive. How does that change the design?**
 
-Answer: Don't fan out to them. Filter followers by recent activity during fan-out, or fan out only to users whose timeline exists in the cache, and let idle timelines expire. When an inactive user returns, build their timeline on the first load with a pull from their followees' recent posts, store it, and resume fan-out from then on. This can cut fan-out writes and timeline memory by half or more, at the cost of a slower first load for returning users.
+Answer: Don't fan out to them. Fan out only to users whose timeline exists, give each timeline a TTL (say 30 days) refreshed on every read, and let idle ones expire, so "has a timeline" and "receives fan-out" can never disagree. (A separate activity filter works too, but its window must match the timeline's lifetime, or a returning user keeps a stale timeline with a gap that's never rebuilt.) When an inactive user returns, build their timeline on the first load with a pull from their followees' recent posts, store it, and resume fan-out from then on. This can cut fan-out writes and timeline memory by half or more, at the cost of a slower first load for returning users.
 
 The trap: precomputing timelines for users who never log in.
 

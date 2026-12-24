@@ -77,7 +77,9 @@ Attempt this in 45 minutes before reading on: design an AI coding assistant used
 | Decode of about 30 tokens at 3–5 ms/token on a small model | 90–150 ms |
 | Post-processing (trim, dedupe against suffix, checks) | under 5 ms |
 
-**Large model comparison.** A 70B-class model decodes at perhaps 20–40 ms per token under load, so 30 tokens alone take 600–1,200 ms, before prefill. Its cost per token is many times a small model's. At 100,000 requests/s, that's a GPU fleet many times larger, producing suggestions that arrive after the developer has moved on.
+**GPU fleet for inline** (illustrative, a 2B-parameter model on H100-class GPUs). Prefill dominates: 100,000 requests/s × 1,500 tokens = 150 million input tokens/s, at about 2 × 2B = 4 GFLOP per token, is 6 × 10¹⁷ FLOP/s. At 400–500 TFLOP/s sustained per GPU, that's about **1,200–1,500 GPUs** if every token were computed. Consecutive keystrokes in the same file share most of the prompt, so with a prefix-cache hit rate of 70–80% only about **300–450 GPUs** of prefill remain. Decode adds little: 100,000 × 30 = 3 million output tokens/s, perhaps 100–200 GPUs at small, latency-tuned batches. Cancellation matters at this scale too: work on requests that become stale is pure waste, and dropping them early is what keeps the fleet near the lower figure.
+
+**Large model comparison.** A 70B-class model decodes at perhaps 20–40 ms per token under load, so 30 tokens alone take 600–1,200 ms, before prefill. It also costs 35 times as much per token in compute (140 vs 4 GFLOP): the same traffic would need about **40,000–50,000 GPUs** of prefill before caching, more than ten thousand after, to produce suggestions that arrive after the developer has moved on.
 
 **Chat.** Far fewer requests, perhaps 20 per developer per day (40 million/day, about 500/s), but with large contexts (8,000–30,000 tokens) and longer outputs, on a larger model.
 
@@ -152,7 +154,7 @@ POST /v1/chat
   -> SSE deltas with citations: { "path": "src/retry.ts", "lines": [12, 40] }
 
 // Index sync from the client (privacy mode) or code-host webhooks
-POST /v1/index/{repo}/{branch}/manifest     { "files": [ { "path_hash", "content_hash" } ] }
+POST /v1/index/{repo}/{branch}/manifest     { "files": [ { "path_key", "content_hash" } ] }   (path_key: path, or keyed hash in privacy mode)
   -> { "need": [ "content_hash_a", "content_hash_b" ] }
 POST /v1/index/{repo}/{branch}/chunks       { "chunks": [ ... ] }
 ```
@@ -199,14 +201,14 @@ At typing speed, a request is usually obsolete before it finishes. The developer
 
 **Cancellation end to end:**
 
-1. **Client:** each request gets an increasing `seq`. When a new request is sent (or the cursor moves, or the file changes), the previous one is cancelled with a message on the same connection. Responses with a `seq` lower than the latest are discarded.
+1. **Client:** each request gets an increasing `seq`. On every keystroke, cursor move or file change, the client bumps its latest counter and sends a cancel for the in-flight request on the same connection. Any chunk whose `seq` isn't the latest is discarded, including chunks that arrive during the debounce before the next request goes out.
 2. **Gateway:** forwards the cancel to the replica handling the request.
 3. **Replica scheduler:** if the request is still queued, removes it; if it's prefilling or decoding, **drops the sequence from the batch** at the next step and frees its KV cache.
 
 ```typescript
 // Editor extension: one live completion request at a time, cancelled on every new keystroke.
 export class InlineCompleter {
-  private seq = 0;
+  private latest = 0;                                           // bumped by every request AND every cancel
   private inFlight?: { reqId: string; seq: number };
   private debounce?: ReturnType<typeof setTimeout>;
 
@@ -218,18 +220,24 @@ export class InlineCompleter {
   }
 
   private async request(doc: Doc, cursor: Position): Promise<void> {
-    const seq = ++this.seq, reqId = `r_${seq}`;
+    const seq = ++this.latest, reqId = `r_${seq}`;
+    let ctx: InlineContext;
+    try { ctx = await gatherContext(doc, cursor, { budgetTokens: 1_500 }); }    // ranked, redacted, excluded
+    catch (e) { if (e instanceof ExcludedFile) return; throw e; }              // excluded file: no request at all
+    if (seq !== this.latest) return;                            // a keystroke arrived while gathering: never send
     this.inFlight = { reqId, seq };
-    const ctx = await gatherContext(doc, cursor, { budgetTokens: 1_500 });      // ranked, redacted, excluded
+
     let text = "";
     for await (const msg of this.conn.stream({ type: "complete", req_id: reqId, seq, ...ctx })) {
-      if (seq !== this.seq) return;                             // superseded: ignore late chunks
+      if (seq !== this.latest) return;                          // cancelled or superseded: drop every late chunk
       if (msg.type === "chunk") { text += msg.text; this.ui.showGhost(doc, cursor, postProcess(text, ctx.suffix)); }
-      if (msg.type === "done") { this.cache.put(doc, cursor, text); this.inFlight = undefined; }
+      if (msg.type === "done") { this.cache.put(doc, cursor, postProcess(text, ctx.suffix)); this.inFlight = undefined; }
     }
   }
 
   private cancelInFlight(): void {
+    this.latest++;                                              // invalidates the in-flight request immediately,
+                                                                // even during the debounce before the next one
     if (this.inFlight) { this.conn.send({ type: "cancel", req_id: this.inFlight.reqId }); this.inFlight = undefined; }
     this.ui.clearGhost();
   }
@@ -253,7 +261,13 @@ Several layers of caching cut both latency and GPU load:
 
 - **Typed-through cache (client):** if a suggestion is showing and the developer types characters that match its beginning, keep showing the rest, with no new request. This handles the common case where the developer types along with the suggestion.
 - **Recent completions (client):** a small cache keyed by a hash of the nearby prefix and suffix. Undo, or moving back to a position, reuses the result.
-- **Prefix KV cache (server):** consecutive requests from the same file share a long prefix: the file content above the cursor barely changes between keystrokes. If the request lands on the replica that served the previous one, the KV cache for that shared prefix is reused, and only the changed tail needs prefill (5.20). The router uses **session affinity** (consistent hashing on user and file) with bounded load. Prompts are built so the stable parts come first: file path and imports, then retrieved snippets, then the code above the cursor, with the volatile tail last.
+- **Prefix KV cache (server):** consecutive requests from the same file share a long prefix: the file content above the cursor barely changes between keystrokes. If the request lands on the replica that served the previous one, the KV cache for that shared prefix is reused, and only the changed tail needs prefill (5.20). The router uses **session affinity** (consistent hashing on user and file) with bounded load. That only pays off if the prompt's beginning is identical from one keystroke to the next, so it's laid out **stable first, volatile last**:
+  1. File header: path, language, imports.
+  2. Context snippets (definitions, similar code from other files), in the repository-level format the model was trained on, where other files come before the current one. They're **pinned per editing region**: recomputed when the cursor leaves its block or a definition changes, not on every keystroke.
+  3. The code above the cursor, from an **anchor line** to the cursor. The anchor moves only in blocks (below), so this part only grows at its end while the developer types.
+  4. The suffix, short and last: it sits after the line being edited, so it's recomputed every request anyway.
+
+  A sliding window that always took "the last N tokens above the cursor" would change the first line of the prompt every time the developer pressed Enter, and every request would miss the cache.
 - **No shared response cache across organisations:** suggestions from one customer's code must never be served to another, so any server-side response cache is scoped to the organisation (and usually unnecessary given the hit rates of the layers above).
 
 ### Choosing context
@@ -262,7 +276,7 @@ The model sees only what's in the prompt. For inline completion, the budget is t
 
 **Why not send the whole repository:**
 
-- It doesn't fit: a medium repository is millions of tokens; context windows are thousands to a few hundred thousand.
+- It doesn't fit: a medium repository is millions of tokens, and even the largest context windows in 2026 are around a million.
 - Even when it fits, prefill time and cost scale with it: seconds of latency and orders of magnitude more compute per keystroke.
 - Quality drops: models are distracted by large amounts of irrelevant code and attend less reliably to what matters.
 - It sends far more code off the machine than needed, which is a privacy problem in itself.
@@ -283,10 +297,23 @@ export async function gatherContext(doc: Doc, cursor: Position, opts: { budgetTo
   if (policy.isExcluded(doc.path)) throw new ExcludedFile(doc.path);           // excluded files never leave the machine
   let budget = opts.budgetTokens;
 
-  const prefix = takeLinesBackward(doc, cursor, Math.floor(budget * 0.55));    // nearest code first, cut at line boundaries
+  const header = fileHeader(doc);                                              // path, language, imports
+  budget -= tokens(header);
+  // The prefix starts at a stored anchor, not "N tokens above the cursor": when it outgrows its share,
+  // the anchor jumps forward a whole block (to ~60% of the share), so the prompt start changes rarely.
+  const share = Math.floor(opts.budgetTokens * 0.55);
+  let anchor = anchors.get(doc.uri) ?? 0;
+  if (tokensBetween(doc, anchor, cursor.line) > share) {
+    anchor = lineWhereTokensBefore(doc, cursor.line, Math.floor(share * 0.6));   // cut at a line boundary
+    anchors.set(doc.uri, anchor);
+  }
+  const prefix = textBetween(doc, anchor, cursor);
   budget -= tokens(prefix);
-  const suffix = takeLinesForward(doc, cursor, Math.floor(budget * 0.25));
+  const suffix = takeLinesForward(doc, cursor, Math.min(250, Math.floor(budget * 0.3)));
   budget -= tokens(suffix);
+
+  const pinned = snippetCache.forRegion(doc, cursor);                          // unchanged while typing in the same block
+  if (pinned) return redactSecrets({ header, snippets: pinned, prefix, suffix, language: doc.language });
 
   const candidates: Snippet[] = [
     ...(await languageServer.definitionsNear(doc, cursor)).map(d => ({ ...d, score: 1.0 })),
@@ -301,7 +328,9 @@ export async function gatherContext(doc: Doc, cursor: Position, opts: { budgetTo
     if (t > budget) continue;
     snippets.push(s); budget -= t;
   }
-  return redactSecrets({ prefix, suffix, snippets, language: doc.language, pathHint: doc.relativePath });
+  snippetCache.setForRegion(doc, cursor, snippets);
+  // Assembled in this order: header, snippets, prefix, suffix (stable first, volatile last).
+  return redactSecrets({ header, snippets, prefix, suffix, language: doc.language });
 }
 ```
 
@@ -332,11 +361,18 @@ Results are fused, reranked against the question, and expanded with directly rel
 - Branches share unchanged chunks by content hash, so a feature branch index costs only its differences.
 
 ```typescript
-export async function syncRepo(repo: RepoRef, branch: string, files: { path: string; hash: string }[]): Promise<string[]> {
-  const known = await manifest.get(repo, branch);                          // path -> hash
-  const changed = files.filter(f => known.get(f.path) !== f.hash && !policy.isExcluded(repo.org, f.path));
-  const removed = [...known.keys()].filter(p => !files.some(f => f.path === p));
+// `pathKey` is the real path for code-host webhooks, or a keyed hash of it in privacy mode. A server can't
+// match globs against a hash, so in privacy mode the client applies exclusions before building the manifest;
+// the server re-checks only when it has real paths.
+export async function syncRepo(repo: RepoRef, branch: string, files: { pathKey: string; hash: string }[],
+                               mode: "plain" | "privacy"): Promise<string[]> {
+  const known = await manifest.get(repo, branch);                          // pathKey -> hash
+  const incoming = new Set(files.map(f => f.pathKey));
+  const changed = files.filter(f => known.get(f.pathKey) !== f.hash &&
+                                    (mode === "privacy" || !policy.isExcluded(repo.org, f.pathKey)));
+  const removed = [...known.keys()].filter(p => !incoming.has(p));
   await chunks.deleteByPaths(repo, branch, removed);
+  await manifest.apply(repo, branch, { upsert: changed, remove: removed });
   const missing = await chunks.missingContentHashes(changed.map(f => f.hash));   // reuse chunks seen on other branches
   return missing;                                                          // the client (or code host) sends only these files
 }
@@ -366,7 +402,7 @@ Source code is often a company's most valuable asset, and repositories contain s
 **Indexes:**
 
 - Partitioned and encrypted per organisation, with keys per organisation.
-- A **privacy mode** in which the server stores only embeddings, hashes and line ranges, not code text: at query time, the server returns matching chunk references, and the client reads the text from the local working copy to build the prompt. That limits what a server-side breach could expose.
+- A **privacy mode** in which the server stores only embeddings, hashes and line ranges, not code text: at query time, the server returns matching chunk references, and the client reads the text from the local working copy to build the prompt. That limits what a server-side breach could expose, but doesn't make the index harmless: embeddings can be partly inverted back into text by trained models, so they're encrypted with the organisation's keys and treated as sensitive as the code.
 
 **Suggestions that match public code.** Models can reproduce code from their training data. A filter compares suggestions above a minimum length against an index of public code and suppresses (or labels, with license information) verbatim matches, according to the organisation's policy.
 
@@ -421,6 +457,7 @@ Source code is often a company's most valuable asset, and repositories contain s
 - **No cancellation while the user keeps typing.** Stale requests consume GPU time, lengthen queues and raise latency in a feedback loop. Cancel on each keystroke, remove or evict the request on the server, and discard late responses by sequence number.
 - **Creating a new HTTPS connection per request,** adding handshake latency to every keystroke.
 - **Cutting context mid-token or mid-statement.**
+- **A sliding prefix window or per-keystroke snippets at the start of the prompt,** so the prefix cache misses on every request.
 - **Re-indexing whole repositories on every commit.**
 - **A response cache shared across organisations.**
 - **Logging prompts with code** in systems with broad access.
@@ -471,9 +508,9 @@ The trap: Logging prompts for debugging, or a shared cache that could serve one 
 
 **Q (Medium): What can you cache in a system where every keystroke changes the input?**
 
-Answer: The typed-through case on the client: while the developer types characters that match the current suggestion, keep showing its remainder with no request. A small client cache keyed by nearby prefix and suffix hashes for undo and revisits. And server-side prefix KV caching: consecutive requests from the same file share most of their prompt, so session-affinity routing sends them to the replica that holds that prefix's KV, leaving only the changed tail to prefill. Stable prompt parts go first so the prefix stays reusable.
+Answer: The typed-through case on the client: while the developer types characters that match the current suggestion, keep showing its remainder with no request. A small client cache keyed by nearby prefix and suffix hashes for undo and revisits. And server-side prefix KV caching: consecutive requests from the same file share most of their prompt, so session-affinity routing sends them to the replica that holds that prefix's KV, leaving only the changed tail to prefill. That works only if the prompt is laid out stable first (file header, snippets pinned per editing region, code above the cursor from an anchor that moves in blocks) and volatile last (the edited line and the suffix).
 
-The trap: Assuming nothing is cacheable because prompts are never identical.
+The trap: Assuming nothing is cacheable because prompts are never identical, or building the prompt from "the last N tokens above the cursor", so its first line shifts on every Enter and the prefix cache never hits.
 
 **Q (Medium): How do you know whether suggestions are actually helpful?**
 

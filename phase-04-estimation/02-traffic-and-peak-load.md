@@ -29,7 +29,7 @@ The base conversion:
 DAU × actions per user per day × requests per action ÷ 86,400 seconds/day = average requests/sec
 ```
 
-Example: 10 million DAU, each performing 20 actions/day (opening the app, scrolling, posting), each action triggering roughly 3 requests (load content, log analytics, fetch an image) → 10,000,000 × 20 × 3 ÷ 86,400 ≈ 6,944 requests/sec average.
+Example: 10 million DAU, each performing 20 actions/day (opening the app, scrolling, posting), each action triggering roughly 3 requests (load content, fetch an image, check notification counts) → 10,000,000 × 20 × 3 ÷ 86,400 ≈ 6,944 requests/sec average.
 
 This is the *average* — the number actually needed for capacity planning is the *peak*, which is higher.
 
@@ -68,10 +68,10 @@ The total is only the first number. Split it by where each request is served, be
 | Slice | Share | Peak RPS | Served by |
 |---|---|---|---|
 | Static assets (images, scripts) | ~60% | ~12,500 | CDN; almost none reach the origin |
-| API reads | ~35% | ~7,300 | App servers; with a 90% cache hit rate, ~730/s reach the database |
-| API writes | ~5% | ~1,000 | App servers and the database primary |
+| API reads | ~37% | ~7,700 | App servers; with a 90% cache hit rate, ~770/s reach the database |
+| API writes | ~3% | ~600 | App servers and the database primary |
 
-So a headline of "20K requests per second" turns into about 8,300 per second on the app tier, about 730 reads and 1,000 writes per second on the database. Those last two numbers are the ones that decide whether one primary is enough, and they're far smaller than the headline. Stating the split is also how you show the estimate drove a decision (4.5).
+API reads outnumber writes about 12:1 here, inside the usual range. Analytics events aren't in the table: they usually go to a separate ingest pipeline, batched on the client, and are sized on their own. So a headline of "20K requests per second" turns into about 8,300 per second on the app tier, about 770 reads and 600 writes per second on the database. Those last two numbers are the ones that decide whether one primary is enough, and they're far smaller than the headline. Stating the split is also how you show the estimate drove a decision (4.5).
 
 **Check yourself:** Why would assuming "1 user action = 1 request" systematically understate the real request rate a system needs to handle?
 
@@ -97,7 +97,7 @@ A higher assumed peak factor means provisioning for a spikier traffic pattern �
 
 **Q (High): Walk through converting "20 million daily active users" into a peak requests-per-second figure.**
 
-Answer: Start with DAU × actions/user/day × requests/action to get total daily requests, then divide by 86,400 to get the daily average RPS. Then apply a peak factor (commonly 2-5x, picked based on how concentrated the product's usage pattern is) to get peak RPS — the number actually used for capacity planning. For example: 20,000,000 DAU × 15 actions/day × 2 requests/action ÷ 86,400 ≈ 3,472 average RPS; at a 3x peak factor, ≈ 10,400 RPS at peak.
+Answer: Start with DAU × actions/user/day × requests/action to get total daily requests, then divide by 86,400 to get the daily average RPS. Then apply a peak factor (commonly 2-5x, picked based on how concentrated the product's usage pattern is) to get peak RPS — the number actually used for capacity planning. For example: 20,000,000 DAU × 15 actions/day × 2 requests/action = 600 million requests/day; ÷ 86,400 ≈ 6,944 average RPS; at a 3x peak factor, ≈ 20,800 RPS at peak.
 
 The trap: stopping at the average RPS and using it directly for capacity planning — a system sized only for average load will be overwhelmed during every normal peak period.
 
@@ -125,17 +125,18 @@ Answer: Scheduled events break the normal peak factor, so estimate them from the
 
 The trap: applying the usual peak factor to a known spike. Flash sales, launches and live events can be 10–100x normal peak, concentrated in minutes, and need their own estimate and usually admission control.
 
-**Q (Low): Why is a single fixed peak factor not appropriate for every product, and what changes it?**
+**Q (Low): The interviewer gives you 300 million monthly active users, not daily. What do you do with it?**
 
-Answer: The right peak factor depends on how concentrated a product's actual usage pattern is in time. A product used mostly during business hours in one time zone (a B2B tool, or a regional service) sees a sharper, higher peak-to-average ratio than a global consumer app whose users are spread across many time zones, where "peak hour" for one region overlaps with off-hours elsewhere, smoothing the aggregate curve. Events (launches, viral spikes) can also push the effective peak factor far beyond the normal daily pattern for a specific, bounded window.
+Answer: Convert to DAU before anything else, because the per-second formula needs daily users. Ask for the DAU/MAU ratio, or state one: a messaging or social app used every day might be 50% or more, a tool people open once a week far lower. At an assumed 30%, 300M MAU is about 90M DAU. Say the ratio out loud, since it moves every number after it by the same factor.
 
-The trap: applying a single memorized peak factor (e.g. "always use 3x") without adjusting for whether the specific product's usage is geographically concentrated or spread out.
+The trap: Plugging 300M straight into the DAU formula, overstating daily traffic by about 3x without anyone noticing.
 
 ## Self-Assessment
 
 - [ ] I can convert a DAU figure into average and peak RPS, showing every step including units.
 - [ ] I can explain why reads and writes should be estimated separately, not just as a combined total.
 - [ ] I can name at least two reasons a naive per-action request count would undercount real traffic.
+- [ ] I can split a peak RPS figure by tier (CDN, app servers, database reads and writes) and say which number decides the database design.
 
 ## Links
 

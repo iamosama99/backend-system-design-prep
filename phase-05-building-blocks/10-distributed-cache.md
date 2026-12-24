@@ -8,8 +8,7 @@
 | Default pattern | Cache-aside: read the cache, on a miss read the database and fill the cache; on a write, update the database then delete the cache entry |
 | Eviction | LRU or LFU when memory is full, plus a TTL on every entry as a safety net |
 | Common choices | Redis (data structures, replication, persistence) or Memcached (simple, multi-threaded, pure cache) |
-| Main risks | Stale data, stampedes when a hot key expires, hot keys overloading one node, a cold cache after restart |
-| Biggest trap | Treating the cache as the source of truth |
+| Risks and biggest trap | Stale data, stampedes, hot keys and cold starts; the biggest trap is treating the cache as the source of truth |
 
 ## What Is This?
 
@@ -81,6 +80,7 @@ async function getProduct(id: string): Promise<Product | null> {
 }
 
 // Write path: database first, then delete, never update the cached copy.
+// If the delete fails, the entry stays stale until its TTL: retry it, or rely on change-stream invalidation.
 async function updateProductPrice(id: string, price: number): Promise<void> {
   await db.products.update(id, { price });
   await redis.del(`product:v3:${id}`);
@@ -98,7 +98,12 @@ When data changes, the safe move in cache-aside is to delete the cache entry and
 
 The database says 12, the cache says 10, and it stays that way until the TTL expires. Deleting avoids this ordering problem, because a delete is the same no matter which request does it last.
 
-Delete isn't perfect either: a reader that missed, read the old value from the database, and then wrote it into the cache *after* the writer's delete can still leave a stale entry. That window is small, and the TTL bounds it. Mitigations, when it matters: delete again after a short delay ("double delete"); have readers write with a version or only set if absent; or drive invalidation from the database's change stream (8.9), so every committed change deletes its keys in commit order.
+Delete isn't perfect either: a reader that missed, read the old value from the database, and then wrote it into the cache *after* the writer's delete can still leave a stale entry. That window is small, and the TTL bounds it. Note that making the reader's write conditional on the key being absent (`SET NX`) doesn't help: after the delete the key *is* absent, so the stale write succeeds. Mitigations that do work, when it matters:
+
+- **Leases** (the approach Facebook described for memcache): a miss hands the reader a lease token, a delete of that key invalidates outstanding tokens, and the cache rejects a fill whose token is no longer valid. The stale reader's write is refused.
+- **Versioned compare-and-set:** store the row's version with the cached value, and on writes replace the entry with a short-lived marker holding the new version instead of deleting it. A fill, done by a small script on the cache, succeeds only if its version is at least the stored one, so the old value can't overwrite the marker, while a reader that loaded the new row can.
+- **Delayed second delete** ("double delete"): delete again a second or so after the write, which catches most late fills.
+- **Change-stream invalidation** (8.9): every committed change deletes its keys in commit order, from one place.
 
 ### Consistency with the database
 
@@ -129,7 +134,7 @@ Set a TTL on every entry even with LRU. Without it, an entry whose invalidation 
 | Threads | Mainly single-threaded command execution (I/O threads optional) | Multi-threaded |
 | Persistence | Optional snapshots and append-only log | None |
 | Replication and failover | Built in (replicas, Sentinel, Redis Cluster) | None; clients shard, and a lost node's data is just gone |
-| Extras | Atomic scripts (Lua), pub/sub, transactions, TTL per key | Very simple, predictable memory use |
+| Extras | Atomic scripts (Lua), pub/sub, transactions | Per-item TTL, compare-and-set, increment; very simple, predictable memory use |
 | Pick it for | Caches that need data structures, counters, rate limits, leaderboards, queues, or replication | A large, simple, pure cache where multi-threaded throughput per node matters |
 
 Redis is the usual default because one system covers caching plus the other uses (rate limiting 5.13, counters 5.18, leaderboards). Memcached remains a good choice for a huge, simple look-aside cache.
@@ -188,7 +193,7 @@ sequenceDiagram
 
 Fixes:
 
-- **Single flight (per-key lock):** only one request rebuilds the value; others wait briefly and re-read the cache, or get a stale copy. Within one process, coalesce concurrent loads of the same key; across processes, use a short-lived lock key (`SET NX` with an expiry).
+- **Single flight (per-key lock):** only one request rebuilds the value; others wait briefly and re-read the cache, or get a stale copy. Within one process, coalesce concurrent loads of the same key; across processes, use a short-lived lock key (`SET NX` with an expiry) whose value is a random token, and release it only if it still holds your token (compare and delete in one script), so a slow holder whose lock expired can't delete the next holder's lock.
 - **Serve stale while revalidating:** store the value with a soft expiry earlier than the hard one. After the soft expiry, one request refreshes it in the background while everyone else keeps getting the slightly stale value.
 - **Refresh ahead / probabilistic early expiration:** refresh hot keys before they expire, for example with each read having a small chance of refreshing early that grows as expiry approaches, so one request refreshes before the crowd arrives.
 - **Jittered TTLs:** add randomness to TTLs so entries written at the same time (after a deploy or a warm-up) don't all expire together.
@@ -260,7 +265,7 @@ Cache-aside with delete-on-write and CDC invalidation; LRU eviction (or LFU for 
 
 ### Evaluation
 
-- **A node fails:** its replica is promoted in seconds; a few recent writes may be lost, which is acceptable for a cache. Without a replica, that node's share of keys misses until refilled, so the database must absorb 1/N extra load.
+- **A node fails:** its replica is promoted once the cluster agrees the primary is down, typically within seconds to tens of seconds; a few recent writes may be lost, which is acceptable for a cache. Without a replica, that node's share of keys misses until refilled, so the database must absorb 1/N extra load.
 - **Whole cache unavailable:** the client library fails fast (short timeouts, circuit breaker) and reads go to the database with concurrency limits and shedding; the database must survive this, or the product degrades gracefully.
 - **Hot key:** detected by sampling, served from in-process caches or copies.
 - **Stampede on a popular expiring key:** handled by single flight and stale-while-revalidate.
@@ -307,7 +312,7 @@ The trap: "raise the TTL" to stop a stampede. That only delays it; the next expi
 
 **Q (High): When the data changes, should you update the cache or delete the entry?**
 
-Answer: Delete it. With updates, two writers racing can apply their database writes in one order and their cache writes in the other: the database ends with the newer value and the cache with the older one, and the cache stays wrong until the TTL expires. A delete gives the same result whatever the order, and the next read loads the current value from the database. A smaller race remains (a reader that loaded the old value before the delete writes it back after), which the TTL bounds and which a delayed second delete or change-data-capture-driven invalidation shrinks further.
+Answer: Delete it. With updates, two writers racing can apply their database writes in one order and their cache writes in the other: the database ends with the newer value and the cache with the older one, and the cache stays wrong until the TTL expires. A delete gives the same result whatever the order, and the next read loads the current value from the database. A smaller race remains (a reader that loaded the old value before the delete writes it back after), which the TTL bounds, and which leases or versioned fills close, and a delayed second delete or change-data-capture-driven invalidation shrinks.
 
 The trap: updating the cache on writes instead of deleting the entry, because it seems to save a database read. It trades one miss for a window of indefinitely stale data.
 
@@ -366,8 +371,7 @@ The trap: assuming expiries are naturally spread out. They inherit the timing of
 - [ ] Explain why delete-on-write beats update-on-write, and what race remains.
 - [ ] Describe three ways to prevent a stampede, and why raising the TTL isn't one.
 - [ ] Plan for a cold cache: warming, gradual traffic shift, and protecting the database.
-- [ ] Size a cache cluster from the hot set and throughput, and handle a hot key.
-- [ ] Walk through the cache design in RESHADED order.
+- [ ] Size a cache cluster from the hot set and throughput, handle a hot key, and walk through the design in RESHADED order.
 
 ## Links
 

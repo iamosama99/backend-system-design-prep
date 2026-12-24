@@ -80,7 +80,7 @@ What it gives:
 
 What it costs:
 
-- **No direct browser support.** Browser `fetch` doesn't give JavaScript control over HTTP/2 framing or access to trailers, which gRPC uses for status. Browsers need **gRPC-Web** through a translating proxy (Envoy) or the Connect protocol, and client streaming over gRPC-Web isn't supported.
+- **No direct browser support.** Browser `fetch` doesn't give JavaScript control over HTTP/2 framing or access to trailers, which gRPC uses for status. Browsers need **gRPC-Web** through a translating proxy (Envoy), or the Connect protocol on a server that supports it. Either way, browsers get only unary and server-streaming calls, because `fetch` can't stream a request body.
 - **Not human-readable.** You can't `curl` it and read the response; you need `grpcurl` and the schema or server reflection.
 - **No HTTP caching.** Calls are POSTs to `/package.Service/Method`; CDNs and browser caches don't help.
 - **Load balancing needs care.** Because a client keeps one HTTP/2 connection open and multiplexes everything over it, a connection-level (L4) load balancer sends all of one client's calls to one server. New servers get no traffic until clients reconnect. gRPC needs an L7 load balancer that balances per request, or client-side load balancing over the list of servers (5.3, 8.5).
@@ -154,7 +154,7 @@ function createLoaders(db: Db) {
   return {
     productById: new DataLoader<string, Product>(async (ids) => {
       const rows = await db.query(`SELECT * FROM products WHERE id = ANY($1)`, [ids]);
-      const byId = new Map(rows.map((r: Product) => [r.id, r]));
+      const byId = new Map(rows.map((r: Product) => [r.id, r] as const));
       return ids.map((id) => byId.get(id) ?? new Error(`product ${id} not found`)); // same order as ids
     }),
   };
@@ -196,6 +196,10 @@ A REST API caps the cost of each endpoint by design. A GraphQL API must cap the 
 - **Timeouts** on the whole request and on resolvers.
 - **Consider disabling introspection** in production for private APIs, so the schema isn't advertised to attackers (it isn't a security boundary, just less exposure).
 
+### Authorization per field
+
+A REST endpoint has one place to check permissions. In GraphQL, a query can reach the same object through many paths: `order(id:)`, `me.orders`, `product.reviews.author.orders`. Checking access only at the top-level field leaves the nested paths open. A query for your own order's `customer { email }` can then walk on to another customer's data. Enforce authorization in the business layer that resolvers call (or on each type), keyed by the object being returned rather than by the path used to reach it. Mutations need the same checks as REST writes.
+
 ### Caching differences
 
 | | REST | gRPC | GraphQL |
@@ -209,7 +213,7 @@ REST's advantage is that caching is free and standard: a public product page beh
 
 ### Errors
 
-REST and gRPC put the outcome in the status code. GraphQL usually returns **HTTP 200 with an `errors` array** alongside partial `data`, because one field can fail while others succeed. Monitoring that counts 5xx responses therefore sees no errors at all during a GraphQL outage. Track GraphQL errors from the response body, per field and per resolver.
+REST and gRPC put the outcome in the status code. GraphQL usually returns **HTTP 200 with an `errors` array** alongside partial `data`, because one field can fail while others succeed. (The draft GraphQL-over-HTTP spec has servers answering `application/graphql-response+json` with 400 for queries that fail validation, but resolver errors are still 200.) Monitoring that counts 5xx responses therefore sees no errors at all during a GraphQL outage. Track GraphQL errors from the response body, per field and per resolver.
 
 ### Choosing per boundary
 
@@ -256,11 +260,12 @@ graph LR
 ## Gotchas
 
 - **GraphQL with no depth or cost limits.** A single nested query can ask for millions of objects and overload the backend. Enforce depth limits, cost analysis before execution, required pagination with maximums, cost-based rate limits, and persisted queries for your own clients.
-- **gRPC straight from browsers.** Browsers can't speak native gRPC; it needs gRPC-Web through a proxy (with limits on streaming) or the Connect protocol. For browser clients, use REST, GraphQL, or gRPC-Web deliberately.
+- **gRPC straight from browsers.** Browsers can't speak native gRPC; it needs gRPC-Web through a proxy or the Connect protocol, both limited to unary and server streaming. For browser clients, use REST, GraphQL, or gRPC-Web deliberately.
 - **"GraphQL is faster."** It reduces client round trips and payload size, but the server still fetches every field, often with more database calls than a tailored endpoint would make. Without batching it's frequently slower on the server.
 - **Ignoring N+1.** Resolvers that query per object turn one request into hundreds of queries. Use per-request DataLoaders.
 - **Counting only HTTP 5xx for GraphQL.** Errors come back as 200 with an `errors` array; alert on those.
-- **gRPC behind an L4 load balancer.** Long-lived HTTP/2 connections pin each client to one server. Use L7 or client-side balancing.
+- **Authorization checked only on top-level fields,** so nested paths reach objects the caller may not see. Check access per object, in the layer resolvers call.
+- **gRPC behind an L4 load balancer,** which pins each client to one server (fixes in 8.5).
 - **Sharing DataLoaders across requests,** which leaks one user's cached data to another and ignores permission checks.
 
 **Check yourself:** Your team proposes replacing every internal gRPC call with GraphQL "to have one API style". What would you lose, and what would you gain?
@@ -295,11 +300,11 @@ The trap: "GraphQL is faster", which ignores that it moves the work to the serve
 
 Answer: A Protobuf schema generates typed clients and servers, so contract mismatches are caught at compile time and field-number rules make evolution safe. The binary encoding is smaller and cheaper to parse than JSON, which adds up at high call volumes. HTTP/2 multiplexes many calls over one connection. Deadlines are propagated with each call, and the four streaming modes are built in. Status codes like `UNAVAILABLE` and `DEADLINE_EXCEEDED` drive retries and circuit breakers consistently. The costs: no direct browser support, harder debugging without tools like `grpcurl`, no HTTP caching, and the need for L7 or client-side load balancing.
 
-The trap: forgetting load balancing: long-lived HTTP/2 connections behind an L4 balancer pin each client to one server.
+The trap: answering "because it's faster" and stopping there, when the bigger wins are the generated contract and propagated deadlines, and the costs (browser access, debugging, per-request load balancing) decide where it fits.
 
 **Q (Medium): Can a browser call a gRPC service directly?**
 
-Answer: Not with native gRPC. Browser APIs don't expose HTTP/2 framing or response trailers, which gRPC uses for status. The options are gRPC-Web, where the browser speaks a slightly different protocol and a proxy such as Envoy translates to gRPC (unary and server streaming work, client and bidirectional streaming don't), or the Connect protocol, which works over plain HTTP from browsers. Many teams instead put a REST or GraphQL layer in front for browsers and keep gRPC internal.
+Answer: Not with native gRPC. Browser APIs don't expose HTTP/2 framing or response trailers, which gRPC uses for status. The options are gRPC-Web, where the browser speaks a slightly different protocol and a proxy such as Envoy translates to gRPC, or the Connect protocol, which works over plain HTTP if the server implements it. In both, only unary and server streaming work from browsers; client and bidirectional streaming don't, because `fetch` can't stream a request body. Many teams instead put a REST or GraphQL layer in front for browsers and keep gRPC internal.
 
 The trap: gRPC straight from browsers, then discovering it needs a proxy and loses client and bidirectional streaming.
 

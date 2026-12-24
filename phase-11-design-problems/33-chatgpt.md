@@ -8,7 +8,7 @@
 | Streaming | Send tokens as they're generated over **SSE** (8.3). Time to first token, not total time, is what users feel. Persist the stream as it goes so a reconnect resumes from an offset; a "stop" cancels the sequence on the GPU |
 | GPU serving | Model servers use **continuous batching** and a **paged KV cache** (5.20). Admission is limited by tokens and KV memory, not request count. A router balances load and keeps each conversation on a replica that has its prefix cached |
 | Capacity | Plan in **tokens per second**, input (prefill) and output (decode) separately, at a target time per output token. Requests vary 100× in size |
-| Context | A **token budget** per turn: system prompt + memory + a running **summary of older turns** + recent turns verbatim + retrieved snippets + reserved output tokens. Keep the prefix stable so prompt caching works |
+| Context | A **token budget** per turn, **stable parts first**: system prompt, a running **summary of older turns**, verbatim turns from a window start that moves only in blocks; then the volatile parts: memory and snippets retrieved for this message, the new message, reserved output tokens. That keeps the prefix cache hitting |
 | Quotas | Per user and per organisation limits on **tokens per minute** and per day (plus requests), reserved at admission from `max_tokens` and settled with actual usage; tiers get priority classes |
 | Safety | Fast input classifiers before or alongside prefill; output checks on the stream in chunks, with the ability to stop and replace; account-level abuse enforcement |
 | Biggest traps | Waiting for the full response before sending anything; capacity planned in requests rather than tokens; resending the entire history every turn with no truncation or summary |
@@ -64,16 +64,20 @@ Attempt this in 45 minutes before reading on: design a chat assistant backed by 
 
 **Why requests are the wrong unit.** One request is "hi" (20 input tokens, 10 output). Another is a 50-page document with "summarise in detail" (30,000 input tokens, 2,000 output). The second costs thousands of times more prefill compute, holds KV cache memory hundreds of times longer, and occupies a decode slot for 200 times as many steps. A fleet sized for "35,000 requests/s" is meaningless without knowing the token mix.
 
-**KV cache memory** (illustrative, for a 70B-class model with grouped-query attention, 80 layers, 8 KV heads of dimension 128, 16-bit values): per token, K and V take 2 × 80 × 8 × 128 × 2 bytes ≈ **0.33 MB**. An 8,000-token conversation holds about **2.6 GB** of KV cache while it's generating. On an 8-GPU node with 640 GB of memory, after about 140 GB of weights, roughly 500 GB is left for KV: about **190 concurrent 8K-token sequences**, or 12 concurrent 128K-token ones. Context length directly limits concurrency.
+**KV cache memory** (illustrative, the same 70B-class dense model as 5.20; mixture-of-experts models, 8-bit KV caches and GPUs with more memory change the numbers, not the method: a 70B-class model with grouped-query attention, 80 layers, 8 KV heads of dimension 128, 16-bit values): per token, K and V take 2 × 80 × 8 × 128 × 2 bytes ≈ **0.33 MB**. An 8,000-token conversation holds about **2.6 GB** of KV cache while it's generating. On an 8-GPU node with 640 GB of memory, after about 140 GB of weights, roughly 500 GB is left for KV: about **190 concurrent 8K-token sequences**, or 12 concurrent 128K-token ones. Context length directly limits concurrency.
 
-**GPU fleet** (illustrative): if one 8-GPU node sustains about 10,000 output tokens/s across its batch at the target per-token latency, peak decode needs about **1,400 nodes** (over 11,000 GPUs), plus prefill capacity. The real numbers depend on the model and hardware, but the method is: measure tokens/s per replica at your latency target, then divide peak token demand by it, separately for input and output.
+**Decode fleet** (illustrative): if one 8-GPU node sustains about 10,000 output tokens/s across its batch at the target per-token latency, peak decode needs about **1,400 nodes** (over 11,000 GPUs).
+
+**Prefill fleet, the bigger bill.** Prefill costs about 2 × parameters in floating-point operations per input token: 2 × 70B = 140 GFLOP. At 70 million input tokens/s that's about 10¹⁹ FLOP/s (ignoring attention, which adds more for long prompts). An H100-class GPU peaks near 1 PFLOP/s in 16-bit and sustains perhaps 400–500 TFLOP/s in prefill, so computing every input token would take about **20,000–25,000 GPUs**, twice the decode fleet. But most of each prompt is history the replica already processed last turn. If the **prefix cache** serves 75% of input tokens, only 17.5 million tokens/s are computed: about **5,500 GPUs**. At a 50% hit rate it's about 11,000. So the hit rate is worth thousands of GPUs, and it's why the router (prefix affinity) and the context builder (a stable prompt layout) below are designed around it. Total at peak with a good hit rate: about 16,000–17,000 GPUs.
+
+The real numbers depend on the model and hardware, but the method is: measure prefill and decode tokens/s per replica at your latency targets, estimate the prefix-cache hit rate, and divide peak demand by throughput, separately for input and output.
 
 **Conversation storage.**
 
 - 1B messages/day × about 2 KB (user and assistant text with metadata) ≈ **2 TB/day**, about 700 TB/year before compression.
 - Reads: loading a conversation when it's opened, plus building context each turn (often from a cache of the recent turns).
 
-**Resending everything.** If each turn resends the full history, turn n sends roughly n × (average turn size). Over a 100-turn conversation at 500 tokens per turn, the total input is about 500 × (1 + 2 + … + 100) ≈ **2.5 million tokens**, versus about 300,000 with a bounded context of a few thousand tokens per turn. And turn 300 wouldn't fit in the context window at all.
+**Resending everything.** If each turn resends the full history, turn n sends roughly n × (average turn size). Over a 100-turn conversation at 500 tokens per turn, the total input is about 500 × (1 + 2 + … + 100) ≈ **2.5 million tokens**. With an 8,000-token input budget, prompts grow until about turn 16 and then stay flat: about **750,000 tokens**, most of them served from the prefix cache. Over 300 turns the gap is 22.6 million against 2.3 million, and by then the full history (150,000 tokens) doesn't fit a 128K window at all.
 
 ## Storage Schema
 
@@ -164,19 +168,20 @@ Waiting also wastes the ability to stop early: users who can see the answer goin
 
 1. The chat service stores the user message and creates the assistant message with `status = streaming`.
 2. It opens a streaming call to the chosen model replica.
-3. For each chunk of tokens (detokenised to text), it:
-   - appends the chunk to the **stream buffer** with its offset,
-   - sends an SSE `delta` event to the client,
-   - feeds the text to the output safety check (below).
-4. Periodically (every second or few hundred tokens) and at the end, it writes the accumulated content to the `messages` row, so a completed answer is durable even if the buffer expires.
-5. At the end, it sets `status = complete`, records usage and emits a usage event.
+3. For each chunk of tokens (detokenised to text), it sends an SSE `delta` event to the client (in memory, no I/O) and feeds the text to the output safety check (below).
+4. Every 250 ms it appends the chunks accumulated since the last append to the **stream buffer**, with their offsets.
+5. Every 10 seconds it checkpoints the content to the `messages` row, and it writes the row at the end, so a completed answer is durable even after the buffer expires.
+
+**Why batch the writes.** At peak, about 35,000 replies start per second and each streams for about 12 seconds, so roughly 420,000 streams are open at once, producing 14 million tokens/s. One buffer append per token would be 14 million Redis operations a second. Appending every 250 ms is about 1.7 million a second, spread over a sharded cluster. Rewriting the whole message row every second would be 420,000 growing-row writes a second; checkpoints every 10 seconds plus the final write come to about 75,000. The client still sees every token as soon as it's generated.
+6. At the end, it sets `status = complete`, records usage and emits a usage event.
 
 ```typescript
 export async function streamReply(res: SseResponse, turn: Turn): Promise<void> {
   const msgId = turn.assistantMessageId;
   res.event("message_start", { user_message_id: turn.userMessageId, assistant_message_id: msgId });
 
-  let offset = 0, text = "", lastFlush = Date.now();
+  let offset = 0, text = "", pending: { offset: number; text: string }[] = [];
+  let lastAppend = Date.now(), lastCheckpoint = Date.now();
   const gen = await router.generate(turn.prompt, { maxTokens: turn.maxTokens, priority: turn.priority,
                                                    affinityKey: turn.conversationId, abort: turn.abortSignal });
   try {
@@ -185,13 +190,16 @@ export async function streamReply(res: SseResponse, turn: Turn): Promise<void> {
       if (verdict === "block") { await gen.cancel(); return finish(res, msgId, text, "filtered", gen.usage()); }
 
       text += chunk;
-      await streamBuffer.append(msgId, offset, chunk);               // resumable for a few minutes
-      res.event("delta", { offset, text: chunk });
+      res.event("delta", { offset, text: chunk });                   // every token reaches the client immediately
+      pending.push({ offset, text: chunk });
       offset++;
 
-      if (Date.now() - lastFlush > 1_000) { await messages.updateContent(msgId, text); lastFlush = Date.now(); }
+      const now = Date.now();
+      if (now - lastAppend >= 250) { await streamBuffer.appendMany(msgId, pending); pending = []; lastAppend = now; }
+      if (now - lastCheckpoint >= 10_000) { await messages.updateContent(msgId, text); lastCheckpoint = now; }
     }
-    await finish(res, msgId, text, "complete", gen.usage());
+    if (pending.length > 0) await streamBuffer.appendMany(msgId, pending);
+    await finish(res, msgId, text, "complete", gen.usage());          // final, durable write of the whole message
   } catch (err) {
     if (turn.abortSignal.aborted) return finish(res, msgId, text, "cancelled", gen.usage());
     await finish(res, msgId, text, "error", gen.usage());            // partial text kept; user can regenerate
@@ -199,7 +207,7 @@ export async function streamReply(res: SseResponse, turn: Turn): Promise<void> {
 }
 ```
 
-**Reconnects.** Mobile networks drop. If the SSE connection breaks, generation continues on the server (it's already paid for). The client reconnects to `/messages/{id}/stream?from_offset=118` and receives the missing chunks from the stream buffer, then the live tail. If the user closed the app, the completed message is in the conversation when they return.
+**Reconnects.** Mobile networks drop. If the SSE connection breaks, generation continues on the server (it's already paid for). The client reconnects to `/messages/{id}/stream?from_offset=118` and receives the missing chunks from the stream buffer, then the live tail. If the user closed the app, the completed message is in the conversation when they return. (If the chat-service instance that holds the generation dies, the stream stops at what's in the buffer; the message is marked errored with its partial text, and the user can regenerate.)
 
 **Cancellation.** "Stop" sends a cancel; the chat service aborts the generation, and the router tells the replica to **drop the sequence from its batch** and free its KV cache immediately. Without propagation, a cancelled answer keeps consuming GPU time until `max_tokens`. If the client simply disconnects and doesn't come back within a short window, policy decides whether to finish (so the answer is there later) or cancel (to save compute); a common choice is to finish but cap the length for abandoned streams.
 
@@ -207,14 +215,7 @@ export async function streamReply(res: SseResponse, turn: Turn): Promise<void> {
 
 ### Scheduling and batching on the GPU fleet
 
-**Two phases with different costs (5.20):**
-
-- **Prefill** processes all input tokens in parallel. It's compute-bound and determines time to first token: a 30,000-token prompt takes far longer to prefill than a 300-token one.
-- **Decode** generates output one token at a time, each step reading the model weights and the sequence's KV cache from GPU memory. It's memory-bandwidth-bound: one sequence alone uses a GPU poorly, but many sequences decoded together in one batch share the weight reads, multiplying throughput.
-
-**Continuous batching.** Instead of forming a batch, running it to completion and then starting the next (where short replies wait for the longest one), the engine schedules at the granularity of a decode step: sequences join the batch as soon as there's room and leave the moment they finish. GPUs stay full, and short requests aren't held hostage by long ones.
-
-**Paged KV cache.** KV cache memory is allocated in fixed-size blocks as sequences grow (like virtual memory pages), rather than reserving the maximum context length up front. That avoids fragmentation and lets many more sequences fit, and lets sequences that share a prefix share its blocks.
+Each replica runs an inference engine with the techniques from 5.20: prefill (compute-bound, sets time to first token) and decode (memory-bandwidth-bound, sets tokens per second), **continuous batching** so sequences join and leave the batch at every step, and a **paged KV cache** so memory is allocated in blocks as sequences grow and shared prefixes share blocks. What this design adds on top is how work is admitted, split and routed across a fleet of them.
 
 **Admission control by tokens.** A replica accepts a new sequence only if it has KV memory for the sequence's prompt plus a reasonable allowance for its output, and if adding its prefill won't push per-token latency for running sequences past the target. Admitting by request count instead either overloads memory (a few long-context requests evict or stall everything) or underuses it (many tiny requests could have fit).
 
@@ -263,7 +264,7 @@ export function scheduleStep(state: ReplicaState, waiting: PriorityQueue<SeqRequ
 
 ### Storing conversations and fitting them into the context window
 
-**The model is stateless.** Every turn, the full prompt (instructions, relevant history and the new message) is sent again. The context window (say 128,000 tokens) is a hard limit, and cost and latency grow with every input token.
+**The model is stateless.** Every turn, the full prompt (instructions, relevant history and the new message) is sent again. The context window (128,000 tokens for the model assumed here; frontier models in 2026 offer up to about a million) is a hard limit, and cost and latency grow with every input token.
 
 **Resending everything** works for short chats and fails for long ones:
 
@@ -272,54 +273,58 @@ export function scheduleStep(state: ReplicaState, waiting: PriorityQueue<SeqRequ
 - **It eventually fails:** past the context limit, the request errors or the oldest tokens are cut arbitrarily (sometimes the system prompt itself, which removes the instructions and safety guidance).
 - **Quality can drop:** models attend less reliably to details buried in very long contexts.
 
-**A context budget per turn.** The context builder assembles the prompt to a budget, for example 16,000 tokens for a model with a 128,000-token window, leaving room for output:
+**A context budget per turn.** The context builder assembles the prompt to a budget, for example 8,000 input tokens for a model with a 128,000-token window, plus reserved output. Documents pasted into a turn can raise it for that turn. The parts are laid out **stable first, volatile last**, because the prefix cache only reuses an exact prefix: anything that changes every turn must come after everything that doesn't.
 
-| Part | Budget | Notes |
-|---|---|---|
-| System prompt and policies | fixed, ~1,000 | always first; stable for prefix caching |
-| Long-term memory | up to 500 | user preferences and facts, if the user enabled memory |
-| Summary of older turns | up to 1,500 | covers everything before the verbatim window |
-| Retrieved older snippets | up to 2,000 | relevant excerpts from earlier in this conversation (or files), by embedding search |
-| Recent turns, verbatim | the rest | newest first, until the budget is used |
-| New user message | as needed | large pastes truncated or summarised with notice |
-| Reserved output | `max_tokens` | e.g. 2,000 |
+| Order | Part | Budget | Changes |
+|---|---|---|---|
+| 1 | System prompt and policies | fixed, ~1,000 | almost never; always first |
+| 2 | Summary of older turns | up to 1,500 | only when a block of turns is evicted |
+| 3 | Verbatim history, from a stored window start to the latest turn | the rest | grows at the end; the start moves only in blocks |
+| 4 | Long-term memory relevant to this message | up to 500 | every turn (chosen by the new message) |
+| 5 | Retrieved older snippets | up to 1,500 | every turn (chosen by the new message) |
+| 6 | New user message | as needed | every turn; large pastes truncated or summarised with notice |
+| | Reserved output | `max_tokens` | e.g. 2,000 |
+
+Parts 1–3 are byte-identical to the previous turn's prompt except for the turns appended at the end, so the replica reuses their KV and prefills only parts 4–6 plus the newest turns.
+
+**Evict in blocks, not one turn at a time.** If the verbatim window dropped its oldest turn every time a new one arrived, the start of part 3 would change on every turn and the cache would miss every turn after the budget filled. Instead, the conversation stores a `window_start` message ID. When the history overflows, the builder moves `window_start` forward far enough to free about a third of the budget, and the summariser extends the summary over the evicted turns. The prefix changes once every several turns rather than every turn.
 
 ```typescript
 export async function buildContext(conv: Conversation, leafId: string, newMsg: Message, model: ModelInfo): Promise<Prompt> {
-  const budget = model.contextBudget - model.maxOutputTokens;             // e.g. 16,000 - 2,000
-  const parts: PromptPart[] = [{ role: "system", text: SYSTEM_PROMPT, tokens: SYSTEM_TOKENS }];
-  let used = SYSTEM_TOKENS + newMsg.tokenCount;
-
-  const memory = await userMemory.relevant(conv.userId, newMsg.content, { maxTokens: 500 });
-  if (memory) { parts.push(memory); used += memory.tokens; }
-
+  const budget = model.inputBudget;                                       // e.g. 8,000; output is reserved separately
+  const volatileReserve = 500 + 1_500 + newMsg.tokenCount;               // memory + snippets + new message
   const path = await messages.pathToLeaf(conv.id, leafId);                // root -> leaf, this branch only
-  const summary = await summaries.latestFor(conv.id, path);               // covers a prefix of `path`
-  const afterSummary = summary ? path.slice(path.findIndex(m => m.id === summary.coversThrough) + 1) : path;
-  if (summary) { parts.push({ role: "system", text: `Summary of earlier conversation: ${summary.text}`, tokens: summary.tokens }); used += summary.tokens; }
+  const summary = await summaries.latestFor(conv.id, path);               // covers a prefix of `path`, or null
 
-  const recent: Message[] = [];
-  for (let i = afterSummary.length - 1; i >= 0; i--) {                   // newest first
-    if (used + afterSummary[i].tokenCount > budget - 2_000) break;        // leave room for retrieved snippets
-    recent.unshift(afterSummary[i]); used += afterSummary[i].tokenCount;
+  // Stable part: system, summary, then verbatim history from the stored window start.
+  let start = Math.max(path.findIndex(m => m.id === conv.windowStartId), 0);
+  const stableTokens = (from: number) => SYSTEM_TOKENS + (summary?.tokens ?? 0) +
+    path.slice(from).reduce((n, m) => n + m.tokenCount, 0);
+
+  if (stableTokens(start) + volatileReserve > budget) {                   // overflow: evict a block, not one turn
+    while (start < path.length - 1 && stableTokens(start) + volatileReserve > budget * 0.66) start++;
+    await conversations.setWindowStart(conv.id, path[start].id);          // persisted, so later turns share this prefix
+    summariser.enqueue(conv.id, path[start - 1].id);                      // async: extend the summary over the evicted block
   }
 
-  const dropped = afterSummary.slice(0, afterSummary.length - recent.length);
-  if (dropped.length > 0) {
-    const snippets = await conversationIndex.search(conv.id, newMsg.content, { maxTokens: Math.min(2_000, budget - used) });
-    parts.push(...snippets); used += snippets.reduce((n, s) => n + s.tokens, 0);
-    summariser.enqueue(conv.id, dropped.at(-1)!.id);                     // async: extend the summary to cover these
-  }
+  const parts: PromptPart[] = [{ role: "system", text: SYSTEM_PROMPT, tokens: SYSTEM_TOKENS }];
+  if (summary) parts.push({ role: "system", text: `Summary of earlier conversation: ${summary.text}`, tokens: summary.tokens });
+  parts.push(...path.slice(start).map(toPart));
 
-  parts.push(...recent.map(toPart), toPart(newMsg));
-  return { parts, inputTokens: used };
+  // Volatile part, last: chosen by the new message, so it differs every turn.
+  const memory = await userMemory.relevant(conv.userId, newMsg.content, { maxTokens: 500 });
+  if (memory) parts.push(memory);
+  if (start > 0) {                                                        // older turns exist outside the window
+    parts.push(...await conversationIndex.search(conv.id, newMsg.content, { maxTokens: 1_500, before: path[start].id }));
+  }
+  parts.push(toPart(newMsg));
+  return { parts, inputTokens: parts.reduce((n, p) => n + p.tokens, 0) };
 }
 ```
 
-- **Summaries are produced asynchronously** by a small model when turns fall out of the verbatim window, and stored with the message they cover through. The next turn uses the updated summary. That keeps summarisation off the critical path.
+- **Summaries are produced asynchronously** by a small model when a block of turns is evicted, and stored with the message they cover through. Until the new summary is ready, retrieval over the evicted turns covers the gap. The summary is replaced in one step per eviction, never rewritten every turn, so it doesn't break the prefix between evictions.
 - **Retrieval over the conversation** (embedding older messages and attachments, 5.19) brings back specific details the summary dropped ("what was the API key format we discussed?").
-- **Branches:** the context is built from the path to the current leaf, so edits and regenerations don't leak content from abandoned branches.
-- **Prefix stability:** the system prompt, memory and summary change rarely, and recent turns are appended at the end, so consecutive turns share a long prefix and hit the replica's prefix cache. Rewriting the summary every turn would invalidate the cache each time; summaries are updated in larger steps.
+- **Branches:** the context is built from the path to the current leaf, so edits and regenerations don't leak content from abandoned branches. A branch that forks before `window_start` simply starts its own window.
 - **Token counting** uses the model's own tokenizer, so budgets are exact.
 
 ### Quotas by tokens
@@ -330,11 +335,15 @@ export async function buildContext(conv: Conversation, leafId: string, newMsg: M
 - **Daily or monthly caps** for free tiers ("N messages a day with the large model").
 - **Concurrency limits:** at most a few in-flight generations per user.
 
-**Reserve, then settle.** The output length isn't known in advance. At admission, the chat service **reserves** `input tokens + max_tokens` from the user's token bucket (5.13); when the generation ends, it **refunds** the unused part. A user can't start ten huge generations at once on the strength of a bucket that only covers one.
+**Reserve, then settle.** The output length isn't known in advance. At admission, the chat service **reserves** the worst case in the bucket's own units, `input tokens + OUTPUT_WEIGHT × max_tokens`, from the user's token bucket (5.13); when the generation ends, it charges the same weighted formula on actual usage and **refunds** the difference. A user can't start ten huge generations at once on the strength of a bucket that only covers one.
 
 ```typescript
 // Atomic reserve in Redis (a Lua script in practice). Buckets refill continuously at the tier's rate.
-export async function reserveTokens(userId: string, tier: Tier, estimate: number): Promise<Reservation | RateLimited> {
+// Reservation and settlement use the same weighted units, so a reservation always covers the final charge.
+const weighted = (inTokens: number, outTokens: number) => inTokens + OUTPUT_WEIGHT * outTokens;
+
+export async function reserveTokens(userId: string, tier: Tier, inputTokens: number, maxTokens: number): Promise<Reservation | RateLimited> {
+  const estimate = weighted(inputTokens, maxTokens);                 // worst case: the reply runs to max_tokens
   const ok = await redis.evalsha(TOKEN_BUCKET_RESERVE, [`tb:${userId}`],
     [tier.tokensPerMinute, tier.burst, estimate, Date.now()]);
   if (ok === 0) return { limited: true, retryAfterS: await retryAfter(userId, estimate, tier) };
@@ -342,9 +351,9 @@ export async function reserveTokens(userId: string, tier: Tier, estimate: number
 }
 
 export async function settle(r: Reservation, actualIn: number, actualOut: number): Promise<void> {
-  const charged = actualIn + OUTPUT_WEIGHT * actualOut;
-  const refund = r.reserved - charged;
-  if (refund > 0) await redis.evalsha(TOKEN_BUCKET_REFUND, [`tb:${r.userId}`], [refund]);
+  const charged = weighted(actualIn, actualOut);
+  const delta = r.reserved - charged;                                // > 0: refund; < 0: debit the shortfall
+  if (delta !== 0) await redis.evalsha(TOKEN_BUCKET_ADJUST, [`tb:${r.userId}`], [delta]);   // may push the bucket negative
   await usageEvents.publish({ userId: r.userId, inputTokens: actualIn, outputTokens: actualOut, at: Date.now() });
 }
 ```
@@ -420,7 +429,7 @@ Safety runs at several points, each with a latency budget:
 - **Resending the entire history every turn with no truncation or summary.** Cost grows quadratically, latency rises every turn, and long chats eventually overflow the context window. Build each prompt to a token budget with summaries, retrieval and recent turns.
 - **Cancel buttons that don't reach the GPU,** so stopped answers keep generating.
 - **Proxies buffering SSE responses,** delivering the whole answer at the end anyway.
-- **Rewriting the prompt prefix every turn,** defeating prefix caching.
+- **Putting per-turn content early in the prompt, or sliding the history window one turn at a time,** so the prefix changes every turn and the prefix cache never hits.
 - **Truncating the system prompt** when the context is full.
 - **Quotas checked before generation without reserving output tokens.**
 
@@ -434,13 +443,13 @@ The trap: Waiting for the full response before sending anything.
 
 **Q (High): How do you plan GPU capacity?**
 
-Answer: In tokens. Benchmark each model and hardware combination for prefill throughput (input tokens/s) and decode throughput (output tokens/s at the target time per output token, with realistic batch sizes and context lengths). Forecast demand as input and output tokens per second by hour and tier, divide by per-replica throughput, and add headroom. Requests are meaningless as a unit: one request can be 30 tokens and another 30,000, with very different compute and KV memory.
+Answer: In tokens. Benchmark each model and hardware combination for prefill throughput (input tokens/s) and decode throughput (output tokens/s at the target time per output token, with realistic batch sizes and context lengths). Forecast demand as input and output tokens per second by hour and tier, divide by per-replica throughput, and add headroom. Size prefill explicitly: at 70 million input tokens/s on a 70B model it would need about twice the decode fleet, unless the prefix cache serves most of the history; a 75% hit rate cuts it to about a quarter, so the hit rate is a capacity input in its own right. Requests are meaningless as a unit: one request can be 30 tokens and another 30,000, with very different compute and KV memory.
 
 The trap: Capacity planned in requests rather than tokens.
 
 **Q (High): A conversation is on its 300th turn. What do you send to the model?**
 
-Answer: Not the whole history. The context builder fills a token budget: the system prompt, user memory if enabled, a summary of older turns (produced asynchronously by a small model), relevant snippets of earlier turns found by embedding search, then as many recent turns verbatim as fit, newest first, plus the new message, with output tokens reserved. The prefix stays stable so the replica's prefix cache is reused. Sending everything would cost quadratically over the conversation, slow every turn and eventually exceed the context window.
+Answer: Not the whole history. The context builder fills a token budget, stable parts first: the system prompt, a summary of older turns (produced asynchronously by a small model), then the verbatim turns from a stored window start. Volatile parts go last: memory and snippets of earlier turns retrieved for this message, then the new message, with output tokens reserved. When history overflows, the window start jumps forward by a block and the summary is extended, so the prefix changes once every several turns and the replica's prefix cache keeps hitting. Sending everything would cost quadratically over the conversation, slow every turn and eventually exceed the context window.
 
 The trap: Resending the entire history every turn with no truncation or summary.
 
@@ -452,7 +461,7 @@ The trap: A fixed maximum number of concurrent requests per replica, ignoring co
 
 **Q (High): How do you rate-limit users?**
 
-Answer: By tokens as well as requests. Each user and organisation has token buckets (tokens per minute, weighted toward output tokens) and daily caps by tier, plus concurrency and request limits. At admission, reserve input tokens plus `max_tokens` atomically in Redis; when the generation ends, refund the unused part. Exact usage from the model servers goes to a metering pipeline for billing. The router queues fairly across users within each priority class.
+Answer: By tokens as well as requests. Each user and organisation has token buckets (tokens per minute, weighted toward output tokens) and daily caps by tier, plus concurrency and request limits. At admission, reserve the weighted worst case (input tokens plus the output weight × `max_tokens`) atomically in Redis; when the generation ends, charge the same formula on actual usage and refund the difference. Exact usage from the model servers goes to a metering pipeline for billing. The router queues fairly across users within each priority class.
 
 The trap: Requests-per-minute limits only, letting a few users consume huge token volumes.
 

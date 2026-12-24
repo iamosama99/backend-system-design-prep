@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Reliability | The system keeps working correctly over time — measured by MTBF/MTTR |
-| Fault | A component malfunctions | **Failure** | The malfunction causes visible incorrect behavior |
+| Fault vs failure | A fault is one component malfunctioning; a failure is the system visibly behaving incorrectly |
 | Durability | Once data is acknowledged as written, it survives — crashes, power loss, disk failure |
 | Availability (contrast) | Can you reach the system *right now* — a different question from whether its data survives |
 
@@ -29,22 +29,23 @@ Reliability over time is commonly described with two measures:
 - **MTBF** (mean time between failures): average time a system runs correctly before failing.
 - **MTTR** (mean time to repair/recover): average time to restore correct operation after a failure.
 
-These two together roughly determine availability: a system failing often (low MTBF) but recovering instantly (low MTTR) can still have decent availability; a system that rarely fails (high MTBF) but takes hours to recover each time (high MTTR) can have poor availability despite being "reliable" in the sense of rarely failing. This is part of why reliability and availability, while related, aren't the same number.
+These two together roughly determine availability: availability ≈ MTBF ÷ (MTBF + MTTR). A service that fails once every 30 days (720 hours) and takes 1 hour to recover is at 720 ÷ 721 ≈ 99.86%; cut recovery to 6 minutes and it reaches about 99.99%. A system failing often (low MTBF) but recovering instantly (low MTTR) can still have decent availability; a system that rarely fails (high MTBF) but takes hours to recover each time (high MTTR) can have poor availability despite being "reliable" in the sense of rarely failing. This is part of why reliability and availability, while related, aren't the same number.
 
 ### Durability: replication, fsync, backups, erasure coding
 
 Durability is specifically about surviving loss *after* a write has been accepted:
 
-- **fsync**: forces data from an OS buffer actually onto physical disk, rather than sitting in memory where a power loss would erase it. A database acknowledging a write before fsync completes is acknowledging something that isn't durable yet — a real and common trap.
-- **Replication**: keeping copies of data on multiple machines (and ideally multiple racks/zones/regions — 3.6), so one machine's disk failure doesn't lose the data, since other copies survive.
+- **fsync**: forces data from an OS buffer actually onto physical disk, rather than sitting in memory where a power loss would erase it. A database acknowledging a write before fsync completes is acknowledging something that isn't durable yet — a real and common trap. Databases make fsync affordable with **group commit**: they gather the log records of many concurrent transactions and fsync them together, so one disk flush makes many commits durable. Many databases expose the choice as a setting: Postgres `synchronous_commit = off` and Redis `appendfsync everysec` both acknowledge before the flush and accept losing roughly the last second of writes on a crash. fsync is only as honest as the hardware below it: a disk or RAID controller with a volatile write cache can report the data as written while it still sits in cache, which is why enterprise drives with power-loss protection matter.
+- **Replication**: keeping copies of data on multiple machines (and ideally multiple racks/zones/regions — 3.6), so one machine's disk failure doesn't lose the data, since other copies survive. This only works if the copies fail independently (the assumption behind 3.2's parallel math): three replicas on one rack, or on disks from one bad batch, can be lost together. Whether replication protects an *acknowledged* write depends on when the ack is sent. With **asynchronous** replication the primary acknowledges before any replica has the write; if the primary dies and a replica is promoted, the writes it hadn't received yet are lost even though clients were told they succeeded. Synchronous (or quorum) replication closes that gap at the cost of a network round trip on every write.
 - **Backups**: a separate, often offline or point-in-time copy, distinct from live replication — critical because replication alone copies *everything*, including mistakes (3.6 covers this trap in more depth).
-- **Erasure coding**: a more storage-efficient alternative to full replication — data is split into fragments with added redundant/parity fragments, such that the original can be reconstructed even if some fragments are lost, without needing a full extra copy of everything. Used by large-scale blob/object storage systems to get strong durability at lower storage overhead than 3x replication.
+- **Erasure coding**: a more storage-efficient alternative to full replication — data is split into fragments with added redundant/parity fragments, such that the original can be reconstructed even if some fragments are lost, without needing a full extra copy of everything. A Reed–Solomon (10, 4) scheme, for example, splits an object into 10 data fragments and adds 4 parity fragments: it stores 1.4x the original size and survives losing any 4 fragments, while 3x replication stores 3x and survives losing 2 copies. The cost shows up on repair and on degraded reads: rebuilding one lost fragment means reading 10 others. Used by large-scale blob/object storage systems to get strong durability at lower storage overhead than 3x replication.
 
 ```mermaid
 graph TB
   W[Write accepted] --> M{Durable yet?}
   M -->|Only in OS buffer| N[Not durable: power loss loses it]
-  M -->|fsync'd to disk, replicated| Y[Durable: survives single-machine loss]
+  M -->|fsync'd on one machine| D[Survives a crash or power loss, not losing that disk]
+  M -->|fsync'd on several machines| Y[Survives losing a whole machine]
 ```
 
 ### How reliability and durability differ from availability
@@ -63,8 +64,8 @@ Durability costs latency: fsyncing before acknowledging a write is slower than a
 
 ## Numbers to Know
 
-- fsync latency: a real, measurable cost (milliseconds, disk-dependent) — never assume it's free, since it's the actual moment a write becomes durable.
-- Typical durability targets for blob storage are extremely high (often quoted as "eleven nines," i.e. 99.999999999%) via erasure coding and geographic replication — distinct from, and usually much higher than, the system's availability number.
+- fsync latency: a real, measurable cost, from well under a millisecond on enterprise SSDs with power-loss protection to several milliseconds on spinning disks — never assume it's free, since it's the actual moment a write becomes durable. Group commit spreads that cost over many writes.
+- Typical durability targets for blob storage are extremely high (often quoted as "eleven nines," i.e. 99.999999999%) via erasure coding and geographic replication — distinct from, and usually much higher than, the system's availability number. The figure is a designed annual probability of losing an object to hardware failure: store 10 million objects and expect to lose about one every 10,000 years. It says nothing about an object you delete or overwrite yourself, which is why backups and versioning still matter.
 
 ## Gotchas
 
@@ -90,7 +91,7 @@ The trap: treating "replicated" and "backed up" as synonyms — they protect aga
 
 **Q (Medium): What does it mean for a write to be "durable," precisely, and when should a database acknowledge it?**
 
-Answer: A write is durable once it's guaranteed to survive a crash, power loss, or single-disk failure — typically meaning it's been fsynced to disk (not just sitting in an OS or application buffer) and, in a replicated system, often confirmed on enough replicas to survive losing any one of them. A database should acknowledge a write to the client only after that durability guarantee is actually met; acknowledging earlier (e.g. right after accepting the write into memory) is faster but means a crash immediately after acknowledgment can silently lose data the client believes was saved.
+Answer: A write is durable once it's guaranteed to survive a crash, power loss, or single-disk failure — typically meaning it's been fsynced to disk (not just sitting in an OS or application buffer) and, in a replicated system, often confirmed on enough replicas to survive losing any one of them. With asynchronous replication, a write acknowledged by the primary alone is lost if the primary dies before shipping it and a replica is promoted, so "replicated" is not the same as "durable at ack time". A database should acknowledge a write to the client only after that durability guarantee is actually met; acknowledging earlier (e.g. right after accepting the write into memory) is faster but means a crash immediately after acknowledgment can silently lose data the client believes was saved.
 
 The trap: assuming "the database returned success" automatically means "the data survived a crash the next instant" — that's only true if the acknowledgment was deferred until the durability guarantee was actually satisfied.
 
@@ -117,6 +118,8 @@ The trap: assuming erasure coding is strictly better — it trades CPU and recon
 - [ ] I can state the difference between availability, reliability, and durability without reusing one to define another.
 - [ ] I can explain exactly when a write becomes durable and why acknowledging earlier is risky.
 - [ ] I can explain why replication alone doesn't substitute for backups.
+- [ ] I can explain how asynchronous replication plus failover loses acknowledged writes.
+- [ ] I can compare the storage overhead and loss tolerance of 3x replication and a (10, 4) erasure code.
 
 ## Links
 

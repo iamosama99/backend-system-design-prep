@@ -40,7 +40,7 @@ Attempt this in 45 minutes before reading on: design a Q&A site with 100 million
 ### Non-functional
 
 - 100 million daily users; 2 billion page views a day.
-- Read-heavy: about 1,000 reads for each write.
+- Read-heavy: about 40 page views for every write (vote, answer, question), and each page reads ten or more answers' counts, so counter reads outnumber counter writes by several hundred to one.
 - Question pages under 200 ms at p99.
 - A user's own vote and answer appear immediately to them; others may see counts a few seconds late.
 - Search results within a few seconds of content being posted.
@@ -63,6 +63,7 @@ Attempt this in 45 minutes before reading on: design a Q&A site with 100 million
 
 - New questions: 200,000/day (about 2/s). New answers: 1 million/day (about 12/s).
 - Votes: 50 million/day ≈ 600/s on average, a few thousand per second at peak.
+- Ratio: about 23,000 page views a second against about 600 writes a second on average, roughly **40:1**. Each question page reads about 10 answers' counts, so counter reads (around 230,000/s, 500,000/s at peak) outnumber vote writes by about 400:1. That gap is what justifies maintaining counts on write.
 - Answer views (for "1.2M views" and ranking signals): 2B page views × about 5 answers seen ≈ **10 billion view increments/day**, about 115,000/s. Views, not votes, are the hot counter.
 
 **Storage.**
@@ -96,6 +97,7 @@ Start from the access patterns (6.1):
 | `answers` | `(question_id, answer_id)` | `author_id`, `body_ref`, `created_at`, `edited_at`, `status` (visible, collapsed, deleted) | `question_id` |
 | `answer_stats` | `(question_id, answer_id)` | `upvotes`, `downvotes`, `comment_count`, `rank_score`, `score_updated_at` | `question_id` |
 | `answers_by_author` | `(author_id, created_at, answer_id)` | `question_id` | `author_id` |
+| `answer_home` | `answer_id` | `question_id` (current; changes only on merges) | `answer_id` |
 | `votes` | `(user_id, answer_id)` | `value` (+1, −1, 0), `updated_at` | `user_id` |
 | `question_topics` | `(question_id, topic_id)` | | `question_id` |
 | `follows` | `(follower_id, target_type, target_id)` | `created_at` | `follower_id` |
@@ -175,7 +177,7 @@ The model is simple; the decisions that matter are about keys and copies:
 - **Authors** (names, photos, credentials) come from a user cache, a multi-get by ID.
 - **Answer bodies** are cached by `answer_id`. Edits update the body and invalidate the cache entry.
 
-**Duplicates and merging.** Many questions are asked repeatedly ("How do I learn Python?" in 50 forms). When questions are merged, the duplicate gets `canonical_id` pointing to the canonical question, its answers are moved there (rewritten under the canonical `question_id`, since answers are sharded by question), and its URL redirects. Search and related-question suggestions at ask time prevent many duplicates before they're created.
+**Duplicates and merging.** Many questions are asked repeatedly ("How do I learn Python?" in 50 forms). When questions are merged, the duplicate gets `canonical_id` pointing to the canonical question, its answers and their stats are moved there (rewritten under the canonical `question_id`, since answers are sharded by question), `answer_home` is updated, and its URL redirects. `answer_id`s don't change, so votes sharded by user stay valid. Search and related-question suggestions at ask time prevent many duplicates before they're created.
 
 **Status, not deletion.** Answers are collapsed (low quality, spam) or deleted by setting `status`, so moderation is reversible and counts can be adjusted consistently.
 
@@ -194,37 +196,41 @@ On every render of every answer on every page, that's hundreds of thousands of c
 
 ```typescript
 // 1) Record the vote on the user's shard and capture the transition.
-export async function castVote(userId: string, answerId: string, questionId: string, value: -1 | 0 | 1) {
+export async function castVote(userId: string, answerId: string, value: -1 | 0 | 1) {
   return votesDb(userId).tx(async tx => {
-    const prev = (await tx.one(
+    // Make sure the row exists first: FOR UPDATE can't lock a row that isn't there, so two
+    // concurrent first votes would both read "no vote" and both emit version 1.
+    await tx.exec(
+      `INSERT INTO votes (user_id, answer_id, value, version) VALUES ($1, $2, 0, 0)
+       ON CONFLICT (user_id, answer_id) DO NOTHING`, [userId, answerId]);
+    const prev = await tx.one(
       `SELECT value, version FROM votes WHERE user_id = $1 AND answer_id = $2 FOR UPDATE`,
-      [userId, answerId]))
-      ?? { value: 0, version: 0 };
+      [userId, answerId]);                                                     // now always locks a real row
     if (prev.value === value) return { changed: false };                       // idempotent repeat
 
     const version = prev.version + 1;
     await tx.exec(
-      `INSERT INTO votes (user_id, answer_id, value, version) VALUES ($1, $2, $3, $4)
-       ON CONFLICT (user_id, answer_id) DO UPDATE SET value = $3, version = $4, updated_at = now()`,
+      `UPDATE votes SET value = $3, version = $4, updated_at = now() WHERE user_id = $1 AND answer_id = $2`,
       [userId, answerId, value, version]);
     // Outbox row in the same transaction (8.9): the counter update will happen exactly once per transition.
     await tx.exec(`INSERT INTO outbox (event_id, type, payload) VALUES ($1, 'VoteChanged', $2)`,
-      [`${userId}:${answerId}:${version}`, { questionId, answerId, from: prev.value, to: value }]);
+      [`${userId}:${answerId}:${version}`, { answerId, from: prev.value, to: value }]);
     return { changed: true };
   });
 }
 
-// 2) Apply the delta to the answer's stats on the question's shard, once per event.
-export async function onVoteChanged(ev: { eventId: string; questionId: string; answerId: string; from: number; to: number }) {
+// 2) Apply the delta to the answer's stats on its question's shard, once per event.
+export async function onVoteChanged(ev: { eventId: string; answerId: string; from: number; to: number }) {
   const up = (ev.to === 1 ? 1 : 0) - (ev.from === 1 ? 1 : 0);
   const down = (ev.to === -1 ? 1 : 0) - (ev.from === -1 ? 1 : 0);
-  await questionsDb(ev.questionId).tx(async tx => {
+  const questionId = await answerHome(ev.answerId);       // current question, cached; changes on merges
+  await questionsDb(questionId).tx(async tx => {
     const fresh = await tx.exec(
-      `INSERT INTO applied_events (event_id) VALUES ($1) ON CONFLICT DO NOTHING`, [ev.eventId]);
+      `INSERT INTO applied_events (event_id, applied_at) VALUES ($1, now()) ON CONFLICT DO NOTHING`, [ev.eventId]);
     if (fresh.rowCount === 0) return;                                          // already applied
     await tx.exec(
       `UPDATE answer_stats SET upvotes = upvotes + $1, downvotes = downvotes + $2
-       WHERE question_id = $3 AND answer_id = $4`, [up, down, ev.questionId, ev.answerId]);
+       WHERE question_id = $3 AND answer_id = $4`, [up, down, questionId, ev.answerId]);
   });
   await cache.del(`stats:${ev.answerId}`);
   await rankQueue.enqueueDebounced(ev.answerId, { delayMs: 30_000 });          // rescore soon, not per vote
@@ -232,7 +238,8 @@ export async function onVoteChanged(ev: { eventId: string; questionId: string; a
 ```
 
 - The **voter** sees their own change immediately: the API returns the new state, and the client adjusts the displayed count by the delta. Everyone else sees it within seconds, once the event is applied.
-- **Deduplication** by event ID makes the counter update idempotent when Kafka redelivers (7.6).
+- **Deduplication** by event ID makes the counter update idempotent when Kafka redelivers (7.6). `applied_events` only needs to outlive Kafka's redelivery window, so rows older than the topic's retention (say 7 days) are dropped by time partition.
+- **The event doesn't carry the question ID.** Answers move when questions are merged, so a vote cast before a merge and applied after it would update the old question's shard. The consumer looks up the answer's current question in `answer_home` (cached, invalidated on merge). Deltas that race with the move itself are caught by reconciliation for merged answers.
 - **Reconciliation:** a periodic job recomputes counts from the votes table for a sample of answers (and for any answer on request) and corrects drift. With idempotent deltas, drift should be rare, but a check makes it visible.
 
 **Hot counters.** Votes on a single answer rarely exceed a few per second, which one row handles. **Views** are different: 115,000 increments a second, concentrated on popular answers. Writing each view to the database would be pointless. Views are counted in memory on each web server, flushed every few seconds as one increment per answer, or in Redis with periodic roll-ups into the database (5.18). The displayed number ("1.2M views") doesn't need to be exact to the second.
@@ -326,7 +333,7 @@ graph LR
 - **Logged-in pages** are assembled from cached objects: the question, answer bodies, `answer_stats` (short TTL, invalidated on change), authors. Only the viewer's vote states and personalised parts are fetched per request.
 - **Hot questions** (linked from a news site) can make one question's cache keys very hot. Local in-process caches with a short TTL and request coalescing protect the cache cluster (10.3).
 
-### Notifications
+### Notifications (if asked)
 
 When a question gets a new answer, its followers (and the asker) are notified. The answer event goes to a notification service (11.11), which fans out to followers in batches through a queue, respecting user preferences and digesting ("5 new answers to questions you follow"). A question with a million followers is fanned out asynchronously, off the answer-posting path.
 

@@ -6,7 +6,7 @@
 |---|---|
 | Core problem | Get data out of hundreds of production databases, event streams and SaaS tools into one place where analysts, finance, data scientists and real-time dashboards can trust it, without slowing production and without upstream changes silently breaking everything downstream |
 | Ingestion | **CDC** from database logs into Kafka (8.9), product events through a collector with a **schema registry**, SaaS APIs through incremental connectors. Never analytical queries on production primaries |
-| Storage | A **lakehouse:** object storage with an open table format (Iceberg or Delta) for ACID commits, schema evolution and time travel, queried by warehouse engines. Layers: **raw** (as received, immutable), **clean** (deduplicated, typed, conformed, PII tokenised), **marts** (star schemas and metrics) |
+| Storage | A **lakehouse:** object storage with an open table format (Iceberg or Delta) for ACID commits, schema evolution and time travel, queried by warehouse engines. PII encrypted per subject at ingestion. Layers: **raw** (as received, immutable), **clean** (deduplicated, typed, conformed), **marts** (star schemas and metrics) |
 | Pipelines | **Batch** (SQL models, idempotent partition overwrites, backfills) for authoritative numbers; **streaming** (Flink) for fresh metrics into a real-time OLAP store. Shared metric definitions, and **daily reconciliation** of streaming against batch |
 | Quality and schema | **Data contracts** and compatibility checks in producers' CI; schema drift detected at ingestion and quarantined, never silently passed through; **write-audit-publish** with blocking checks on freshness, volume, nulls, uniqueness and business rules |
 | Orchestration | Data-aware DAGs (run when the input partition is complete, not "at 3 a.m."), retries, lateness alerts, partition backfills, lineage for impact analysis, an owner for every dataset |
@@ -56,7 +56,7 @@ Attempt this in 45 minutes before reading on: design the data platform for a com
 
 **Database changes.**
 
-- 50,000 row changes/s at peak, about 500 bytes each as change events: 25 MB/s, about **1 TB/day** of CDC events before compression.
+- 50,000 row changes/s at peak, about 500 bytes each as change events: 25 MB/s at peak. A full day at the peak rate would be 2.2 TB; at an average of about 20,000 changes/s it's about **1 TB/day** of CDC events before compression.
 - Initial snapshots of 50 TB of tables, read once (from replicas, throttled) when a source is onboarded.
 
 **Product events.**
@@ -77,8 +77,8 @@ Attempt this in 45 minutes before reading on: design the data platform for a com
 
 | Layer | Example tables | Contents | Rules |
 |---|---|---|---|
-| Raw (bronze) | `raw.orders_cdc`, `raw.events_web`, `raw.stripe_charges` | Exactly as received: CDC change events (op, before, after, source LSN), events with original payloads | Append-only, immutable, partitioned by ingest date; kept for replay |
-| Clean (silver) | `clean.orders`, `clean.users`, `clean.events` | Deduplicated, typed, UTC timestamps, conformed IDs, current-state tables merged from CDC, PII tokenised | Rebuilt from raw if logic changes |
+| Raw (bronze) | `raw.orders_cdc`, `raw.events_web`, `raw.stripe_charges` | As received: CDC change events (op, before, after, source LSN), events with original payloads; PII fields already encrypted with the subject's key | Append-only, immutable, partitioned by ingest date; kept for replay |
+| Clean (silver) | `clean.orders`, `clean.users`, `clean.events` | Deduplicated, typed, UTC timestamps, conformed IDs, current-state tables merged from CDC, PII still encrypted, joined by a pseudonymous subject token | Rebuilt from raw if logic changes |
 | Marts (gold) | `marts.fact_orders`, `marts.dim_customer`, `marts.daily_revenue`, `marts.active_users` | Star schemas per domain, slowly changing dimensions (type 2 for history), metric tables | Published only after quality checks pass |
 
 **Real-time OLAP store** (Pinot, Druid or ClickHouse): minute-level metrics from streaming jobs, with short retention.
@@ -93,7 +93,7 @@ Attempt this in 45 minutes before reading on: design the data platform for a com
 | Lineage graph | Column- and table-level edges from sources through jobs to dashboards |
 | Orchestrator DB | DAGs, runs, partitions, retries, SLAs |
 | Quality results | `(dataset, partition, check)` → value, threshold, status, run ID |
-| Token vault | PII values ↔ tokens, per subject, for deletion by key removal |
+| Subject key vault | One encryption key per data subject, plus the subject ↔ pseudonymous token mapping; deleting a subject's entry crypto-shreds their PII everywhere |
 
 ## High-Level Design
 
@@ -150,7 +150,8 @@ schema:
   currency:     { type: string, required: true, pattern: "^[A-Z]{3}$" }
   status:       { type: enum, values: [pending, paid, shipped, cancelled, refunded] }
   created_at:   { type: timestamp, timezone: UTC }
-compatibility: backward           # adding optional columns OK; renames, drops, type changes are breaking
+compatibility: full               # old consumers read new data (forward) and new consumers read old data (backward):
+                                  # adding optional columns with defaults is OK; renames, drops of required columns and type changes are breaking
 freshness_sla: 15m
 breaking_change_process: "new version alongside old for 30 days; consumers migrated via lineage"
 ```
@@ -206,7 +207,7 @@ Warehouse engines (Snowflake, BigQuery, or Trino and Spark over Iceberg) provide
 **Why layers.**
 
 - **Raw** is the insurance policy: exactly what arrived, never modified. If cleaning logic had a bug, fix it and rebuild from raw. It's also the audit trail.
-- **Clean** is where data becomes usable: duplicates removed, types enforced, timestamps in UTC, IDs conformed across sources (the same customer in orders, CRM and payments), CDC merged into current-state tables, and PII replaced by tokens. Most teams build on clean tables, not raw ones.
+- **Clean** is where data becomes usable: duplicates removed, types enforced, timestamps in UTC, IDs conformed across sources (the same customer in orders, CRM and payments), CDC merged into current-state tables. PII stays encrypted, and rows are linked by a pseudonymous subject token. Most teams build on clean tables, not raw ones.
 - **Marts** are shaped for questions: star schemas with fact tables (orders, payments, sessions) and dimension tables (customer, product, date), with **slowly changing dimensions** (type 2: a new row with validity dates whenever a customer's attributes change) so history reports use the attributes in effect at the time. Metric tables (daily revenue, weekly active users) are computed here with one definition each.
 
 Each layer is rebuildable from the one below, and each table has an owner.
@@ -243,18 +244,24 @@ When a metric is computed twice, by a streaming job for freshness and by batch f
 - **A reconciliation job** compares streaming aggregates with batch results for each closed period and metric, and alerts when the difference exceeds a tolerance:
 
 ```typescript
-export async function reconcile(metric: string, day: string): Promise<ReconResult> {
-  const batch = await warehouse.scalar(`SELECT value FROM marts.metric_daily WHERE metric = $1 AND day = $2`, [metric, day]);
-  const stream = await realtime.scalar(`SELECT sum(value) FROM rt_metric_minute WHERE metric = $1 AND day = $2`, [metric, day]);
+export async function reconcile(metric: MetricDef, day: string): Promise<ReconResult> {
+  const batch = await warehouse.scalar(`SELECT value FROM marts.metric_daily WHERE metric = $1 AND day = $2`, [metric.name, day]);
+  // Additive metrics (orders, revenue) can be summed over minutes. Distinct counts (daily active users) can't:
+  // a user active in 300 minutes would be counted 300 times. The streaming job keeps a mergeable HyperLogLog
+  // sketch per minute instead, and the day's value is the merged sketch's estimate.
+  const stream = metric.kind === "additive"
+    ? await realtime.scalar(`SELECT sum(value) FROM rt_metric_minute WHERE metric = $1 AND day = $2`, [metric.name, day])
+    : await realtime.scalar(`SELECT hll_cardinality(hll_union_agg(sketch)) FROM rt_metric_minute WHERE metric = $1 AND day = $2`, [metric.name, day]);
   const diffPct = batch === 0 ? (stream === 0 ? 0 : 100) : (100 * (stream - batch)) / batch;
-  const tolerance = toleranceFor(metric);                         // e.g. 0.5% for orders, 2% for page views
+  const tolerance = toleranceFor(metric);                         // e.g. 0.5% for orders, 2% for page views; wider for HLL (~1% error)
   const status = Math.abs(diffPct) <= tolerance ? "ok" : "drift";
-  await quality.record({ dataset: `recon.${metric}`, partition: day, check: "stream_vs_batch", value: diffPct, status });
-  if (status === "drift") await alertOwner(metric, { day, batch, stream, diffPct });
-  return { metric, day, batch, stream, diffPct, status };
+  await quality.record({ dataset: `recon.${metric.name}`, partition: day, check: "stream_vs_batch", value: diffPct, status });
+  if (status === "drift") await alertOwner(metric.name, { day, batch, stream, diffPct });
+  return { metric: metric.name, day, batch, stream, diffPct, status };
 }
 ```
 
+- **Non-additive metrics** (distinct users, medians) can't be rebuilt by summing minute values; the streaming side stores mergeable sketches (HyperLogLog for distinct counts, t-digest for percentiles), and the tolerance allows for their estimation error.
 - **Drift is investigated** like any data incident: is it late data (expected), a definition mismatch (fix the definition), or a bug?
 - The Kappa alternative, one streaming codebase used for both live processing and backfills, removes definition drift but requires the streaming job to be exact and replayable. Either way, someone has to check.
 
@@ -266,7 +273,7 @@ export async function reconcile(metric: string, day: string): Promise<ReconResul
 
 - **Data contracts:** tables and events that others depend on are declared as contracts (schema, semantics, owner, freshness), stored with the producing service's code.
 - **Compatibility checks in the producer's CI** (2.6): a pull request that renames, drops or changes the type of a contracted column fails, with a message naming the downstream consumers (from lineage). Breaking changes go through a process: add the new column alongside the old one, migrate consumers, then remove the old one (expand and contract, as with any interface).
-- **Schema registry** compatibility modes for events: backward-compatible changes (adding optional fields) pass; incompatible ones are rejected at registration.
+- **Schema registry** compatibility modes for events. Producers change first and consumers catch up later, so the mode that protects consumers is **forward** (old readers can read new data), and **full** (forward and backward) for shared contracts, so replays of old data through new jobs work too. Adding optional fields with defaults passes; renames, type changes and removing required fields are rejected at registration.
 
 **Detection at ingestion:**
 
@@ -305,6 +312,8 @@ export async function runModel(model: Model, partition: string): Promise<void> {
 }
 ```
 
+A fast-forward only works if `main` hasn't moved since the branch was created. When a backfill audits many partitions of the same table in parallel, the first publish moves `main` and the others can't fast-forward. Either publish partitions one at a time per table (audits still run in parallel), or have each publish **re-apply its partition overwrite** as a new commit on the current `main` and retry on conflict. Iceberg's optimistic commits validate that no other commit touched the same partition.
+
 ### Orchestration
 
 The orchestrator (Airflow, Dagster or similar) runs thousands of jobs with dependencies:
@@ -328,8 +337,8 @@ The rule: **no analytical workload runs on production primaries.** Not dashboard
 ### Governance, privacy and cost
 
 - **Access control:** roles per domain and sensitivity; column masking for PII; row-level policies where needed (regional teams see their region). Enforced in the query engines and catalog, not by convention.
-- **PII tokenisation** in the clean layer: names, emails and addresses are replaced by tokens, with the mapping in a token vault. Most analysis needs only tokens; a few authorised jobs can detokenise.
-- **Deletion requests** (GDPR "right to erasure"): with tokenisation, deleting the subject's entry in the vault makes their tokens meaningless everywhere (crypto-shredding); row-level deletes in Iceberg remove remaining records from raw and clean tables, followed by snapshot expiry so old files are actually removed.
+- **PII encrypted at ingestion:** the CDC sink and the event collector encrypt fields that contracts tag as PII (names, emails, addresses) with a **per-subject key** from the key vault, before anything lands in raw, and attach a pseudonymous subject token for joins. Most analysis needs only the tokens; a few authorised jobs can decrypt.
+- **Deletion requests** (GDPR "right to erasure"): deleting the subject's key and token mapping makes their PII unreadable in every layer, every old snapshot and every backup at once: that's **crypto-shredding**, and it's what lets raw stay immutable. The remaining rows hold only ciphertext and a token that no longer maps to anyone. Where policy requires the rows themselves to go (behavioural data can still re-identify someone), clean and mart tables use row-level deletes. Raw is rewritten for erased subjects in a periodic batch, the one sanctioned exception to its immutability, followed by snapshot expiry so the old files are actually removed.
 - **Retention policies** per table, applied by snapshot expiry and partition deletion.
 - **Cost:** partitioning and clustering so queries read less; **compaction** jobs that merge the many small files written by streaming sinks into large ones (small files make every query slower); storage tiers for old partitions; per-team query budgets and visibility.
 
@@ -344,7 +353,7 @@ The rule: **no analytical workload runs on production primaries.** Not dashboard
 | Late upstream data | Partial outputs | Data-aware scheduling; lateness windows; reprocessing partitions |
 | Reruns and backfills | Duplicates | Idempotent partition overwrites; orchestrated backfills |
 | CDC consumer stalls | Source disk fills with WAL | Replication slot monitoring and alerts |
-| PII exposure and deletion | Privacy breaches, fines | Tokenisation, masking, crypto-shredding, row-level deletes, snapshot expiry |
+| PII exposure and deletion | Privacy breaches, fines | Per-subject encryption at ingestion, masking, crypto-shredding, row-level deletes, snapshot expiry |
 | Small files and scans | Slow, costly queries | Compaction, partitioning, clustering, compute isolation |
 
 ## Distinctive Component
@@ -408,7 +417,7 @@ The trap: Nightly `SELECT *` on the primary, which loads production and misses d
 
 **Q (High): Why have raw, clean and mart layers instead of transforming directly into final tables?**
 
-Answer: Raw keeps exactly what arrived, immutable, so a bug in transformation logic is fixed by rebuilding from raw, and it's the audit trail. Clean is where deduplication, typing, UTC timestamps, conformed IDs, CDC merges and PII tokenisation happen once, for everyone. Marts are shaped for questions: star schemas, slowly changing dimensions and metrics with single definitions. Each layer is rebuildable from the one below, and each has owners and checks.
+Answer: Raw keeps exactly what arrived, immutable, so a bug in transformation logic is fixed by rebuilding from raw, and it's the audit trail. Clean is where deduplication, typing, UTC timestamps, conformed IDs, CDC merges and identity conformance happen once, for everyone; PII is already encrypted when it reaches raw. Marts are shaped for questions: star schemas, slowly changing dimensions and metrics with single definitions. Each layer is rebuildable from the one below, and each has owners and checks.
 
 The trap: Transforming on ingestion with no raw copy, so any bug permanently corrupts history.
 
@@ -432,7 +441,7 @@ The trap: Append-only models, where a rerun doubles the data.
 
 **Q (Medium): A user asks for their personal data to be deleted. How do you do that in a petabyte lake?**
 
-Answer: Personal fields are tokenised in the clean layer, with the mapping in a token vault, so deleting the user's vault entry makes their tokens meaningless everywhere (crypto-shredding). Remaining identifiable records in raw and clean tables are removed with row-level deletes (supported by Iceberg and Delta), and old snapshots are expired so the underlying files are actually rewritten or removed. The deletion is logged for compliance.
+Answer: Personal fields are encrypted with a per-subject key at ingestion, before they reach raw, and rows are joined by a pseudonymous token. Deleting the user's key and token mapping crypto-shreds their PII everywhere at once, including old snapshots and backups, without rewriting a petabyte. Where the remaining behavioural rows must go too, row-level deletes (supported by Iceberg and Delta) remove them from clean and mart tables, a periodic batch rewrites raw for erased subjects, and old snapshots are expired so the files are actually removed. The deletion is logged for compliance.
 
 The trap: Deleting from the current tables only, while raw history and old snapshots still contain the data.
 
@@ -452,7 +461,7 @@ The trap: Letting every team write its own version of core metrics.
 
 - **Mid-level:** ETL from databases into a warehouse; scheduled SQL jobs; dashboards on the warehouse; knows not to query production.
 - **Senior:** CDC with initial snapshots and merges; a lakehouse with raw, clean and mart layers on an open table format; idempotent partitioned batch with backfills; streaming for fresh metrics; schema registry and contracts; write-audit-publish quality gates; data-aware orchestration with lineage; daily reconciliation of streaming and batch.
-- **Staff:** treats data as products with owners, contracts and SLAs; builds organisational processes for breaking changes; designs governance (PII tokenisation, deletion, access policies) and cost controls; makes trust measurable through quality and reconciliation metrics.
+- **Staff:** treats data as products with owners, contracts and SLAs; builds organisational processes for breaking changes; designs governance (per-subject encryption, crypto-shredding, access policies) and cost controls; makes trust measurable through quality and reconciliation metrics.
 
 ## Self-Assessment
 

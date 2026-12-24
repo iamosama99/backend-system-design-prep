@@ -21,7 +21,7 @@ A hypothetical design problem shows how you reason about a scoped, clean prompt;
 
 ### Choosing the project
 
-Pick a system where you can point to a real decision you made and a real number describing its result — scale handled, latency improved, cost reduced, an incident avoided. A project you only observed, or where every interesting decision was made by someone else before you joined, gives you little to defend under follow-up questions. A smaller system where you made the calls and know every trade-off cold is a stronger choice than a bigger, more impressive-sounding one you can't go deep on.
+Pick a system where you can point to a real decision you made and a real number describing its result — scale handled, latency improved, cost reduced, an incident avoided. A project you only observed, or where every interesting decision was made by someone else before you joined, gives you little to defend under follow-up questions. A smaller system where you made the calls and know every trade-off cold is a stronger choice than a bigger, more impressive-sounding one you can't go deep on. Match the scope to the level you're interviewing for: a senior story can be one service you designed; a staff story usually spans several teams or systems, with you setting the direction.
 
 **Check yourself:** For a project you'd present, can you name one decision in it you'd defend differently today than you did at the time?
 
@@ -49,6 +49,10 @@ graph LR
 
 Having a diagram ready — even a simple one sketched from memory, not pulled from an actual internal doc — gives the interviewer something concrete to point at when asking a follow-up ("why does this service call that one synchronously?"). Walking through a system purely verbally, with no visual anchor, makes it harder for both of you to stay oriented once the questions start probing a specific part.
 
+### Pacing and confidentiality
+
+Give the whole story in about five minutes, then stop and let the interviewer pick where to dig. A twenty-minute monologue leaves no time for the follow-ups the round is scored on. Don't reveal anything your employer would treat as confidential: rename internal systems ("our order service"), round figures ("tens of thousands of requests a second"), and say you're doing it. Interviewers expect this; what they don't accept is vagueness about your own decisions.
+
 ### Handling "why not X?"
 
 The interviewer's main tool here, same as in a hypothetical design (1.1), is the follow-up — "why didn't you just cache this?", "why not use a queue instead of calling synchronously?" The strongest answer names the real constraint that ruled the alternative out at the time ("we considered a queue, but the team didn't have one in production yet and the deadline didn't allow standing one up"), not a technical-sounding justification invented on the spot to sound more decisive than the real reason was. If, in hindsight, the alternative would genuinely have been better, saying so plainly — and folding it into "what you'd change" — is a stronger answer than defending the original decision past the point it holds up.
@@ -67,6 +71,12 @@ The interviewer's main tool here, same as in a hypothetical design (1.1), is the
 - No answer to "what would you do differently?" — treating the original design as beyond reconsideration reads as a lack of growth or self-awareness, where the stronger answer treats hindsight as useful information, not as an admission of failure.
 
 ## Interview Questions
+
+**Q (High): Five minutes into your story, the interviewer stops you: "You keep saying 'we'. What did you personally do?" How do you answer?**
+
+Answer: Name your own decisions and work, separately from the team's: "I designed the partitioning scheme and wrote the migration that moved 2 billion rows without downtime; a teammate built the consumer service; the choice of Kafka was made before I joined." Then go on using "I" for your parts. The interviewer is scoring you, not the team, and can't do that if every decision belongs to "we."
+
+The trap: "It was really a team effort, we all worked on everything," which leaves the interviewer with nothing of yours to evaluate.
 
 **Q (High): How do you handle a follow-up question about a decision you didn't personally make, on a system you're presenting?**
 

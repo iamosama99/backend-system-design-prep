@@ -4,12 +4,11 @@
 
 | | |
 |---|---|
-| Core structure | Inverted index: for each term, the list of documents containing it |
+| Core structure | Inverted index: for each term, the list of documents containing it (Lucene, under Elasticsearch and OpenSearch) |
 | Text processing | Analyzers tokenize and normalize text (lowercase, stemming, synonyms) the same way at index and query time |
 | Scaling | Shard by document; each query is scattered to every shard and the results gathered and merged |
 | Ranking | BM25 by default: rarer terms count more, repeated terms count less and less, long documents are normalized |
-| Typical system | Elasticsearch or OpenSearch, fed from the primary database through a change stream |
-| Biggest trap | Treating the search index as the source of truth, or writing to it separately from the database |
+| Biggest trap | Treating the search index as the source of truth, or writing to it separately from the database instead of feeding it from a change stream |
 
 ## What Is This?
 
@@ -89,7 +88,9 @@ To spread the index across machines, there are two ways to split it:
 - **Document-based (local) partitioning:** each shard holds a complete inverted index for a subset of documents. Indexing touches one shard per document. Every query goes to every shard (scatter), each returns its top results, and a coordinator merges them (gather). This is what Elasticsearch, OpenSearch and Solr do.
 - **Term-based (global) partitioning:** each shard holds the full posting lists for a subset of terms ("a" to "f" on shard 1). A query only goes to the shards owning its terms, but multi-term queries must combine posting lists across shards, which is heavy network traffic, and indexing one document updates many shards. Rarely used in practice.
 
-Document partitioning wins because indexing is simple and load is even; its cost is that every query touches every shard. Shards are replicated: replicas give availability and serve queries in parallel, so read throughput scales with replicas while index size and write throughput scale with shards.
+Document partitioning wins because indexing is simple and load is even; its cost is that every query touches every shard.
+
+In Elasticsearch and OpenSearch, an index's number of primary shards is fixed when the index is created, because each document's shard is `hash(routing key) % primaries`. Changing it means the `_split` or `_shrink` APIs (multiples and factors only) or a full reindex into a new index behind an alias. So size primaries for expected growth (aiming at the 10–50 GB per shard guideline), or use time-based indexes, where each new day or month gets a new index with its own shard count. Shards are replicated: replicas give availability and serve queries in parallel, so read throughput scales with replicas while index size and write throughput scale with shards.
 
 ### Scatter-gather queries
 
@@ -113,7 +114,7 @@ sequenceDiagram
 The query phase collects IDs and scores from every shard; the fetch phase retrieves the full documents only for the final top results. Consequences:
 
 - **Latency is the slowest shard's latency** (3.4's tail amplification). One slow node, a long GC pause or a hot shard slows every query. More shards means more chances of a slow one.
-- **Deep pagination is expensive:** page 1,000 at 10 results per page requires each shard to return its top 10,010, and the coordinator to sort `shards × 10,010` entries to keep 10. Cost grows with page depth and shard count. Elasticsearch caps `from + size` at 10,000 by default. Use **cursor-style pagination** instead: `search_after` with the sort values of the last result, so each shard returns only the next page. For full exports, use a point-in-time snapshot with `search_after`, or read from the database or a data export rather than the search API.
+- **Deep pagination is expensive:** page 1,000 at 10 results per page (results 9,991–10,000) requires each shard to return its top 10,000, and the coordinator to sort `shards × 10,000` entries to keep 10. Cost grows with page depth and shard count. Elasticsearch caps `from + size` at 10,000 by default. Use **cursor-style pagination** instead: `search_after` with the sort values of the last result, so each shard returns only the next page. For full exports, use a point-in-time snapshot with `search_after`, or read from the database or a data export rather than the search API.
 - **Routing** can avoid scatter for some workloads: if every query is within one tenant, route documents and queries by tenant ID, so a query hits only that tenant's shard.
 
 ### Ranking: BM25 basics
@@ -124,7 +125,7 @@ Relevance scoring decides which matches come first. The default in Lucene-based 
 - **Inverse document frequency (IDF):** terms that are rare across the collection count more. "Headphones" is more informative than "black".
 - **Length normalization:** a match in a short title counts more than the same match in a 5,000-word page.
 
-Scores for each query term are summed. On top of text relevance, real systems boost by field (a title match beats a body match), freshness, popularity, ratings, personalization and business rules, often with a second-stage re-ranker (a learned model over the top few hundred results). Since IDF is computed per shard by default, small or skewed shards can score slightly inconsistently.
+Scores for each query term are summed. On top of text relevance, real systems boost by field (a title match beats a body match), freshness, popularity, ratings, personalization and business rules, often with a second-stage re-ranker (a learned model over the top few hundred results). Since IDF is computed per shard by default, small or skewed shards can score slightly inconsistently; the `dfs_query_then_fetch` search type gathers global term statistics first, at the cost of an extra round trip.
 
 Many systems now combine BM25 with vector similarity (hybrid search), covered in 5.19.
 
@@ -157,6 +158,7 @@ Structured filters (`in_stock = true`, `price < 50`, `category = audio`) don't a
 - Different analyzers at index and query time, so queries silently match nothing.
 - Changing an analyzer or mapping without reindexing, so old and new documents are indexed differently.
 - Too many tiny shards, which slow the cluster for no benefit.
+- Picking the primary shard count without planning for growth: it's fixed at index creation, so outgrowing it means a split or a full reindex.
 
 **Check yourself:** A product is marked out of stock in the database, but search keeps showing it as available. List three places in the pipeline where that could go wrong.
 
@@ -176,7 +178,7 @@ The trap: using the search index as the primary database because it already hold
 
 **Q (High): A user requests page 2,000 of search results. Why is that expensive, and how should pagination work?**
 
-Answer: Results are spread across shards. To return results 40,001–40,020, each shard must find and return its own top 40,020, because any of them could be in the global range, and the coordinator must merge `shards × 40,020` entries to keep 20. Cost grows with page depth times shard count, in memory and CPU. Elasticsearch blocks `from + size` beyond 10,000 by default for this reason. Use `search_after`: each request passes the sort values of the last result seen, so each shard returns only the next 20 after that point. Cap how deep users can page (few people go past page 10), and use a point-in-time snapshot with `search_after`, or a database export, for bulk access.
+Answer: Results are spread across shards. To return results 39,981–40,000, each shard must find and return its own top 40,000, because any of them could be in the global range, and the coordinator must merge `shards × 40,000` entries to keep 20. Cost grows with page depth times shard count, in memory and CPU. Elasticsearch blocks `from + size` beyond 10,000 by default for this reason. Use `search_after`: each request passes the sort values of the last result seen, so each shard returns only the next 20 after that point. Cap how deep users can page (few people go past page 10), and use a point-in-time snapshot with `search_after`, or a database export, for bulk access.
 
 The trap: deep pagination across shards with offset-based paging, which looks fine in testing with one shard and small offsets.
 

@@ -15,7 +15,7 @@ A map of how a typical web system grows, step by step, from a single machine to 
 
 ## Why Does It Exist?
 
-Interviewers ask "how would this scale to 10x?" in almost every design round, and they're checking two things: whether you know the standard moves, and whether you know *why* each move is made. A candidate who adds Kafka, Redis, sharding and three regions to a system with 500 requests per second has shown they know the names, not the reasons. A candidate who says "at around 5,000 writes per second a single Postgres primary starts to struggle, so this is where we'd partition, and here's the cost" has shown judgement.
+Interviewers ask "how would this scale to 10x?" in almost every design round, and they're checking two things: whether you know the standard moves, and whether you know *why* each move is made. A candidate who adds Kafka, Redis, sharding and three regions to a system with 500 requests per second has shown they know the names, not the reasons. A candidate who says "peak writes reach 60,000 per second, beyond the thousands to tens of thousands a single Postgres primary handles, so this is where we'd partition, and here's the cost" has shown judgement.
 
 The scaling path also gives you a default answer to "what would you do first?" Most systems hit the same bottlenecks in roughly the same order, because the cheapest fixes come first and the expensive, irreversible ones (sharding, multiple regions) come last.
 
@@ -31,13 +31,13 @@ Web server, application and database all run on one machine. This is the right d
 
 ### Stage 2: separate the database
 
-Move the database to its own server. Now each can be sized for its job (the database gets more memory and faster disks), and the web tier can be restarted or redeployed without touching the data.
+Move the database to its own server. Now each can be sized for its job (the database gets more memory and faster disks), and the web tier can be restarted or redeployed without touching the data. This is also the point to add a standby replica of the database with automatic failover, and backups: it adds no capacity, but the database is now the one component whose loss stops everything.
 
 **Bottleneck that ends it:** the single web server runs out of CPU, or its downtime during deploys becomes unacceptable.
 
 ### Stage 3: load balancer and stateless app servers
 
-Put a load balancer (5.3) in front of several app servers. For this to work, the app servers must be stateless (3.1): sessions move to a shared store or a signed token, uploaded files move to object storage (5.14). Any server can now handle any request, servers can be added or removed freely, and a dead server only loses its share of capacity.
+Put a load balancer (5.3) in front of several app servers. For this to work, the app servers must be stateless (3.1): sessions move to a shared store or a signed token, uploaded files move to object storage (5.14). Any server can now handle any request, servers can be added or removed freely, and a dead server only loses its share of capacity. Watch the database connection count: each app server keeps its own pool, so ten servers with 50 connections each is 500 connections, and Postgres degrades well before its `max_connections` limit. A connection pooler such as PgBouncer in front of the database is usually needed at this stage.
 
 ```mermaid
 graph LR

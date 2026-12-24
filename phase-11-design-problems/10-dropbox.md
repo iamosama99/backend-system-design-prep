@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Core problem | Keep the same files and folders in sync across a user's devices and collaborators, efficiently and without losing anyone's edits |
-| Chunking | Split files into blocks of about 4 MB with content-defined boundaries (a rolling hash), name each block by its SHA-256, and upload only blocks the server doesn't already have |
+| Chunking | Split files into blocks of up to about 4 MB, name each block by its SHA-256, and upload only blocks the server doesn't already have. Dropbox itself uses fixed 4 MB blocks; content-defined boundaries (a rolling hash) are the improvement that survives insertions |
 | Two stores | A **block store** of immutable, content-addressed blocks (bytes never pass through app servers) and a **metadata service** of files, folders and versions, each file version being an ordered list of block hashes |
 | Sync | Each namespace (a user's root, or a shared folder) has an append-only journal; devices keep a cursor per namespace, are told "something changed" over a long-poll or WebSocket, then fetch only the entries after their cursor and download only missing blocks |
 | Conflicts | Every commit names the version it was based on; if the file moved on since, the commit is rejected and the client saves a "conflicted copy". Nothing is silently overwritten |
@@ -61,7 +61,7 @@ Attempt this in 45 minutes before reading on: design a file-sync service like Dr
 
 Chunking cuts upload bandwidth by about 5× on these assumptions, and by far more for large files with small edits (a 2 GB file with one changed paragraph uploads one block, 500× less). It also saves the same on every other device's download.
 
-**Metadata.** If the average user has 2,000 files, that's 10^12 file entries across 500M users; with versions retained for 30 days and about 500 bytes per entry, hundreds of TB of metadata. It has to be sharded, and the shard key decides which operations are transactional.
+**Metadata.** If the average user has 2,000 files, that's 10^12 file entries across 500M users. At about 500 bytes per entry, that's 500 TB for current state alone, and roughly 0.5–1 PB once 30 days of versions are kept. It has to be sharded, and the shard key decides which operations are transactional.
 
 **Connections.** 200 million desktop clients each hold one long-lived connection for change notifications. At about a million connections per notification server, that's a few hundred servers.
 
@@ -89,7 +89,7 @@ Chunking cuts upload bandwidth by about 5× on these assumptions, and by far mor
 
 **Current state** (derived from the journal, also by `namespace_id`): `(namespace_id, path) → latest journal entry`, for fast listings and conflict checks. The journal is the history and the source for sync; the current-state table is an index over it.
 
-**Block index** (sharded by block hash): `block_hash → { storage_location, size, compressed_size, ref_scope, created_at }`.
+**Block index** (sharded by block hash): `(scope_id, block_hash) → { storage_location, size, compressed_size, created_at }`. The scope is the deduplication boundary (a user or a team). Two scopes holding the same content get two index entries; whether they point at one physical copy is a storage decision, made only after proof of possession (below). "Is this block missing?" is always asked within the caller's scope.
 
 **Block store**: immutable objects keyed by hash, in an erasure-coded blob store (S3-style or purpose-built).
 
@@ -120,6 +120,7 @@ graph LR
 The two planes:
 
 - **Data plane:** clients upload and download blocks directly to block servers (or with presigned URLs to the blob store). Block servers verify each block's hash and record it in the block index. App servers never handle file bytes.
+- **Block reads are authorized.** Knowing a hash must not be enough to fetch a block. When the metadata service returns journal entries or a file's block list, it also returns a short-lived signed token listing the hashes the caller may read (blocks of files in namespaces they can access). Block servers check that token and nothing else, so they stay stateless and fast.
 - **Control plane:** the metadata service handles commits (atomically creating new file versions from block lists), listings and cursors. The notification service tells clients when a namespace they care about has changed.
 
 ## API Design
@@ -132,12 +133,14 @@ POST /v1/files/commit
           "size": 52428800, "mtime": "...",
           "blocks": ["sha256:9f2c...", "sha256:a17e...", "..."] }
   200: { "rev": "r_1190", "journal_id": 88123 }
-  409: { "error": "missing_blocks", "need": ["sha256:a17e..."] }      // upload these, then retry
+  409: { "error": "missing_blocks", "need": ["sha256:a17e..."], "block_token": "bt_..." } // upload these, then retry
   409: { "error": "conflict", "current_rev": "r_1187" }                // someone else changed it
 
 // 2. Upload / download blocks (block servers; or presigned blob URLs)
-PUT /v1/blocks/{sha256}      body: raw block bytes (compressed)  -> 201 (server verifies the hash)
-GET /v1/blocks/{sha256}      -> block bytes
+PUT /v1/blocks/{sha256}      headers: Block-Token: <signed, from the 409 missing_blocks reply>
+                             body: raw block bytes (compressed)  -> 201 (server verifies the hash)
+GET /v1/blocks/{sha256}      headers: Block-Token: <signed list of readable hashes, from list_folder>
+                             -> block bytes, or 403 if the hash isn't in the token
 
 // 3. Sync
 POST /v1/files/list_folder           { "namespace_id": "ns_42", "path": "", "recursive": true }
@@ -175,11 +178,11 @@ The client splits every file into blocks, hashes each with SHA-256 and describes
 
 ```mermaid
 graph TB
-  subgraph Fixed-size blocks: insert 1 byte at the start
+  subgraph fixed["Fixed-size blocks: insert 1 byte at the start"]
     A1[A] --> B1[B] --> C1[C] --> D1[D]
     A2["A' (shifted)"] --> B2["B' (shifted)"] --> C2["C' (shifted)"] --> D2["D' (shifted)"]
   end
-  subgraph Content-defined blocks: insert 1 byte at the start
+  subgraph cdc["Content-defined blocks: insert 1 byte at the start"]
     E1[A] --> F1[B] --> G1[C] --> H1[D]
     E2["A' (changed)"] --> F2[B same] --> G2[C same] --> H2[D same]
   end
@@ -189,7 +192,7 @@ graph TB
 // A simplified Gear-based content-defined chunker (FastCDC-style).
 // Targets ~4 MB blocks; min and max sizes bound the variance.
 const MIN = 1 << 20, AVG = 4 << 20, MAX = 8 << 20;
-const MASK = (1 << 22) - 1;                    // ~1 in 4M positions is a boundary -> ~4 MB average
+const MASK = (1 << 22) - 1;                    // ~1 in 4M positions after MIN is a boundary -> ~4-5 MB average
 const GEAR = makeGearTable();                  // 256 random 32-bit values, fixed for all clients
 
 export function* chunk(data: Uint8Array): Generator<{ offset: number; length: number }> {
@@ -346,7 +349,7 @@ This is optimistic concurrency control: no locks while editing (people work offl
 
 Some file types can do better: a service with format knowledge (plain text, or documents in its own editor) can merge, and real-time co-editing avoids conflicts by design (11.21). For arbitrary files, conflicted copies are the safe default.
 
-### Garbage collection of blocks
+### Garbage collection of blocks (if asked)
 
 Blocks are shared across files and versions, so deleting a file can't delete its blocks directly. Options:
 
@@ -406,19 +409,19 @@ Either way, block deletion is lazy, and a block's bytes are deleted only after v
 
 Answer: Roughly one block. The client re-chunks the file with content-defined chunking, so the boundaries around unchanged content stay where they were and only the block containing the edit (perhaps two) gets a new hash. It sends the metadata service a commit with the full block list; the service replies with the one or two hashes it doesn't have; the client uploads those blocks directly to the block store and commits again. Other devices receive the new block list and download only the new blocks.
 
-The trap: Uploading the whole file on every change, or using fixed-size blocks and not realizing an insertion shifts every later block.
+The trap: "The client detects the change and re-uploads the file": uploading the whole file on every change, or using fixed-size blocks without realizing an insertion shifts every later block.
 
 **Q (High): Why don't uploads go through your API servers?**
 
-Answer: Because the bytes are the bulk of the traffic, hundreds of Gbps to Tbps, and the API tier's job is metadata. Streaming bytes through it would make it a bandwidth bottleneck, tie up connections for minutes per upload, and add a hop for no benefit. Instead, the metadata service decides which blocks are needed, and clients upload them directly to block servers or with presigned URLs to the blob store, which verify each block's hash. The commit then references blocks by hash.
+Answer: Because the bytes are the bulk of the traffic, hundreds of Gbps to Tbps, and the API tier's job is metadata. Streaming bytes through it would make it a bandwidth bottleneck, tie up connections for minutes per upload, and add a hop for no benefit. Instead, the metadata service decides which blocks are needed and hands back a signed block token; clients upload them directly to block servers or with presigned URLs to the blob store, which verify each block's hash and the token. Downloads work the same way, so a hash alone never grants access. The commit then references blocks by hash.
 
-The trap: Routing file bytes through the app servers.
+The trap: "The client POSTs the file to our upload service, which writes it to S3": routing file bytes through the app servers, which then need Tbps of capacity for no benefit.
 
 **Q (High): Two devices edit the same file while offline. What happens when they reconnect?**
 
 Answer: Both edits are based on the same revision, say `r_1183`. The first device to commit succeeds, and the file becomes `r_1190`. The second commits with `parent_rev = r_1183`; the metadata service checks this inside a transaction under a row lock, sees that the current revision is `r_1190`, and rejects it as a conflict. The second client saves its version as a conflicted copy next to the original (uploading nothing new, since its blocks exist), then downloads the winning version. The user sees both and merges.
 
-The trap: Silently overwriting edits made on another device, for example by last-write-wins on modification time.
+The trap: "The newer `mtime` wins": silently overwriting edits made on another device, trusting device clocks.
 
 **Q (High): How does my laptop find out a file changed on my phone, and what does it download?**
 

@@ -41,7 +41,7 @@ Attempt this in 45 minutes before reading on: design a URL shortener like TinyUR
 - Redirects: p99 under about 50 ms server-side, and available above 99.99%. A broken redirect breaks every place the link was shared: emails, printed QR codes, documents.
 - Keys are unique: one key never points to two different URLs, even briefly.
 - Links last 5 years by default unless an expiry is set.
-- Keys should not be enumerable: someone shouldn't be able to walk through all links by incrementing a key.
+- Keys should not be walkable: someone shouldn't be able to list links by incrementing a key, or read our daily volume from them. (Short keys in a 5%-full space can still be *guessed*; that is handled by rate limits, not key design.)
 - Click counts may lag by a minute or so; they don't need to be exact to the click, but shouldn't lose a meaningful share.
 
 ### Out of scope
@@ -170,15 +170,16 @@ The key must be short (7 characters), unique, generated at a few thousand per se
 - It's unique by construction: no collisions, no retries.
 - The naive version is one auto-increment column or one sequence that every create calls. That's **one counter as a bottleneck and single point of failure**: if its database is down or failing over, every create in every region fails, and every create pays a round trip to it, across regions for remote writers.
 - **Range allocation** removes both problems (5.8): each API server claims a block of 10,000 IDs with one atomic update, then hands them out from memory. The counter is touched about once per 10,000 links, which at 3,500 creates/s is less than once a second across the fleet. A server that crashes loses the unused rest of its block; that's a gap in the ID space, which costs nothing with 3.5 trillion keys. The counter itself lives in a small replicated, strongly consistent store, and servers claim their next block when 80% of the current one is used, so a brief counter outage doesn't stop creates.
-- Raw counter keys are **sequential**: `k7Qm2Xa`, then `k7Qm2Xb`. Anyone can enumerate every link (private documents, internal dashboards someone shortened) and read your daily volume from two keys a day apart. The fix is to pass the ID through a **keyed permutation** before encoding: a bijective, secret-keyed scramble over the 7-character space, so consecutive IDs produce unrelated keys while uniqueness is preserved, because a permutation never maps two inputs to one output.
+- Raw counter keys are **sequential**: `k7Qm2Xa`, then `k7Qm2Xb`. Anyone can walk every link in creation order (private documents, internal dashboards someone shortened) and read your daily volume from two keys a day apart. The fix is to pass the ID through a **keyed permutation** before encoding: a bijective, secret-keyed scramble over the 7-character space, so consecutive IDs produce unrelated keys while uniqueness is preserved, because a permutation never maps two inputs to one output.
+- **What the permutation doesn't fix: density.** After 5 years, 182.5 billion of 3.5 trillion keys are taken, about 5%. A scraper sending *random* 7-character keys hits a real link about once in 20 tries, whatever the generator. The real defence against sampling is on the redirect path: per-client rate limits that tighten on 404s (5.13), negative caching so probes cost nothing, and bot detection. A product that promises private links needs longer keys for them (10+ characters, as in 11.2), not a cleverer 7-character scheme.
 
 **3. A pre-generated key service (KGS).** A background job generates random 7-character keys ahead of time and stores them as unused.
 
 - Each API server claims a batch of unused keys (an atomic update that marks them as taken by that server) and serves them from memory, much like range allocation.
-- Keys are random, so they aren't enumerable, and the write path never collides.
+- Keys are random, so they can't be walked in order, and the write path never collides. (They are just as guessable at 5% density.)
 - The cost is running another service and a table of trillions of potential keys (in practice, generating batches lazily and checking them against the links table). Two KGS instances must never claim the same batch, which again comes down to an atomic claim in a consistent store.
 
-**What to lead with:** the counter with range allocation and a keyed permutation. It's unique by construction, needs no retries, has no single point of failure and isn't enumerable. Whatever the scheme, the insert is still a conditional put: it's cheap, and it's what makes custom aliases safe.
+**What to lead with:** the counter with range allocation and a keyed permutation. It's unique by construction, needs no retries, has no single point of failure and can't be walked in order. Whatever the scheme, the insert is still a conditional put: it's cheap, and it's what makes custom aliases safe.
 
 ```typescript
 // Keyed permutation over [0, 62^7): a 4-round Feistel network on 42 bits, plus cycle-walking.
@@ -275,6 +276,7 @@ export async function createLink(req: CreateLinkRequest, caller: Caller): Promis
 
 - **Validation matters more than it looks:** shortening one of your own short links builds redirect loops and chains; `javascript:` and `data:` URLs turn the shortener into an attack tool. Only `http` and `https` are allowed, the host is checked, and the URL is normalized (lowercase host, default ports removed) but not otherwise rewritten.
 - **The conditional put is the uniqueness guarantee.** The allocator makes conflicts almost impossible for generated keys, but an alias can occupy a 7-character key the counter later reaches. The put fails, the ID is skipped, and the next one is used.
+- **The idempotency record is written after the link.** If the server crashes between the two, a retry mints a second link: an orphan nobody shares, which is cheap. Where that matters, reserve the idempotency key first with its own conditional put, then fill in the result.
 
 ### The redirect path at 100 reads per write
 
@@ -314,7 +316,7 @@ export async function redirect(key: string, req: IncomingRequest): Promise<HttpR
 }
 ```
 
-- **Negative caching:** a mistyped or scraped key would otherwise go to the database every time. Bots that probe random keys can generate a large share of misses. Caching "not found" for a minute (and rate-limiting clients that produce many 404s) keeps them off the store. A Bloom filter of existing keys (7.8) is an alternative for rejecting unknown keys without a store read, but it must be kept in step with new links.
+- **Negative caching:** a mistyped or scraped key would otherwise go to the database every time. Bots that probe random keys can generate a large share of misses. Caching "not found" for a minute (and rate-limiting clients that produce many 404s) keeps them off the store. A Bloom filter of existing keys (7.8) is an alternative for rejecting unknown keys without a store read, but at about 10 bits per key it is roughly 225 GB for 180 billion keys, and it must be kept in step with new links, so it's rarely worth it here.
 - **Request coalescing:** when a popular link isn't cached (just created and shared, or evicted), hundreds of concurrent requests miss at once. `singleFlight` lets one request per server read the store while the rest wait for its result, avoiding a stampede.
 - **Hot keys:** a link in a viral post can take tens of thousands of requests per second, all hashed to a single Redis shard. Adding Redis nodes doesn't help, because the load is one key. The in-process cache absorbs it: each redirect server answers from memory and asks Redis about once per TTL. Replicating hot keys across Redis replicas works too (10.3).
 - **Invalidation:** when a link is disabled (by its owner or by the abuse team), the API updates the store, deletes the Redis entry, and publishes an invalidation that every redirect server applies to its in-process cache. The short local TTL bounds the damage if a message is missed. For a phishing takedown, seconds matter.
@@ -380,7 +382,7 @@ At about 90 TB (275 TB replicated) and 350,000 reads/s at peak before caching, t
 |---|---|---|
 | Key collisions | Counter with range allocation is unique by construction; every insert is a conditional put | A bug in the permutation, caught by tests that check it's a bijection on samples |
 | Counter outage | Blocks of 10,000 prefetched at 80% use; replicated counter store | A long counter outage stops creates after every server's blocks run out (minutes), not redirects |
-| Enumeration | Keyed permutation of IDs; negative caching and rate limits on 404s | The permutation key must be kept secret and never changed (changing it can produce collisions with existing keys) |
+| Walking and guessing keys | Keyed permutation stops walking in order; rate limits on 404s, negative caching and bot detection limit random guessing, which hits about 1 in 20 at 5% density | Rate limits slow scrapers but can't make a dense 7-character space private; the permutation key must stay secret and never change (changing it can collide with existing keys) |
 | Redirect latency | In-process, Redis and regional replicas; one point read on a miss | A cold cache after a Redis loss raises latency until warm |
 | Viral link | In-process hot-key cache, request coalescing | Brief extra load when a hot link is first shared |
 | Analytics | Async events to Kafka, stream aggregation | Small, counted losses when buffers overflow |
@@ -415,7 +417,8 @@ At about 90 TB (275 TB replicated) and 350,000 reads/s at peak before caching, t
 - **Truncating a hash with no collision handling.** At 100M links/day, a 7-character truncated hash collides about 1,400 times on the first day. Without a conditional put and a retry with salt, colliding links silently overwrite each other and send visitors to the wrong page.
 - **One counter as a bottleneck and single point of failure.** A single sequence that every create calls stops all link creation whenever it's down and adds a round trip to every create. Allocate ranges of IDs to servers, prefetch the next block, and replicate the counter store.
 - **301 redirects when click analytics are needed (browsers cache them).** Browsers keep a 301 and stop asking the server, so repeat clicks are never counted and disabling a link doesn't reach them. Use 302 or 307 with `Cache-Control: private, no-store`.
-- **Sequential keys from a raw counter,** which let anyone enumerate links and estimate your volume.
+- **Sequential keys from a raw counter,** which let anyone walk links in order and estimate your volume.
+- **Believing scrambled keys are private.** At 5% density, 1 random guess in 20 is a real link; rate-limit 404s, and give private links longer keys.
 - **Check-then-insert for custom aliases,** which lets two users claim the same alias.
 - **Incrementing a click counter in the redirect request,** putting a hot-row write on the hottest path.
 - **Reusing expired keys,** so old links in the wild lead to someone else's destination.
@@ -428,19 +431,19 @@ At about 90 TB (275 TB replicated) and 350,000 reads/s at peak before caching, t
 
 Answer: Truncation keeps about 42 bits of the hash, so different URLs collide: about n²/2N collisions, around 1,400 on the first day at 100M links/day and billions over 5 years, by which time each new link has about a 5% chance of hitting an existing key. If the insert overwrites, visitors to one link silently land on another's page. The fix is a conditional put (`ON CONFLICT DO NOTHING` or `attribute_not_exists`) so the store rejects a taken key, then a retry with a salt appended to the input, bounded to a few attempts. Salting with the owner also stops two customers from sharing one link. A counter with range allocation avoids collisions altogether.
 
-The trap: Truncating a hash with no collision handling, or checking for collisions with a read before the write, which two concurrent writers can both pass.
+The trap: "SHA-256 is collision-resistant, so the first 7 characters are unique enough." Truncation throws that property away; a read-before-write check doesn't save it either, because two concurrent writers can both pass it.
 
 **Q (High): Why not use a single auto-increment counter for keys?**
 
 Answer: Every create must call it, so it's one counter as a bottleneck and single point of failure: when its database is down or failing over, link creation stops everywhere, and remote regions pay a cross-region round trip on every create. Range allocation fixes this: each API server claims a block of 10,000 IDs with one atomic update and serves them from memory, prefetching the next block at 80% use. The counter sees less than one request a second, lives in a replicated consistent store, and a crashed server only leaves a harmless gap. The raw IDs are also sequential, so they're scrambled with a keyed permutation before base62 encoding.
 
-The trap: One counter as a bottleneck and single point of failure, presented as the complete answer because "counters can't collide".
+The trap: "An auto-increment column can't collide, so that's the key generator", with every create calling one database that, when it's down, stops link creation everywhere.
 
 **Q (High): Should the redirect be a 301 or a 302?**
 
 Answer: The status code decides who may cache the redirect. Browsers cache a 301 (and 308) and stop contacting the server, so repeat clicks are never counted and disabling or changing the link has no effect for those users. With click analytics and abuse takedowns as requirements, use 302 or 307 with `Cache-Control: private, no-store`, so every click reaches the service. A 301 fits only a product that never counts clicks and never changes a link. A CDN that logs every request it serves can still cache redirects briefly, because its logs feed the analytics and it can be purged.
 
-The trap: 301 redirects when click analytics are needed (browsers cache them), chosen because the link is "permanent".
+The trap: "301, because the short link is permanent and it saves load." Browsers then cache the redirect, so repeat clicks never reach the service: the analytics undercount and a disabled link keeps working.
 
 **Q (High): How long should the key be? Show the numbers.**
 
@@ -462,9 +465,9 @@ The trap: Checking whether the alias exists with a read, then inserting, which l
 
 **Q (Medium): Your keys come from a counter. What's wrong with encoding the counter directly?**
 
-Answer: Consecutive links get consecutive keys, so anyone can enumerate all links by incrementing a key, including links to private documents that were only protected by nobody knowing the URL, and competitors can measure your daily volume from two keys a day apart. Pass each ID through a secret-keyed bijective permutation over the 7-character space (a Feistel network with cycle-walking) before encoding: keys look random, and uniqueness is preserved because a permutation never maps two IDs to one key.
+Answer: Consecutive links get consecutive keys, so anyone can walk all links by incrementing a key, and competitors can measure your daily volume from two keys a day apart. Pass each ID through a secret-keyed bijective permutation over the 7-character space (a Feistel network with cycle-walking) before encoding: keys look random, and uniqueness is preserved because a permutation never maps two IDs to one key. But the permutation only removes the order. After 5 years about 5% of the 7-character space is used, so random guesses hit a real link about 1 in 20 times. Against that, the defence is rate-limiting clients that produce many 404s, negative caching and bot detection, plus longer keys for links that must stay private.
 
-The trap: Assuming a short key is private, or fixing enumeration with random keys but losing the uniqueness guarantee.
+The trap: "The keys are scrambled, so nobody can find links they weren't given." In a 5%-full key space random guessing works, so rate limits on the redirect path are the real defence.
 
 **Q (Medium): One link goes viral and gets 50,000 requests a second. What breaks?**
 
@@ -499,7 +502,7 @@ The trap: Treating the shortener as a neutral pipe, or using 301s that browsers 
 ## Mid vs Senior vs Staff
 
 - **Mid-level:** a key-value table, base62 keys from a counter or a hash with a collision check, a cache in front of the store, and a 302 redirect, with the read-heavy ratio driving those choices. The estimate gives the key length.
-- **Senior:** closes every scheme's flaw: conditional puts against collisions and alias races, range allocation against the single counter, a keyed permutation against enumeration. Designs the redirect path in detail (hot keys, negative caching, coalescing, invalidation, cold-cache sizing), explains 301 vs 302 through caching, moves analytics off the request path, and shards by key from the numbers.
+- **Senior:** closes every scheme's flaw: conditional puts against collisions and alias races, range allocation against the single counter, a keyed permutation against walking keys in order, and 404 rate limits against guessing in a dense key space. Designs the redirect path in detail (hot keys, negative caching, coalescing, invalidation, cold-cache sizing), explains 301 vs 302 through caching, moves analytics off the request path, and shards by key from the numbers.
 - **Staff:** treats the shortener as long-lived infrastructure: links outlive campaigns and companies, so keys are never reused and redirects must survive every component failing; abuse is a primary risk, with takedowns measured in seconds; multi-region reads, edge serving and the click pipeline are designed together with their costs, and the design says what would change at 100× the traffic.
 
 ## Self-Assessment
@@ -507,7 +510,7 @@ The trap: Treating the shortener as a neutral pipe, or using 301s that browsers 
 - [ ] Derive the key length, storage and cache size from 100M links/day.
 - [ ] Explain the collision rate of truncated hashes and how a conditional put with retries closes it.
 - [ ] Describe range allocation and why it removes the counter as a bottleneck and single point of failure.
-- [ ] Explain why raw counter keys are enumerable and how a keyed permutation keeps them unique.
+- [ ] Explain why raw counter keys can be walked, how a keyed permutation keeps them unique, and why guessing still needs rate limits.
 - [ ] Walk the redirect path through the in-process cache, Redis and the store, including viral links and unknown keys.
 - [ ] Explain 301 vs 302 in terms of who caches the redirect, and add click counting without slowing redirects.
 - [ ] Choose the shard key and explain how "my links" is served.

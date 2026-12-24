@@ -6,10 +6,8 @@
 |---|---|
 | Timeouts and deadlines | Every remote call has a timeout shorter than its caller's; the remaining time budget is passed down so no service works on a request its caller has given up on |
 | Retries | Only for transient errors and idempotent operations; exponential backoff with jitter; a small attempt limit; at one layer only; capped by a retry budget |
-| Circuit breaker | After enough failures, stop calling a dependency for a while and fail fast; let a few trial calls through to detect recovery |
-| Bulkhead | Separate pools or concurrency limits per dependency, so one slow dependency can't use up every thread or connection |
-| Fallbacks and degradation | When a dependency fails, serve cached, default or reduced results, or turn the feature off, rather than failing the whole request |
-| Hedged requests | For idempotent reads, send a second copy if the first is slower than the p95; take whichever returns first |
+| Circuit breakers and bulkheads | A breaker stops calling a failing dependency for a while and fails fast, letting a few trial calls detect recovery. A bulkhead gives each dependency its own pool or concurrency limit, so one slow dependency can't use up every thread |
+| Fallbacks and hedging | On failure, serve cached, default or reduced results, or turn the feature off. For idempotent reads, send a second copy if the first is slower than the p95 and take whichever returns first |
 | Biggest traps | Retries at every layer (3 layers × 3 attempts = 27 calls); retries without jitter, arriving in synchronized waves; no timeout, or one longer than the caller's |
 
 ## What Is This?
@@ -45,6 +43,7 @@ Every remote call gets a timeout: network calls, database queries, cache lookups
 
 - **Connect timeout:** how long to wait to establish a connection. Short (a few hundred milliseconds inside a data center), because a healthy server accepts quickly.
 - **Request timeout:** how long to wait for the response. Set it from the dependency's measured latency, a little above its p99 or p99.9 (3.4), so that it cuts off only genuinely stuck calls. A timeout at the median would fail half the calls; one at 30 seconds gives no protection.
+- **Cancel, don't just stop waiting.** A timeout that only rejects a promise leaves the socket open and the server working. Abort the underlying request (an `AbortSignal` in Node's `fetch`, a cancelled context in gRPC) so the resources are actually released.
 - **Fit within the caller's budget.** If your caller gives you 1 second, waiting 2 seconds on a dependency is pointless: the caller has already given up, and the work you do afterwards is wasted.
 
 ### Deadline propagation
@@ -80,9 +79,9 @@ A retry is the right response to a **transient** failure: a dropped connection, 
 
 | Retry | Don't retry |
 |---|---|
-| Connection refused or reset before the request was sent | 400, 401, 403, 404, 422: the same request will fail again |
+| The request provably never reached the application: connection refused or failed to connect, or an HTTP/2 stream the server refused unprocessed (`REFUSED_STREAM`, or above a `GOAWAY`'s last stream ID). Safe for any request | 400, 401, 403, 404, 422: the same request will fail again |
 | 503 Service Unavailable, 429 Too Many Requests (after `Retry-After`) | Non-idempotent operations without an idempotency key (7.6) |
-| 502, 504, timeouts, if the operation is idempotent | When the deadline has (almost) expired |
+| 502, 504, timeouts, and connection resets after the request was sent, only if the operation is idempotent: the server may have done the work | When the deadline has (almost) expired |
 | gRPC `UNAVAILABLE`, `RESOURCE_EXHAUSTED` (with backoff) | When the circuit breaker is open |
 
 A timeout on a non-idempotent call is the dangerous case: the work may have happened. Retry it only with an idempotency key.
@@ -98,7 +97,7 @@ type RetryOptions = {
 };
 
 async function callWithRetry<T>(
-  fn: (timeoutMs: number) => Promise<T>,
+  fn: (signal: AbortSignal) => Promise<T>,
   isRetryable: (err: unknown) => boolean,
   budget: RetryBudget,
   opts: RetryOptions,
@@ -108,11 +107,12 @@ async function callWithRetry<T>(
     if (remaining <= 0) throw new DeadlineExceeded();
     try {
       if (attempt === 1) budget.recordRequest(); // count logical requests, not attempts
-      return await fn(remaining); // each attempt's timeout is bounded by the remaining deadline
+      // Each attempt is bounded by the remaining deadline, and the abort cancels the request itself.
+      return await fn(AbortSignal.timeout(remaining));
     } catch (err) {
       if (attempt >= opts.maxAttempts || !isRetryable(err) || !budget.canRetry()) throw err;
-      // Full jitter: random wait in [0, min(cap, base * 2^attempt)].
-      const ceiling = Math.min(opts.capMs, opts.baseMs * 2 ** attempt);
+      // Full jitter: random wait in [0, min(cap, base * 2^(attempt-1))], so 0-100, 0-200, 0-400 ms...
+      const ceiling = Math.min(opts.capMs, opts.baseMs * 2 ** (attempt - 1));
       const delay = Math.random() * ceiling;
       if (Date.now() + delay >= opts.deadline) throw err; // no time left to retry
       budget.recordRetry();
@@ -165,8 +165,10 @@ class CircuitBreaker {
   private outcomes: boolean[] = []; // recent results, true = failure
   private openedAt = 0;
   private trialsInFlight = 0;
+  private generation = 0; // bumped on every trip and reset, so stale results are ignored
 
   constructor(
+    private readonly isFailure: (err: unknown) => boolean, // timeouts, 5xx, connection errors; not 4xx
     private readonly failureRate = 0.5,   // open at 50% failures...
     private readonly minCalls = 20,       // ...but only with at least 20 calls in the window
     private readonly windowSize = 100,
@@ -179,26 +181,34 @@ class CircuitBreaker {
       if (Date.now() - this.openedAt < this.coolDownMs) return fallback();
       this.state = "half-open";
     }
-    if (this.state === "half-open") {
+    // Decided when the call starts: a call begun while closed that ends during half-open isn't a trial.
+    const isTrial = this.state === "half-open";
+    if (isTrial) {
       if (this.trialsInFlight >= this.maxTrials) return fallback();
       this.trialsInFlight++;
     }
+    const generation = this.generation;
     try {
       const result = await fn();
-      this.record(false);
+      this.record(false, isTrial, generation);
       return result;
     } catch (err) {
-      this.record(true);
+      if (!this.isFailure(err)) {
+        this.record(false, isTrial, generation); // the dependency answered: a 4xx is the caller's problem
+        throw err;                               // and the caller should see it, not a fallback
+      }
+      this.record(true, isTrial, generation);
       return fallback();
     } finally {
-      if (this.state === "half-open") this.trialsInFlight--;
+      if (isTrial && generation === this.generation) this.trialsInFlight--;
     }
   }
 
-  private record(failed: boolean) {
-    if (this.state === "half-open") {
+  private record(failed: boolean, isTrial: boolean, generation: number) {
+    if (generation !== this.generation) return; // started before the last trip or reset: stale
+    if (isTrial) {
       if (failed) this.trip();
-      else this.reset();
+      else this.reset(); // here one successful trial closes it; some libraries require several
       return;
     }
     this.outcomes.push(failed);
@@ -207,14 +217,15 @@ class CircuitBreaker {
     if (this.outcomes.length >= this.minCalls && failures / this.outcomes.length >= this.failureRate) this.trip();
   }
 
-  private trip() { this.state = "open"; this.openedAt = Date.now(); this.trialsInFlight = 0; }
-  private reset() { this.state = "closed"; this.outcomes = []; this.trialsInFlight = 0; }
+  private trip() { this.state = "open"; this.openedAt = Date.now(); this.trialsInFlight = 0; this.generation++; }
+  private reset() { this.state = "closed"; this.outcomes = []; this.trialsInFlight = 0; this.generation++; }
 }
 ```
 
 Details that matter:
 
-- **Count the right failures.** Timeouts, 5xx and connection errors indicate the dependency is unhealthy; 4xx errors usually mean the caller sent a bad request and shouldn't trip the breaker.
+- **Count the right failures.** Timeouts, 5xx and connection errors indicate the dependency is unhealthy; 4xx errors usually mean the caller sent a bad request, so they shouldn't trip the breaker or be replaced by a fallback (the `isFailure` predicate above).
+- **Ignore stale results.** A slow call that started before the breaker tripped can fail after it, and must not re-trip it or count as a trial; the generation counter handles that.
 - **Require a minimum number of calls,** or two failures out of three calls at 3 a.m. open the circuit.
 - **Scope breakers sensibly:** per dependency, and per instance or per endpoint if one bad instance or one slow endpoint shouldn't block the rest.
 - **Load balancers and meshes do a per-instance version** called outlier detection: eject an instance that returns errors, keep using the healthy ones (8.5).
@@ -337,19 +348,19 @@ Each pattern breaks a link:
 
 Answer: Every remote call has a connect timeout and a request timeout. The request timeout is set a little above the dependency's measured p99 or p99.9, so it cuts off only stuck calls. And it must fit within the caller's budget: the entry point sets a deadline for the whole request and passes the remaining time down with each call (gRPC deadlines, or a header for HTTP). Each service bounds its outgoing timeouts by the remaining budget, and skips work it can't finish in time. That way no service keeps working on a request whose caller has already given up.
 
-The trap: no timeout, or one longer than the caller's, so slow calls pile up and work continues after nobody is waiting.
+The trap: "use the library default" or a generous 30 seconds everywhere: no timeout, or one longer than the caller's, so slow calls pile up and work continues after nobody is waiting.
 
 **Q (High): How should a client retry failed calls?**
 
 Answer: Only for transient failures (connection errors, 503, 429 after `Retry-After`, timeouts on idempotent calls), and only for idempotent operations or those carrying an idempotency key. Use a small number of attempts (2–3), exponential backoff with full jitter, and never past the propagated deadline. Retry at one layer of the call chain only, and cap retries across all requests with a budget, say 10% of traffic, so a real outage doesn't triple the load on a failing service.
 
-The trap: retries without jitter, which arrive in synchronized waves, or retries at every layer.
+The trap: "retry three times, one second apart": retries without jitter, so clients that failed together retry together in synchronized waves.
 
 **Q (High): Three layers of services each retry 3 times. What's the problem?**
 
 Answer: Retries multiply: each attempt at the top layer causes 3 at the next, each of which causes 3 more, so one user request can cause 27 calls to the bottom service, and timeouts stack, so the user waits far longer than any single timeout. This happens exactly when the bottom service is failing, often from overload, so the retries make it worse and can keep it down after the original cause has gone. The fix is to retry at a single layer, have the others fail fast (and signal "don't retry" upstream), and add retry budgets.
 
-The trap: retries at every layer (three layers of three attempts is 27 calls).
+The trap: "each layer retrying makes each layer more robust": retries at every layer, where three layers of three attempts is 27 calls.
 
 **Q (High): Explain the circuit breaker pattern.**
 
@@ -396,8 +407,7 @@ The trap: making no decision, so the behavior during an outage is whatever the e
 ## Self-Assessment
 
 - [ ] Set timeouts from latency percentiles and propagate deadlines through a call chain.
-- [ ] Write a retry policy with exponential backoff, full jitter, a deadline and a budget.
-- [ ] Explain why retries must happen at one layer, with the 27-call arithmetic.
+- [ ] Write a retry policy with exponential backoff, full jitter, a deadline and a budget, and explain why it runs at one layer (the 27-call arithmetic).
 - [ ] Implement a circuit breaker with closed, open and half-open states.
 - [ ] Apply bulkheads per dependency, per workload and per tenant.
 - [ ] Design fallbacks for optional dependencies and decide fail open vs fail closed.

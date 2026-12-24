@@ -67,6 +67,8 @@ Attempt this in 45 minutes before reading on: design a ticketing system like Tic
 
 **Throughput of the sale.** If each admitted user takes about 3 minutes to pick seats and pay, buying an average of 3 seats, then 60,000 seats need 20,000 successful buyers. Admitting about 2,000 users a minute (with some leaving without buying) sells out in roughly 15–20 minutes. The waiting room's admission rate is set from this, and stops once inventory is gone.
 
+**The waiting room's own load.** 10 million people checking their position every 15–30 seconds is **330,000–670,000 status requests a second**, the largest request rate of the whole sale and far more than booking ever sees. So the waiting room is sized for that, and its status call must not need a per-user lookup: each queue token carries the holder's sequence number (signed), the waiting room publishes one number per event, "admitted up to N", to the edge every second, and the edge computes position (`my_seq − N`) and estimated wait (position ÷ admission rate) by itself. The origin only issues 10 million queue tokens once and about 2,000 access tokens a minute.
+
 **Storage.** 500,000 events a year × an average of 10,000 seats = 5 billion seat rows a year; about 100 bytes each ≈ 500 GB a year. Orders and tickets: tens of GB. Small.
 
 ## Storage Schema
@@ -94,11 +96,11 @@ CREATE INDEX seats_expired_holds ON seats (event_id, held_until) WHERE status = 
 
 **General-admission inventory** (per event, per tier): `(event_id, tier, capacity, sold, held)`, updated with atomic conditional increments.
 
-**Holds**: `hold_id`, `event_id`, `user_id`, `seat_ids`, `created_at`, `expires_at`, `status` (`active`, `confirmed`, `expired`, `released`), `idempotency_key`.
+**Holds**: `hold_id`, `event_id`, `user_id`, `seat_ids`, `created_at`, `expires_at`, `status` (`active`, `confirmed`, `expired`, `released`), `idempotency_key`, with `UNIQUE (user_id, idempotency_key)`.
 
 **Orders and tickets**: `orders(order_id, user_id, event_id, hold_id UNIQUE, total, payment_id, status)` and `tickets(ticket_id, order_id, event_id, seat_id)` with a **unique constraint on `(event_id, seat_id)`**. Even if every other check had a bug, the database won't let two tickets exist for one seat.
 
-**Queue state** (Redis or a purpose-built queue service, per event): a sorted set of queue tokens by position, an admission counter, and the current admission rate.
+**Queue state** (Redis or a purpose-built queue service, per event): a sequence counter for issuing positions, the "admitted up to" number, the current admission rate, and a record of issued tokens for abuse checks. Tokens are signed, so checking one needs no lookup.
 
 ## High-Level Design
 
@@ -134,7 +136,7 @@ GET  /v1/events/{id}/availability                        (snapshot: per section 
 
 POST /v1/events/{id}/queue                               (join the waiting room)
   200: { "queue_token": "qt_...signed", "position": 184233, "estimated_wait_s": 1500 }
-GET  /v1/queue/status        headers: Queue-Token: qt_...
+GET  /v1/queue/status        headers: Queue-Token: qt_...     (answered at the edge: token seq − "admitted up to")
   200: { "position": 2210, "estimated_wait_s": 70, "admitted": false }
   200: { "admitted": true, "access_token": "at_...signed(event, user, exp=10min)" }
 
@@ -186,12 +188,13 @@ UPDATE seats
 If the number of rows updated equals the number of requested seats, the hold succeeded. Otherwise, some seat was taken, and the whole hold must be undone, which is why it runs in a transaction:
 
 ```typescript
-export async function placeHold(userId: string, eventId: string, seatIds: string[], idemKey: string): Promise<Hold> {
+export async function placeHold(
+  userId: string, eventId: string, seatIds: string[], idemKey: string, holdId = newId("h"),
+): Promise<Hold> {
   const existing = await holds.findByIdempotencyKey(userId, idemKey);
   if (existing) return existing;                                // retried request: same answer
 
   const sorted = [...seatIds].sort();                            // consistent order avoids deadlocks
-  const holdId = newId("h");
 
   return db.transaction(eventShard(eventId), async (tx) => {
     const updated = await tx.query<{ seat_id: string }>(
@@ -209,6 +212,10 @@ export async function placeHold(userId: string, eventId: string, seatIds: string
     const hold = { holdId, eventId, userId, seatIds: sorted, expiresAt: addMinutes(new Date(), 10) };
     await tx.insert("holds", { ...hold, status: "active", idempotencyKey: idemKey });
     return hold;
+  }).catch(async (err) => {
+    // A concurrent retry with the same key committed first: return its hold, not a 409.
+    if (isUniqueViolation(err, "holds_user_idem_key")) return holds.findByIdempotencyKey(userId, idemKey);
+    throw err;
   });
 }
 ```
@@ -216,7 +223,8 @@ export async function placeHold(userId: string, eventId: string, seatIds: string
 - **All or nothing:** a buyer who wants two seats together doesn't want one of them. If any seat fails, the transaction rolls back and the others are untouched.
 - **Consistent lock order:** sorting seat IDs means two transactions wanting overlapping seats lock them in the same order, avoiding deadlocks (6.6).
 - **Expired holds are available** directly in the condition, so a seat becomes buyable the instant its hold expires, without waiting for any cleanup job.
-- **Per-user limits** (at most 6 tickets per event) are checked in the same transaction against the user's active holds and orders.
+- **Per-user limits** (at most 6 tickets per event) are checked in the same transaction against the user's active holds and orders, after locking that user's row for the event (`SELECT ... FOR UPDATE` on a `user_event_limits` row), so two simultaneous holds by one user can't both pass the check.
+- **Concurrent retries:** the fast-path lookup can miss a retry that's still in flight; the unique `(user_id, idempotency_key)` constraint makes the second insert fail, and it returns the first hold.
 
 **Confirming** after payment:
 
@@ -234,7 +242,7 @@ UPDATE ga_inventory SET held = held + $qty
  WHERE event_id = $e AND tier = $t AND sold + held + $qty <= capacity;
 ```
 
-with holds that give their quantity back on expiry.
+A counter can't expire lazily the way seat rows do: `held` only goes down when something decrements it. So for general admission the sweeper runs every few seconds and, in one transaction per expired hold, moves the hold from `active` to `expired` (conditionally) and decrements `held` only if that status change happened, so each hold's quantity comes back exactly once. Sweeper lag leaves tickets briefly unsellable, never oversold.
 
 ### Why not lock seats in app server memory
 
@@ -301,8 +309,8 @@ How it works:
 1. **Before the on-sale,** the event is flagged `queue_enabled`. The event page's buy button, and every booking API for that event, require an access token.
 2. **Arrival:** visitors get a static waiting-room page from the CDN, so the arrival spike hits the edge, which is built for it, not the origin.
 3. **Joining:** the client asks the waiting room service for a queue token, after bot checks (CAPTCHA, device and account signals, verified-fan registration). The token is signed and records the user, the event and the position.
-4. **Ordering and fairness:** users who arrive *before* the on-sale time are given **random** positions among themselves (so a script that connects at 9:59:59.999 has no advantage over a person who arrived at 9:58); users who arrive after are placed in arrival order.
-5. **Waiting:** the client checks its status every 15–30 seconds (a cheap call, cacheable per token), or gets updates over SSE, and sees its position and estimated wait.
+4. **Ordering and fairness:** users who arrive *before* the on-sale time are given **random** positions among themselves (their tokens get sequence numbers when the queue opens) (so a script that connects at 9:59:59.999 has no advantage over a person who arrived at 9:58); users who arrive after are placed in arrival order.
+5. **Waiting:** the client checks its status every 15–30 seconds, and the edge answers from the signed token's sequence number and the published "admitted up to" number, with no call to the origin. At 330,000–670,000 checks a second, that's the only way this call stays cheap.
 6. **Admission:** the waiting room admits users in order at a controlled rate, sized so that admitted users can complete checkout without overloading booking: roughly (sustainable checkouts per minute ÷ expected conversion), adjusted live from booking latency and error rates (backpressure, 8.7).
 7. **Access token:** an admitted user gets a signed token valid for about 10 minutes for this event. The gateway verifies the signature, event and expiry locally on every booking call, and rejects requests without one, before they reach booking.
 8. **Sold out:** when inventory (seats available plus active holds that may expire) reaches zero, the waiting room stops admitting and tells everyone still waiting immediately, rather than letting them wait for nothing. If holds expire and seats come back, admission resumes for a few more users.
@@ -311,12 +319,38 @@ How it works:
 
 **Bots and scalpers** are the waiting room's other job: per-account and per-payment-method ticket limits, verified accounts or pre-registration lotteries for the biggest events, CAPTCHA at queue entry, rate limits per IP and device (5.13), and detection of many accounts behind one payment card or device. Access tokens are bound to the account, so they can't be shared.
 
-### An in-memory gate for extreme contention
+### Extreme contention (if asked)
 
-Even with a waiting room, the best seats are contested. Two refinements can help at very high demand:
+Even with a waiting room, the best seats are contested.
 
-- **A fast gate in Redis:** per-seat keys set with `SET seat:{event}:{seat} {hold} NX EX 600` reject most losing requests in a fraction of a millisecond, before they reach the database. Winners then do the conditional database update, which remains the source of truth (and catches anything the gate gets wrong). If Redis fails, the gate is bypassed and the database still enforces correctness, just with more load. For general admission, an atomic decrement-if-positive counter in Redis gates quantity the same way.
-- **Best-available allocation by a single writer:** instead of everyone clicking specific seats, users ask for "2 tickets in section 112", and one allocator per event (or per section) processes requests in order from a partitioned queue, choosing seats itself (10.5). There's no contention on individual rows because only one process writes them. That's how very large on-sales often work: picking specific seats is a feature for less contended events.
+**A fast gate in Redis** can reject most losing requests before they reach the database, the technique 11.17 (flash sale) builds its whole design on. For seats, the one rule specific to this page is cleanup: the gate must be all-or-nothing across a multi-seat request and undone whenever the database says no, or good seats stay blocked at the gate after the database has released them.
+
+```typescript
+// All-or-nothing: claim every seat key or none. Keys share a hash tag, so they sit on one node.
+const GATE = `
+  for _, k in ipairs(KEYS) do if redis.call('EXISTS', k) == 1 then return 0 end end
+  for _, k in ipairs(KEYS) do redis.call('SET', k, ARGV[1], 'PX', ARGV[2]) end
+  return 1`;
+// Delete only the keys this hold still owns.
+const UNGATE = `
+  for _, k in ipairs(KEYS) do if redis.call('GET', k) == ARGV[1] then redis.call('DEL', k) end end`;
+
+export async function holdWithGate(userId: string, eventId: string, seatIds: string[], idemKey: string) {
+  const keys = seatIds.map((s) => `seat:{${eventId}}:${s}`);
+  const holdId = newId("h");
+  if (!(await redis.eval(GATE, keys, [holdId, String(HOLD_MS)]))) throw new ConflictError("seats_unavailable");
+  try {
+    return await placeHold(userId, eventId, seatIds, idemKey, holdId);   // the database still decides
+  } catch (err) {
+    await redis.eval(UNGATE, keys, [holdId]);                             // rollback: free the gate too
+    throw err;
+  }
+}
+```
+
+Releasing, confirming or sweeping a hold runs `UNGATE` as well. The key's TTL equals the hold's expiry, so a key that cleanup misses blocks a seat for at most one hold period and can never sell it: the database remains the source of truth, and if Redis fails the gate is bypassed. For general admission, see 11.17's split counters.
+
+**Best-available allocation by a single writer:** instead of everyone clicking specific seats, users ask for "2 tickets in section 112", and one allocator per event (or per section) processes requests in order from a partitioned queue, choosing seats itself (10.5). There's no contention on individual rows because only one process writes them. That's how very large on-sales often work: picking specific seats is a feature for less contended events.
 
 ### Caching event browsing
 
@@ -337,6 +371,7 @@ Outside on-sales, the system is a read-heavy catalog:
 | Sweeper falls behind | Expired holds shown as held | Lazy expiry in every availability condition; seats are buyable regardless |
 | Payment provider slow | Holds near expiry | Hold extended on payment submission; authorize before confirming; void on failure |
 | Redis gate lost | More traffic to the database | Database still enforces correctness; admission rate drops while it's down |
+| Waiting-room status polling | 330,000–670,000 requests/s | Status computed at the edge from signed tokens and one published number; no per-user lookup |
 | Bots | Tickets taken by scalpers | Pre-registration, CAPTCHA, per-account limits, device and payment signals, random ordering for early arrivals |
 | Duplicate requests | Two holds or charges | Idempotency keys on holds and orders; unique `hold_id` on orders; unique `(event_id, seat_id)` on tickets |
 
@@ -372,6 +407,7 @@ Outside on-sales, the system is a read-heavy catalog:
 - **Live seat-map reads** from the seats table for every viewer.
 - **Charging before confirming the hold,** then needing refunds when it expired.
 - **First-come-first-served on early arrivals,** rewarding bots that connect a millisecond before the sale.
+- **A waiting-room status call that hits the origin,** so the queue meant to protect the system becomes its biggest load.
 
 ## Interview Questions
 
@@ -379,19 +415,19 @@ Outside on-sales, the system is a read-heavy catalog:
 
 Answer: The database decides atomically. A hold is one conditional update: set the seat to held with my hold ID and an expiry, where the seat is available or its hold has expired. Only one transaction can match a given row. Multi-seat holds run in a transaction and require every row to update, or they roll back. Confirming requires the same hold ID and an unexpired hold. Tickets have a unique constraint on event and seat, so even a bug further up can't produce two tickets for one seat.
 
-The trap: Check-then-act in application code, or locking seats in app server memory.
+The trap: "Read the seat; if it's available, update it": check-then-act in application code, where two requests both read `available`.
 
 **Q (High): A user holds two seats and closes the browser. What happens to the seats?**
 
 Answer: The hold has `held_until` 10 minutes ahead. Every availability check treats a held seat with an expired `held_until` as available, so the seats become buyable the instant the hold expires, with no job required. A sweeper later resets their status for tidiness and marks the hold expired, using an index on expired holds and conditional updates so it can't release a hold that was just confirmed. The user can also release a hold early, which frees the seats immediately.
 
-The trap: Holds that never expire, or expiry that depends entirely on a cleanup job running on time.
+The trap: "A cron job releases abandoned holds every hour": expiry that depends entirely on a cleanup job, or holds that never expire, so front-row seats sit unsold at a sold-out show.
 
 **Q (High): 10 million people show up at 10 a.m. for 60,000 seats. What happens?**
 
 Answer: They don't reach booking all at once. The event is queue-enabled: visitors get a static waiting-room page from the CDN, pass bot checks and receive signed queue tokens, with early arrivals randomized and later ones in arrival order. A waiting room service admits users at a rate the booking path can sustain, adjusted live from its latency and remaining inventory, and gives each a short-lived access token. The gateway rejects booking calls without one. When inventory runs out, everyone still waiting is told immediately.
 
-The trap: Letting the on-sale spike hit the booking database directly and relying on autoscaling.
+The trap: "Autoscale the booking service and add read replicas": letting the on-sale spike hit the booking database directly, where more servers mean more contention on the same rows.
 
 **Q (High): The user's hold expires while their card is being charged. What happens?**
 
@@ -403,7 +439,7 @@ The trap: Capturing payment first and confirming later, so an expired hold means
 
 Answer: Because there are many booking servers, and a hold in one server's memory is invisible to the others, which will happily hold the same seat. A restart or crash wipes the holds, so users lose seats mid-checkout or seats get double-sold after recovery. Expiry would depend on that one process's timers, and nothing else, like the seat map or support tools, can see the state. Holds need shared, durable state. A shared Redis gate can speed things up, but the database stays authoritative.
 
-The trap: Locking seats in app server memory.
+The trap: "A `ConcurrentHashMap` of held seats with a mutex per seat is fastest": locking seats in app server memory, which other servers can't see and a restart wipes.
 
 **Q (Medium): How do you show the seat map to millions of people without hammering the seats table?**
 
@@ -425,9 +461,9 @@ The trap: Holding the two available seats anyway, leaving the user with a partia
 
 **Q (Medium): When would you use Redis instead of only the database for holds?**
 
-Answer: At extreme contention, as a fast gate in front of the database: `SET seat_key hold_id NX EX 600` rejects most losing requests in microseconds, and the auto-expiry matches the hold. Winners still do the database conditional update, which remains the source of truth and catches anything the gate gets wrong. If Redis fails, the system falls back to the database alone with a lower admission rate. For general admission, an atomic decrement-if-positive counter in Redis gates quantity the same way.
+Answer: At extreme contention, as a fast gate in front of the database: one Lua script claims every requested seat key or none, with a TTL equal to the hold's expiry, and rejects most losing requests in microseconds. Winners still do the database conditional update, which remains the source of truth. If the database rejects the hold, or the hold is later released, confirmed or swept, the gate keys owned by that hold are deleted, so seats aren't blocked at the gate after the database freed them. If Redis fails, the system falls back to the database alone with a lower admission rate.
 
-The trap: Making Redis the only record of holds, so a Redis failure or eviction loses them.
+The trap: "`SET NX` on each seat and we're done": making Redis the only record of holds, so a failure or eviction loses them, or never deleting gate keys when the database rolls back, so free seats look taken for 10 minutes.
 
 **Q (Low): How would best-available allocation reduce contention?**
 
@@ -437,7 +473,7 @@ The trap: Assuming more database replicas or app servers will solve contention o
 
 **Q (Low): How do you sell general admission tickets without overselling?**
 
-Answer: Keep an inventory row per event and tier with capacity, sold and held counts, and hold with one atomic conditional update: increase `held` by the quantity only if `sold + held + quantity <= capacity`. Expired holds give their quantity back, lazily in the condition or through the sweeper. Confirming moves the quantity from held to sold. Under extreme demand, a Redis decrement-if-positive gate in front of it filters losers quickly.
+Answer: Keep an inventory row per event and tier with capacity, sold and held counts, and hold with one atomic conditional update: increase `held` by the quantity only if `sold + held + quantity <= capacity`. A counter can't expire lazily, so the sweeper returns expired holds' quantities every few seconds, in one transaction per hold with a conditional status change, so each comes back exactly once. Confirming moves the quantity from held to sold. Under extreme demand, split counters in Redis (11.17) filter losers first.
 
 The trap: Reading the remaining count, checking it in code and then writing, which oversells under concurrency.
 

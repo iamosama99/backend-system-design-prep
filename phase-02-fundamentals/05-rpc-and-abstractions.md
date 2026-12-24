@@ -15,7 +15,7 @@ RPC (remote procedure call) is a pattern for calling code running on another mac
 
 ## Why Does It Exist?
 
-Abstractions exist so people can build on top of something without understanding every layer beneath it — nobody writing an app server reimplements TCP. RPC specifically exists so that calling remote functionality doesn't require hand-writing serialization and network code at every call site. The risk, and the reason this topic is a trap-magnet, is that a good abstraction can make a remote call *look* exactly like a local one while being nothing like one underneath — and the differences are exactly the ones that break systems when ignored.
+Abstractions exist so people can build on top of something without understanding every layer beneath it — nobody writing an app server reimplements TCP. Distributed systems lean on a few of them constantly: RPC hides the network behind a function call, a consistency model (2.8) hides replication behind a promise about what reads return, and a failure model (2.9) narrows "anything can go wrong" to a list you can design for. Each one is useful exactly as far as it holds, and every abstraction leaks somewhere; knowing where it leaks is most of the skill. RPC specifically exists so that calling remote functionality doesn't require hand-writing serialization and network code at every call site. The risk, and the reason this topic is a trap-magnet, is that a good abstraction can make a remote call *look* exactly like a local one while being nothing like one underneath — and the differences are exactly the ones that break systems when ignored.
 
 **Check yourself:** Name two things that can happen to a remote call that can never happen to a plain local function call.
 
@@ -54,6 +54,18 @@ A local function call cannot fail from the call itself — if the program is run
 - **Partial failure**: the request might never arrive, might arrive but the response never comes back, or the server might crash mid-processing — and from the caller's side, a timeout looks *identical* whether the remote side did nothing or did everything and just failed to reply. This is the single hardest difference to internalize: you cannot always tell whether a timed-out operation succeeded.
 - **No shared memory or process**: arguments and results must be serialized, which has a cost and can lose fidelity (not every local type maps cleanly to a wire format).
 
+### Call semantics: how many times did it run?
+
+Because a lost reply looks like a lost request, every RPC framework has to pick what happens on failure, and the choice decides how many times the remote function may run:
+
+| Semantics | How it's done | What can go wrong |
+|---|---|---|
+| At-most-once | Send once, never retry | The call may not run at all |
+| At-least-once | Retry until a reply arrives | The call may run more than once |
+| "Exactly-once" | Not possible as delivery. Achieved as effect: at-least-once retries plus an idempotent handler or an idempotency key the server deduplicates on | Only as safe as the deduplication |
+
+Most real systems choose at-least-once and make handlers idempotent, which is called effectively-once (7.6).
+
 ### The fallacies of distributed computing
 
 A list (originally from Peter Deutsch and others at Sun) of assumptions that feel natural from local-call thinking but are false once a call crosses a network:
@@ -71,7 +83,11 @@ Every one of these, taken as true, leads to a design that breaks under real cond
 
 ### Sync vs async calls
 
-A **synchronous** RPC blocks the caller until a response arrives (or it times out) — simple to reason about, but the caller is stuck waiting, and a slow callee directly slows the caller. An **asynchronous** call returns immediately (a future/promise, or firing a message onto a queue — 5.11) and the caller continues, handling the result later or not needing one at all. Async decouples the caller's latency from the callee's, at the cost of more complex error handling and the loss of a simple call-and-get-answer mental model.
+"Async" means two different things, and they give different guarantees:
+
+- A **synchronous** RPC blocks the caller until a response arrives (or it times out) — simple to reason about, but the caller is stuck waiting, and a slow callee directly slows the caller.
+- A **non-blocking** call (a future or promise, `await` in TypeScript) frees the caller's thread while it waits, so it can start other calls in parallel. But the caller still needs the answer: if the callee is down or slow, the caller's request still fails or is slow. This changes resource use, not the dependency.
+- A **message on a queue** (5.11) is the only kind that removes the dependency. The caller records the work and returns; the callee processes it whenever it can, even if it was down when the message was sent. The costs are no immediate answer, harder error handling, and messages that may be delivered more than once.
 
 **Check yourself:** Why can a caller not always tell, after a timeout, whether the remote side actually performed the operation?
 
@@ -83,6 +99,7 @@ RPC's convenience (looking like a local call) is also its danger: the more it lo
 
 - Treating a remote call like a local function call: no timeout, no handling for "it might have partially succeeded," retries issued as if failure means nothing happened.
 - Retrying a non-idempotent call blindly on timeout — if the first attempt actually succeeded server-side (e.g. created a record) before the response was lost, a blind retry duplicates the effect. Idempotency keys or idempotent operation design are the fix, not avoiding retries altogether.
+- Retrying immediately, at every layer, with no limit. If three layers each try three times, one user request becomes 27 calls to a struggling dependency. Retries need exponential backoff with jitter, a small attempt limit, one retrying layer, and a retry budget (8.6).
 - Calls with no timeout at all — an RPC without a timeout can block its caller indefinitely if the remote side hangs, cascading a single slow dependency into an outage upstream.
 
 **Check yourself:** A payment service call times out. Is it safe to just retry it? What has to be true first?
@@ -93,7 +110,7 @@ RPC's convenience (looking like a local call) is also its danger: the more it lo
 
 Answer: A local call either runs (the function executes) or the whole process has crashed — there's no in-between. A remote call can fail in ways with no local equivalent: the request can be lost before arriving, the response can be lost after the server successfully processed it, or the server can crash mid-operation — and from the caller's point of view, a timeout looks the same in all of these cases. The caller genuinely cannot tell whether the operation happened. Latency is also orders of magnitude higher and variable, and the network itself can partition, which a local call stack never has to consider.
 
-The trap: treating a timeout as proof of failure and retrying without considering that the original call may have already succeeded.
+The trap: assuming that because the stub looks local, it can be called like a local function, in a loop. Fetching 100 users one call at a time at 5 ms each is half a second; a remote interface needs batch calls (`getUsers(ids)`) where a local one wouldn't.
 
 **Q (High): A service calls a payment provider with no timeout set. The provider starts hanging instead of failing. What happens to your service?**
 
@@ -121,7 +138,7 @@ The trap: letting the stub's local-function look hide the network. The generated
 
 **Q (Low): When would you choose an asynchronous call over a synchronous one?**
 
-Answer: When the caller doesn't need the result immediately, or shouldn't be blocked waiting on a slower dependency — firing a "send welcome email" call asynchronously means a slow email provider doesn't slow down user signup. Async decouples the caller's latency and availability from the callee's, usually by handing the call to a queue (5.11) rather than waiting on a direct response, at the cost of more complex failure handling (no immediate answer to check).
+Answer: When the caller doesn't need the result to finish its own work — "send welcome email" after signup is the classic case. Putting that work on a queue (5.11) means a slow or down email provider doesn't slow or fail signup; the message waits until the email service can take it. A promise-based call does not give you this: it frees the thread, but signup would still wait for, and fail with, the email call. The cost of the queue is no immediate answer to check, so failures have to be handled later (retries from the queue, a dead-letter queue, an alert).
 
 The trap: making everything async "for decoupling" even when the caller genuinely needs the result before it can proceed — that just adds complexity without removing a real dependency.
 
@@ -130,6 +147,8 @@ The trap: making everything async "for decoupling" even when the caller genuinel
 - [ ] I can state, precisely, why a timeout doesn't tell you whether a remote operation happened.
 - [ ] I can name at least four fallacies of distributed computing and a design mistake each causes.
 - [ ] I can explain when a retry is safe and when it isn't.
+- [ ] I can compare at-most-once, at-least-once and effectively-once call semantics.
+- [ ] I can say why a promise-based call and a queued message are different kinds of "async".
 
 ## Links
 

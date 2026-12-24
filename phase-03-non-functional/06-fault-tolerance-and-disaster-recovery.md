@@ -6,10 +6,8 @@
 |---|---|
 | RPO | Recovery Point Objective — how much data (by time) you can afford to lose |
 | RTO | Recovery Time Objective — how long you can afford to be down |
-| Backup and restore | Cheapest DR tier; slowest recovery |
-| Pilot light | Minimal standby infra, scaled up on disaster |
-| Warm standby | Smaller running copy, scaled up on failover |
-| Active-active | Full redundant capacity already running elsewhere |
+| DR tiers | Backup and restore → pilot light → warm standby → active-active: each costs more to run and recovers faster with less data loss |
+| Point-in-time recovery | Snapshot plus continuous log archive, so you can restore to just before a bad change |
 
 ## What Is This?
 
@@ -29,13 +27,18 @@ Each scope requires redundancy to actually span it:
 
 ```mermaid
 graph TB
-  S[Server failure] -->|protected by| R1[Redundant servers]
-  Rk[Rack failure] -->|protected by| R2[Redundant racks]
-  Z[Zone failure] -->|protected by| R3[Redundant zones]
-  Rg[Region failure] -->|protected by| R4[Redundant regions]
+  subgraph RG["Region: survives only with a second region"]
+    subgraph ZN["Zone: survives only with replicas in other zones"]
+      subgraph RK["Rack: survives only with replicas in other racks"]
+        SV["Server: survives with a second server"]
+      end
+    end
+  end
 ```
 
 Redundant servers in the same rack survive a single server dying, but not a rack-level power or network failure. Redundant racks in the same zone survive that, but not a zone-wide outage (a whole data center losing power, cooling, or connectivity). Redundant zones in the same region survive that, but not a region-wide event (a natural disaster, a region-wide cloud provider outage, a regional network partition). Only multi-region redundancy survives a region going down entirely — and multi-region is the most expensive and operationally complex tier, which is why most systems pick a scope based on what failure probability and cost they're actually willing to accept, not by maximizing redundancy everywhere.
+
+Spreading across scopes is how you make 3.2's independence assumption true. Replicas in different zones fail independently of a zone's power; they do not fail independently of a bad deploy, a config push or a bug that all of them run. Those correlated causes are controlled differently: roll changes out one zone or one cell at a time, so a bad change has a small blast radius before it reaches the rest.
 
 ### RPO and RTO
 
@@ -52,18 +55,18 @@ A backup is a snapshot; **point-in-time recovery (PITR)** extends this by keepin
 
 From cheapest/slowest to most expensive/fastest:
 
-| Tier | What it is | Typical RTO |
-|---|---|---|
-| Backup and restore | Data is backed up; recovery means provisioning new infrastructure and restoring from backup | Hours to days |
-| Pilot light | A minimal version of core infrastructure (e.g. just the database, kept in sync) runs in the DR site; everything else is provisioned and scaled up only when needed | Tens of minutes to hours |
-| Warm standby | A smaller-scale but fully functional copy runs continuously in the DR site; failover means scaling it up to full capacity | Minutes |
-| Active-active (hot standby) | Full-capacity redundant infrastructure is already running and serving traffic (or ready to instantly) in another site | Seconds to low minutes |
+| Tier | What it is | Typical RTO | Typical RPO |
+|---|---|---|---|
+| Backup and restore | Data is backed up; recovery means provisioning new infrastructure and restoring from backup | Hours to days | Time since the last backup, or minutes with log shipping (PITR) |
+| Pilot light | A minimal version of core infrastructure (e.g. just the database, kept in sync) runs in the DR site; everything else is provisioned and scaled up only when needed | Tens of minutes to hours | Seconds to minutes (replication lag) |
+| Warm standby | A smaller-scale but fully functional copy runs continuously in the DR site; failover means scaling it up to full capacity | Minutes | Seconds to minutes (replication lag) |
+| Active-active (multi-site) | Full-capacity infrastructure is already running and serving traffic in another site | Seconds to low minutes | Near zero, but not zero if cross-region replication is asynchronous |
 
-Each tier up costs more to run continuously, in exchange for a tighter achievable RTO. Choosing a tier means matching it to the RTO the business actually needs, rather than defaulting to the cheapest or most expensive option without that comparison.
+Each tier up costs more to run continuously, in exchange for a tighter achievable RTO. RPO is set mostly by how data reaches the other site, not by the tier: asynchronous cross-region replication loses whatever hadn't arrived when the primary region failed, even in active-active. Getting RPO to zero needs synchronous writes across regions, which adds a cross-region round trip to every write (3.5's Numbers to Know). Choosing a tier means matching it to the RTO the business actually needs, rather than defaulting to the cheapest or most expensive option without that comparison.
 
 ```mermaid
 graph LR
-  B[Backup & restore: cheap, slow] --> P[Pilot light]
+  B["Backup and restore: cheap, slow"] --> P[Pilot light]
   P --> W[Warm standby]
   W --> A[Active-active: expensive, fast]
 ```
@@ -81,11 +84,13 @@ Each DR tier trades ongoing operational cost against recovery speed — active-a
 ## Numbers to Know
 
 - RTO/RPO have no universal "right" number — they're derived from the actual cost of downtime/data loss to the specific business, and should be stated as an explicit target before any DR tier is chosen.
-- Rough RTO bands by tier: backup & restore (hours–days), pilot light (tens of minutes–hours), warm standby (minutes), active-active (seconds–low minutes).
+- Rough RTO bands by tier: backup and restore (hours–days), pilot light (tens of minutes–hours), warm standby (minutes), active-active (seconds–low minutes).
+- RPO: asynchronous cross-region replication usually lags by seconds, so that's the data lost in a regional failover; nightly snapshots alone mean up to 24 hours.
 
 ## Gotchas
 
 - Backups that have never been restored — a backup's value is entirely in the restore working; an unverified backup might be corrupted, incomplete, or simply take far longer to restore than assumed.
+- Backups that an attacker or a bad script can delete — if the credentials that run production can also delete the backups, ransomware or a mistaken cleanup job takes both. Keep copies immutable (object lock or write-once retention) and in a separate account.
 - RPO and RTO targets the architecture can't actually meet — stating a 15-minute RTO while relying on a backup-and-restore tier that realistically takes hours is a plan that will fail exactly when it's needed.
 - A recovery plan that depends on the failed region — e.g. a runbook stored only in a system hosted in the same region that just went down, or a DNS failover process that itself depends on infrastructure in the affected region.
 

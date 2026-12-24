@@ -59,7 +59,13 @@ Attempt this in 45 minutes before reading on: design the news feed for a social 
 **Ranking compute.** The number that forces a multi-stage design:
 
 - If each session scored 2,000 candidates with a heavy model, that's 150,000 × 2,000 = 300 million heavy inferences per second at peak. That's not affordable.
-- Instead, a light first-stage model scores 2,000 candidates (cheap, about a microsecond each on CPU), and the heavy model scores only the top 500: 150,000 × 500 = 75 million heavy inferences per second, batched on GPUs or optimized CPU fleets. That's still large, which is why the heavy stage gets the biggest share of the latency budget and hardware.
+- Instead, a light first-stage model scores 2,000 candidates (cheap, about a microsecond each on CPU), and the heavy model scores only the top 500: 150,000 × 500 = 75 million heavy inferences per second, batched on GPUs or optimized CPU fleets. That's still large, so the second-stage size becomes the main cost lever. It gets the biggest share of the latency budget and hardware. Under load, shrinking it from 500 to 300 removes 30 million inferences per second before any request fails (Evaluation). And continuation snapshots reuse the second-stage scores already computed in the session rather than re-scoring.
+
+**Fan-out into inboxes.** The number that decides what is pushed and what is pulled:
+
+- Assume about 1 billion new posts a day from users, pages and groups ≈ 11,600/s, about 30,000/s at peak.
+- If each reaches an average of about 200 active recipients, push is about 200 billion inbox writes a day ≈ 2.3 million/s, about 6 million/s at peak. That's affordable as batched, asynchronous appends into a sharded store.
+- A page with 50 million followers would add 50 million writes for one post. So pages and groups above a follower threshold are pulled at retrieval instead (10.4), the same hybrid as 11.3.
 
 **Storage.**
 
@@ -208,6 +214,8 @@ graph LR
 
 Retrieval is time-boxed. Each source has a deadline, and a slow source is dropped rather than delaying the whole feed.
 
+The stage times in the diagram are **deadlines, not p99 latencies**. Percentiles don't add: the sum of the stages' p99s says nothing about the p99 of the whole request. Each stage gets a hard timeout inside the 300 ms, and when a stage hits it, that stage's fallback (below) fires rather than letting the request run long.
+
 **2. Eligibility filters.** Remove what must never be shown: deleted posts, posts from blocked or muted authors, posts the user can't see (audience checks), posts already seen recently and posts failing integrity checks. These are hard rules, applied before spending any ranking compute.
 
 **3. Feature fetching.** The models need features about the viewer, each post, each author, and each viewer-author pair, read from the online feature store in batched multi-gets: one for the user, one for all candidate posts, one for all pairs. Features fall into three groups by freshness:
@@ -343,7 +351,7 @@ export async function getFeed(viewerId: string, cursorToken?: string, limit = 10
 - Retrieval removes seen posts before ranking, so no ranking compute is spent on them.
 - Exceptions are deliberate: a seen post can come back with new social context ("Ali commented on this"), marked by the inbox entry's flags.
 
-### Freshness, features and the training loop
+### Freshness, features and the training loop (if asked)
 
 The feed is only as good as its features, and features are only useful if they're the same in training and serving:
 
@@ -414,19 +422,19 @@ Each stage has a deadline inside the overall budget, and the feed service tracks
 
 Answer: Because there's no single score. A post's score depends on who's viewing it, so you'd need one score per viewer per post, trillions of values that are mostly never read. Scores also depend on features that change by the minute (engagement velocity, recency, the viewer's recent activity), so stored scores go stale immediately. The model is too expensive to run on everything. And the final order applies rules across neighbouring items, like diversity and ad slots, that a per-row sort can't express. So the design retrieves a bounded candidate set per request, ranks it in stages with fresh features, applies rules and caches the result for the session.
 
-The trap: Treating ranking as a simple `ORDER BY`, possibly with a nightly job that writes scores.
+The trap: "Store a relevance score on each post, index it, and `ORDER BY score DESC`, recomputed nightly." There's no single score per post: it differs per viewer and goes stale within minutes.
 
 **Q (High): How do you paginate a ranked feed?**
 
 Answer: Rank once at the start of a session, store the ordered list of post IDs as a session snapshot with a TTL, and return an opaque, signed cursor containing the session ID and a position. Each next page reads the next slice of the snapshot and hydrates it. The list doesn't change during the session, so there are no duplicates or skips, and later pages are cheap. New content arrives through refresh, which starts a new session excluding what was already shown.
 
-The trap: Offset pagination on the live feed, so items shift between requests and appear twice or never.
+The trap: "`?offset=10&limit=10`, like any list endpoint." The ranked list moves between requests, so posts show up twice or never.
 
 **Q (High): Page 2 re-runs the ranking pipeline with fresh features. What goes wrong?**
 
 Answer: The order changes between requests. A post that was 8th on page 1's ranking can be 12th now and appear again on page 2, and a post that was 12th can move to 8th and never be shown. Filtering already-returned IDs fixes duplicates but not skips, and the user sees an order that jumps. It's also expensive: every page pays for retrieval, feature fetches and two model stages instead of one memory read. Freeze the order per session instead.
 
-The trap: Re-ranking on every page fetch because "fresher is better", without noticing it duplicates and skips posts.
+The trap: "Re-rank each page so the user always gets the freshest order." Positions shift between pages, so posts are duplicated or skipped, and every page pays the full ranking cost.
 
 **Q (High): Walk through the ranking pipeline and its latency budget.**
 

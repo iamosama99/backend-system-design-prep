@@ -173,7 +173,7 @@ class HybridClock {
 }
 ```
 
-Properties: if a → b then HLC(a) < HLC(b), like Lamport; l never drifts from physical time by more than the clock skew; and the pair fits in a 64-bit timestamp. CockroachDB, YugabyteDB and MongoDB (for causally consistent sessions) use hybrid clocks.
+Properties: if a → b then HLC(a) < HLC(b), like Lamport; l never drifts from physical time by more than the clock skew; and the pair fits in a 64-bit timestamp (for example, 48 bits of milliseconds and a 16-bit counter). CockroachDB, YugabyteDB and MongoDB (for causally consistent sessions) use hybrid clocks.
 
 HLC doesn't make concurrent events from skewed machines come out in real-time order. CockroachDB handles that with a configured **maximum clock offset** (500 ms by default): a transaction reading a value whose timestamp is slightly in its future, within that uncertainty window, can't tell whether the write happened before it, so it restarts at a later timestamp. A node whose clock drifts too far from the others shuts itself down rather than risk violating consistency. The guarantee depends on NTP keeping clocks within that bound.
 
@@ -201,7 +201,7 @@ sequenceDiagram
   Note over T2: its timestamp > 107: ordered after T1
 ```
 
-After the wait, the true time is definitely past s, so any transaction that starts after T1 commits gets a larger timestamp. Timestamps therefore match real-time order across the whole database (**external consistency**, Spanner's name for strict serializability), and a read at any timestamp is a consistent snapshot. The price is the commit wait on every read-write transaction, which is why the uncertainty must be kept small with dedicated time hardware. Cloud providers now offer similar bounded-error time (AWS's ClockBound library on top of its time sync service), and some databases use it.
+After the wait, the true time is definitely past s, so any transaction that starts after T1 commits gets a larger timestamp. Timestamps therefore match real-time order across the whole database (**external consistency**, Spanner's name for strict serializability), and a read at any timestamp is a consistent snapshot. The price is the commit wait on every read-write transaction (partly hidden, because Spanner waits while the commit is still being replicated through Paxos), which is why the uncertainty must be kept small with dedicated time hardware. Cloud providers now offer similar bounded-error time (AWS's ClockBound library on top of its time sync service), and some databases use it.
 
 ### Choosing what to use
 
@@ -256,15 +256,15 @@ Answer: Only approximately. Each machine's clock is skewed by up to milliseconds
 
 The trap: ordering events from different machines by timestamp, as if clocks were synchronized exactly.
 
-**Q (High): A multi-region store resolves conflicts with last-write-wins. What can go wrong?**
+**Q (High): A user renames a project, then 100 ms later renames it again. The two requests hit different servers, and the second server's clock is 300 ms behind the first. The store stamps writes with the server's time and keeps the highest timestamp. What does the user end up with?**
 
-Answer: LWW keeps the version with the highest timestamp. When two writes to the same key are concurrent, one is silently discarded, by design. And because timestamps come from different machines' wall clocks, skew decides the winner: if region A's clock is 200 ms fast, its writes beat region B's writes made up to 200 ms later in real time. A user saves a change, gets a success, and the change disappears with no error anywhere. LWW is fine for data where only the latest value matters and losing an occasional concurrent update is harmless (a last-seen time, a cache entry). For anything else, avoid concurrent writes (a home region per record), detect them with version vectors and merge, or use CRDTs (7.10).
+Answer: The first name. The second write happened later in real time but carries a timestamp about 200 ms earlier, so last-write-wins keeps the first write and silently discards the second. Both requests returned success, and nothing logs an error. These writes aren't even concurrent: the user saw the first response before sending the second, so there is a causal order, and the timestamps just don't reflect it. Fixes: let one node order writes per record (a leader or a home region, so one clock or a sequence number decides); have the client send back the version it last saw and make the write conditional on it; or stamp with a hybrid logical clock that the client carries between requests, so the second write's timestamp must exceed the first. Monitoring clock offset only narrows the window.
 
-The trap: last-write-wins with skewed clocks, assuming "latest timestamp" means "latest in real time".
+The trap: "NTP keeps the clocks within a few milliseconds, so the latest timestamp is the latest write." Skew of hundreds of milliseconds happens, and when it does, last-write-wins drops writes with no error.
 
 **Q (Medium): What's wrong with measuring request latency as `Date.now() - start`?**
 
-Answer: `Date.now()` reads the wall clock, which NTP can step backwards or forwards, and which leap seconds and manual changes can move. A step during a request gives a negative or hugely inflated duration, which corrupts metrics and can break timeouts and retry logic: a negative duration passed to code expecting a positive one crashed Cloudflare's DNS service during the 2016 leap second. Use the monotonic clock (`performance.now()`, `process.hrtime.bigint()`), which only moves forward and isn't stepped.
+Answer: `Date.now()` reads the wall clock, which NTP can step backwards or forwards, and which leap seconds and manual changes can move. A step during a request gives a negative or hugely inflated duration, which corrupts metrics and can break timeouts and retry logic: a negative duration passed to code expecting a positive one crashed Cloudflare's DNS service on 1 January 2017, during the leap second added at the end of 2016. Use the monotonic clock (`performance.now()`, `process.hrtime.bigint()`), which only moves forward and isn't stepped.
 
 The trap: measuring durations with the wall clock.
 

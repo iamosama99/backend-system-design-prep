@@ -6,11 +6,9 @@
 |---|---|
 | Interface | `get(key)`, `put(key, value)`, `delete(key)`; values are opaque bytes |
 | Reference design | Amazon's Dynamo, and the databases modeled on it (Cassandra, Riak, Voldemort, ScyllaDB) |
-| Partitioning | Consistent hashing with virtual nodes |
-| Replication | Each key on N nodes: its owner on the ring plus the next N − 1 distinct nodes |
-| Consistency | Tunable per request with N, R and W; R + W > N makes read and write sets overlap, which is not the same as linearizable |
-| Staying available | Sloppy quorums and hinted handoff during failures; read repair and Merkle-tree anti-entropy to converge afterwards |
-| Biggest trap | "R + W > N, so it's strongly consistent" |
+| Partitioning and replication | Consistent hashing with virtual nodes; each key on N nodes: its owner on the ring plus the next N − 1 distinct nodes |
+| Consistency and availability | Tunable per request with N, R and W; sloppy quorums and hinted handoff during failures; read repair and Merkle-tree anti-entropy to converge afterwards |
+| Biggest trap | "R + W > N, so it's strongly consistent": it makes read and write sets overlap, which is not the same as linearizable |
 
 ## What Is This?
 
@@ -33,8 +31,9 @@ graph TB
   CO --> B[Replica B: next on ring]
   CO --> D[Replica C: next on ring]
   subgraph Each node
-    MT[Memtable in memory] --> SS[SSTables on disk]
-    WAL[Commit log] 
+    IN[Incoming write] --> WAL[Commit log on disk]
+    IN --> MT[Memtable in memory]
+    MT -->|flush| SS[SSTables on disk]
   end
 ```
 
@@ -42,7 +41,7 @@ graph TB
 
 Keys are spread across nodes by hashing. Plain `hash(key) mod N` moves almost every key when a node is added or removed. Consistent hashing (7.1) places nodes and keys on the same ring of hash values; each key belongs to the first node found going clockwise from the key's position. Adding or removing a node moves only the keys in the affected arc, roughly 1/N of them.
 
-With only one position per node, arcs are uneven and a departing node dumps all its load on one neighbor. So each physical node takes many positions on the ring, called **virtual nodes** (commonly 100–256 each). Load evens out, a failed node's keys spread across many survivors, and a bigger machine can take more virtual nodes.
+With only one position per node, arcs are uneven and a departing node dumps all its load on one neighbor. So each physical node takes many positions on the ring, called **virtual nodes** (commonly 16 to 256 each). Load evens out, a failed node's keys spread across many survivors, and a bigger machine can take more virtual nodes.
 
 ### Replication
 
@@ -74,8 +73,8 @@ sequenceDiagram
   participant B as Replica B (down)
   participant C as Replica C
   participant D as Node D (stand-in)
+  Note over CO: failure detector marks B down
   CO->>A: write K=v2
-  CO->>B: write K=v2 (no response)
   CO->>C: write K=v2
   CO->>D: write K=v2, hint: for B
   A-->>CO: ack
@@ -87,12 +86,14 @@ sequenceDiagram
 
 This keeps writes available during failures, at a cost: a read quorum taken from the usual replicas may not include the stand-in node holding the latest write, so R + W > N no longer guarantees overlap. Hints also pile up during long outages and are lost if the stand-in fails, so anti-entropy is still needed.
 
+Not every Dynamo-style store does this. Riak uses sloppy quorums. Cassandra keeps its quorums strict: the coordinator stores hints for a down replica itself, and those hints don't count toward the consistency level (except at level ANY), so a QUORUM write still needs two real replicas to acknowledge it.
+
 ### Versioning and conflicts with vector clocks
 
 Without a single leader, two clients can update the same key at the same time on different replicas, especially during a partition. The store needs to tell apart "this write replaced that one" from "these two writes happened concurrently".
 
-- **Last-write-wins (LWW):** each write carries a timestamp and the highest wins. Simple, and what Cassandra does, but concurrent writes are silently dropped, and clock skew (7.3) can make an older write win.
-- **Vector clocks:** each version carries a list of (node, counter) pairs. If one version's clock is greater than or equal to another's in every entry, it supersedes it. If neither dominates, the writes were concurrent and both versions, called **siblings**, are kept and returned to the client on read. The client (or a merge function) reconciles them and writes back the result. Dynamo's cart merged siblings by taking the union of items, which is why a deleted item could reappear.
+- **Last-write-wins (LWW):** each write carries a timestamp and the highest wins. Simple, and what Cassandra does (per column, not per row), but concurrent writes are silently dropped, and clock skew (7.3) can make an older write win.
+- **Vector clocks:** each version carries a list of (node, counter) pairs. If one version's clock is greater than or equal to another's in every entry, it supersedes it. If neither dominates, the writes were concurrent and both versions, called **siblings**, are kept and returned to the client on read. The client (or a merge function) reconciles them and writes back the result. Dynamo's cart merged siblings by taking the union of items, which is why a deleted item could reappear. A clock gains an entry for each node that coordinates a write to the key, so Dynamo truncated the oldest entries past about ten, and Riak later moved to dotted version vectors to avoid false siblings.
 - **CRDTs:** data types whose concurrent updates always merge deterministically, such as counters, sets and maps (7.10).
 
 For each kind of data, decide which applies: LWW is fine for a cache entry or a profile field where the latest value is all that matters; a cart, a counter or a document needs a merge.
@@ -131,7 +132,7 @@ Deletes are writes of a **tombstone** marker, not immediate removals: the tombst
 
 ### Estimation
 
-Assume 1 billion keys averaging 10 KB, 100,000 reads and 20,000 writes per second at peak. Data: 1B × 10 KB = 10 TB; with N = 3, 30 TB. At about 2 TB of usable disk per node (keeping room for compaction, which can temporarily need extra space), that's around 15–20 nodes for storage. Throughput: with each node serving several thousand to tens of thousands of operations per second, and each write hitting three nodes, 20 nodes handle the load with headroom. Storage, not throughput, sets the node count here. Plan for losing a node or a zone (4.4).
+Assume 1 billion keys averaging 10 KB, 100,000 reads and 20,000 writes per second at peak. Data: 1B × 10 KB = 10 TB; with N = 3, 30 TB. At about 2 TB of usable disk per node (keeping room for compaction, which can temporarily need extra space), that's around 15–20 nodes for storage. Throughput: at QUORUM, each read touches two replicas and each write three, so the cluster does about 100,000 × 2 + 20,000 × 3 = 260,000 replica operations per second (360,000 if reads go to all three replicas to cut tail latency). Across 20 nodes that's 13,000–18,000 operations per node, or roughly 130–180 MB/s of 10 KB values, mostly read from SSD because 2 TB per node far exceeds memory. A node with NVMe SSDs and a 10 Gbps network handles that, so storage still sets the node count, but not by a wide margin. Plan for losing a node or a zone (4.4).
 
 ### Storage schema
 
@@ -176,7 +177,7 @@ The mechanisms above, in the order an interviewer usually probes: consistent has
 ### Evaluation
 
 - **A node fails:** reads and writes continue through the other replicas and stand-ins; hints and anti-entropy restore the node's data when it returns. If it's gone for good, an operator removes it and its ranges are re-replicated from the survivors.
-- **A partition splits the cluster:** both sides keep accepting writes (availability over consistency, 3.5); conflicting writes become siblings and are merged later.
+- **A partition splits the cluster:** with sloppy quorums or consistency ONE, both sides keep accepting writes (availability over consistency, 3.5), and conflicting writes become siblings that are merged later. With strict QUORUM, the side that can reach fewer than W of a key's replicas rejects writes for that key.
 - **Hot key:** one key's traffic lands on its N replicas no matter how many nodes exist. Mitigate with a client-side cache, reading from any replica, or splitting the key (10.3).
 - **Adding capacity:** a new node takes virtual nodes from many existing ones, streaming data from each, so the transfer is spread out.
 - **Latency outliers:** the coordinator can send reads to all N replicas and return after the first R replies, so one slow node doesn't set the latency.

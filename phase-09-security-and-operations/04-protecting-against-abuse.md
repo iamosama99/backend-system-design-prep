@@ -6,8 +6,7 @@
 |---|---|
 | Layers | Edge (anycast CDN, DDoS scrubbing, WAF, bot management) → gateway (rate limits, quotas, size and cost limits) → service (validation, parameterized queries, object checks) → egress (SSRF controls) |
 | DDoS | Network-layer floods are absorbed by capacity at the edge (anycast, scrubbing); application-layer floods look like real requests and are stopped by caching, rate limits, bot detection and cheap rejection |
-| Rate limits and quotas | Key on what the attacker can't cheaply change: account, API key, tenant, target account, device; IP is only one signal |
-| Limits on every input | Body, header, upload and JSON size; page size; query depth and cost; timeouts for slow clients |
+| Rate limits, quotas, input limits | Key limits on what the attacker can't cheaply change (account, API key, tenant, target account, device); IP is only one signal. Cap body, header and JSON size, page size, query cost and time on every input |
 | SSRF | Fetching a user-supplied URL lets the user reach your internal network and cloud metadata. Resolve, check and pin the IP, block private ranges, use an isolated egress proxy |
 | Biggest traps | Rate limiting only by IP; no limits on request size or query cost; fetching user-supplied URLs that can reach internal endpoints |
 
@@ -141,6 +140,8 @@ app.get("/api/orders", (req, res) => {
   // ...
 });
 
+// Runs after parsing, so it protects your own recursive code (validators, serializers, ORMs);
+// the parser itself is protected by the body-size cap above.
 function assertDepth(value: unknown, max = 20, depth = 0): void {
   if (depth > max) throw new BadRequest("payload nested too deeply");
   if (value && typeof value === "object") {
@@ -194,6 +195,7 @@ Defences that work:
 
 ```typescript
 import dns from "node:dns";
+import net from "node:net";
 import https from "node:https";
 import ipaddr from "ipaddr.js";
 
@@ -203,7 +205,8 @@ function isPublic(address: string): boolean {
   return ip.range() === "unicast"; // excludes private, loopback, linkLocal (169.254/16), uniqueLocal, carrierGradeNat…
 }
 
-// Validation runs inside the connection's own DNS lookup, so the IP checked is the IP used (no rebinding gap).
+// For hostnames, validation runs inside the connection's own DNS lookup, so the IP checked is the IP used
+// (no rebinding gap). Node never calls this hook for IP literals, which fetchUserUrl checks itself.
 const safeLookup = (host: string, opts: dns.LookupOptions, cb: (...args: any[]) => void) =>
   dns.lookup(host, { ...opts, all: true }, (err, addrs: dns.LookupAddress[]) => {
     if (err) return cb(err);
@@ -211,23 +214,30 @@ const safeLookup = (host: string, opts: dns.LookupOptions, cb: (...args: any[]) 
     return opts.all ? cb(null, addrs) : cb(null, addrs[0].address, addrs[0].family);
   });
 
-export function fetchUserUrl(raw: string): Promise<Buffer> {
-  const url = new URL(raw);
+export function fetchUserUrl(raw: string, deadlineMs = 10_000): Promise<Buffer> {
+  const url = new URL(raw); // normalizes tricks like https://2852039166/ to https://169.254.169.254/
   if (url.protocol !== "https:" || (url.port && url.port !== "443")) throw new Error("only https on 443");
+  const host = url.hostname.replace(/^\[|\]$/g, ""); // [::1] → ::1
+  if (net.isIP(host) && !isPublic(host)) throw new Error("destination not allowed"); // IP literals skip lookup
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { lookup: safeLookup, timeout: 5_000 }, (res) => {
-      if ((res.statusCode ?? 0) >= 300 && (res.statusCode ?? 0) < 400) return reject(new Error("redirects not followed"));
+    const req = https.get(url, {
+      lookup: safeLookup,
+      timeout: 5_000,                            // idle: no bytes for 5 s
+      signal: AbortSignal.timeout(deadlineMs),   // total: a server dribbling bytes can't hold us forever
+    }, (res) => {
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`status ${res.statusCode}, redirects not followed`)); }
       const chunks: Buffer[] = []; let size = 0;
       res.on("data", (c: Buffer) => { size += c.length; if (size > 5_000_000) req.destroy(new Error("too large")); else chunks.push(c); });
       res.on("end", () => resolve(Buffer.concat(chunks)));
+      res.on("error", reject);
     });
-    req.on("timeout", () => req.destroy(new Error("timeout")));
-    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("idle timeout")));
+    req.on("error", reject); // also fires on the overall deadline
   });
 }
 ```
 
-Even with this code, run it behind an isolated egress proxy: application-level checks are one bug away from a bypass.
+Its limits: it trusts `ipaddr.js`'s range classification (new special-purpose ranges need a library update), it allows only `https` on 443, and it knows nothing about destinations that are public but still yours (your own public admin endpoints, a partner's internal API). Run it behind an isolated egress proxy anyway: application-level checks are one bug away from a bypass, as the IP-literal case shows.
 
 ### Running untrusted code
 
@@ -313,13 +323,13 @@ Fake accounts power most other abuse: spam, fake reviews, promo farming, scrapin
 
 Answer: In layers. At the edge, a CDN or DDoS provider with anycast absorbs volumetric attacks, caches what it can with normalized keys, and runs WAF rules and bot management; the origin accepts traffic only from the edge. At the gateway, authenticate, then apply rate limits on several keys (API key, user, tenant, IP prefix) and longer-period quotas tied to plans, weighted by cost for expensive operations, and enforce size limits. In services, validate input, use parameterized queries, check object-level permissions, cap page size and query cost, and apply business-level abuse rules. Outbound fetches go through an egress proxy. Monitor rejection and failure rates so attacks are visible.
 
-The trap: answering only "add a rate limiter", and keying it only by IP.
+The trap: "put a rate limiter on it". A limiter is one layer: it can't absorb a volumetric flood, it does nothing against a single injection or SSRF request, and an origin reachable directly bypasses the edge and its limits entirely.
 
 **Q (High): Why isn't rate limiting by IP enough? What do you key limits on instead?**
 
 Answer: Attackers rotate through botnets and residential proxies, so each IP sends only a few requests; IPv6 gives one host billions of addresses; and many real users share one IP behind carrier NAT or corporate networks, so tight per-IP limits block customers. Use several keys together: the authenticated user or API key, the tenant, the target of the action (login attempts per account being logged into, SMS per destination number), a device fingerprint, the IP prefix or ASN (a /64 for IPv6), and global per-endpoint ceilings and failure-rate alarms. Act on whichever trips first, with challenges rather than hard blocks where real users could be caught.
 
-The trap: rate limiting only by IP.
+The trap: "limit each IP to N requests a minute". Residential-proxy rotation stays under any per-IP limit, IPv6 gives one attacker billions of addresses, and office and carrier NATs get real customers blocked.
 
 **Q (High): Your service fetches images from URLs that users provide. What's the risk and how do you make it safe?**
 
@@ -343,7 +353,7 @@ The trap: assuming a CDN alone stops application-layer floods, when cache-bustin
 
 Answer: Body size (globally at the proxy and tighter per endpoint), header size and URL length, JSON depth, array and string lengths, maximum page size regardless of what the client asks, query depth and cost for GraphQL or search, decompressed size for compressed uploads, regex input length or linear-time regex engines, and timeouts on reading the request, on database statements and on the whole request. Large files bypass the API through presigned uploads to blob storage.
 
-The trap: no limits on request size or query cost, so one crafted request can exhaust memory or the database.
+The trap: "the proxy caps body size, so we're covered". The body limit is one of many: `?limit=10000000`, a deeply nested GraphQL query or a decompression bomb all fit in a small request, so with no limits on query cost one crafted request still exhausts memory or the database.
 
 **Q (Medium): How do you prevent SQL injection, and does a WAF solve it?**
 

@@ -17,7 +17,7 @@ Consensus is the problem of getting several nodes to agree on a single decision,
 - every node that decides, decides the same value (**agreement**);
 - the value was actually proposed by someone (**validity**);
 - once decided, the decision never changes (**durability** of the decision);
-- as long as a majority of nodes are up and can talk, a decision is eventually reached (**termination**).
+- as long as a majority of nodes are up and the network stays stable long enough to elect a leader, a decision is eventually reached (**termination**; see the FLP question below for why that condition is needed).
 
 Systems rarely need to agree on one value. They need to agree on a **sequence** of values: a replicated log of commands. If every node applies the same commands in the same order to the same starting state, every node ends up in the same state. That's **state machine replication**, and it's what Raft, Multi-Paxos and ZooKeeper's ZAB protocol provide.
 
@@ -98,6 +98,7 @@ class RaftNode {
       this.currentTerm = req.term; // a newer term: step down and forget any vote from the old term
       this.votedFor = null;
       this.role = "follower";
+      this.persist(); // the new term must be durable before replying, even if the vote is refused
     }
     const myLastTerm = this.log.at(-1)?.term ?? 0;
     const upToDate =
@@ -145,6 +146,8 @@ A leader only counts replicas towards committing entries from its own term; olde
 
 **Reads.** A leader can't just answer reads from its state, because it might have been deposed without knowing it, and a new leader may already have committed newer writes. For linearizable reads, the leader either confirms it's still leader with a round of heartbeats to a majority before answering (etcd's ReadIndex), or relies on a **leader lease**: followers promise not to elect a new leader for some time after a heartbeat, so the leader can answer locally until the lease runs out. Leases depend on bounded clock drift (7.3). Reads from followers are faster but may be stale unless they check with the leader first.
 
+**Disruptive servers: PreVote and CheckQuorum.** A follower cut off from the leader keeps timing out and incrementing its term. When it reconnects, its higher term forces the healthy leader to step down, and the cluster holds an election it didn't need; a node on a flaky link can do this repeatedly. With **PreVote**, a node that times out first asks whether the others would vote for it, without incrementing its term, and they refuse if they've heard from a leader recently, so it starts a real election only if a majority agree. With **CheckQuorum**, a leader that hasn't heard from a majority within an election timeout steps down on its own, so an isolated leader stops serving lease-based reads, and followers that have heard from a leader recently ignore vote requests, even at a higher term. etcd and most production Raft libraries implement both.
+
 **Membership changes and snapshots.** Adding or removing nodes is itself done through the log, one server at a time (or with joint consensus), so the old and new configurations can never form separate majorities. Logs grow forever, so nodes periodically **snapshot** their state and discard the log up to that point; a far-behind follower is sent the snapshot.
 
 ### Paxos, briefly
@@ -170,7 +173,7 @@ Few teams implement consensus. They use a coordination service that runs it and 
 
 Leader election recipe: each candidate creates an ephemeral sequential znode under `/election`. The one with the lowest sequence number is leader. Each other candidate watches only the znode just before its own, so when the leader dies, only the next in line is notified, not every candidate at once (avoiding a herd of reactions).
 
-**etcd** (Raft): a flat key-value store with a global revision number that increases on every change, **leases** (a TTL that keys can be attached to, kept alive by the client), **watches** on keys or prefixes, and **transactions** (if these comparisons hold, do these writes; else do those). Kubernetes stores all cluster state in etcd. Leader election: create a key with your ID attached to your lease, only if it doesn't exist; whoever succeeds is leader; others watch the key. When the leader's lease expires, the key is deleted and the next candidate wins. The key's creation revision is a natural fencing token (7.5).
+**etcd** (Raft): a flat key-value store with a global revision number that increases on every change, **leases** (a TTL that keys can be attached to, kept alive by the client), **watches** on keys or prefixes, and **transactions** (if these comparisons hold, do these writes; else do those). Kubernetes stores all cluster state in etcd. Leader election: create a key with your ID attached to your lease, only if it doesn't exist; whoever succeeds is leader; others watch the key. When the leader's lease expires, the key is deleted and the next candidate wins. (etcd's own election helper is a variant: every candidate creates a key under a shared prefix, and the one with the lowest create revision leads.) The leader key's **create revision** is a natural fencing token (7.5).
 
 Consul (Raft) offers similar primitives alongside service discovery. Kafka replaced its dependency on ZooKeeper with KRaft, its own Raft-based metadata quorum, removing ZooKeeper entirely in Kafka 4.0.
 
@@ -180,7 +183,7 @@ Consensus guarantees at most one leader **per term**. It doesn't stop a deposed 
 
 Defenses:
 
-- **Fencing tokens:** every action by the leader carries its term (or lease revision), and the resource rejects any action with a token lower than the highest it has seen. The new leader's first write raises the bar, and the old leader is locked out (7.5).
+- **Fencing tokens:** every action by the leader carries its term (or the create revision of its etcd leader key), and the resource rejects any action with a token lower than the highest it has seen. The new leader's first write raises the bar, and the old leader is locked out (7.5).
 - **Leases with a safety margin:** a leader stops acting when its lease is about to expire by its own monotonic clock, before anyone else could be granted leadership. Safe only if clock drift is bounded and pauses are shorter than the margin.
 - **Forcible fencing (STONITH, "shoot the other node in the head"):** cut the old leader's power or storage access before promoting a new one, as database failover systems do.
 
@@ -222,7 +225,7 @@ So consensus goes on the **control plane**, not the data path:
 
 ## Gotchas
 
-- **Leader election on a heartbeat alone, with no fencing, so two leaders act at once.** A partition makes each side think the other is dead. Without a majority vote, both elect a leader; even with one, a paused old leader can wake and act. Elect through consensus, and fence every action with the term or lease revision.
+- **Leader election on a heartbeat alone, with no fencing, so two leaders act at once.** A partition makes each side think the other is dead. Without a majority vote, both elect a leader; even with one, a paused old leader can wake and act. Elect through consensus, and fence every action with the term or the leader key's create revision.
 - **An even number of nodes.** 4 nodes tolerate the same 1 failure as 3, add a slower majority, and a 2–2 split stops the cluster. Use 3 or 5, across three failure domains.
 - **Consensus on the hot data path when it's only needed for metadata.** Pushing every user write through one consensus group caps throughput at one leader's disk and network, and adds a majority round trip to every request. Keep consensus for leadership, membership, configuration and locks; replicate bulk data per shard, with consensus only choosing each shard's leader.
 - **Two data centers with a 2+1 split**: losing the data center with 2 nodes stops the cluster. Use a third site.
@@ -241,7 +244,7 @@ The trap: choosing an even number of nodes for "extra redundancy".
 
 **Q (High): Several instances of a scheduler service must ensure only one dispatches jobs. A colleague proposes: each instance pings the leader, and if it misses three heartbeats, the instance with the lowest ID takes over. What's wrong?**
 
-Answer: A node can't tell a dead leader from a partitioned or paused one. During a partition, instances on each side decide the leader is gone and elect their own, so two leaders dispatch the same jobs. Even with a correct election, the old leader may be paused in GC and resume still believing it leads. Fix both: elect through a consensus service (an etcd lease, a ZooKeeper ephemeral node, or a Kubernetes Lease) so at most one instance holds leadership per term, and fence every dispatch with the leadership token (term or lease revision), so the job store rejects claims from an older leader. Also make jobs idempotent (7.6), since some double execution is always possible around failover.
+Answer: A node can't tell a dead leader from a partitioned or paused one. During a partition, instances on each side decide the leader is gone and elect their own, so two leaders dispatch the same jobs. Even with a correct election, the old leader may be paused in GC and resume still believing it leads. Fix both: elect through a consensus service (an etcd lease, a ZooKeeper ephemeral node, or a Kubernetes Lease) so at most one instance holds leadership per term, and fence every dispatch with the leadership token (term or etcd create revision), so the job store rejects claims from an older leader. Also make jobs idempotent (7.6), since some double execution is always possible around failover.
 
 The trap: leader election on a heartbeat alone, with no fencing, so two leaders act at once.
 
@@ -259,7 +262,7 @@ The trap: consensus on the hot data path when it's only needed for metadata.
 
 **Q (Medium): After a partition heals, can an old leader still cause damage?**
 
-Answer: Inside the consensus protocol, no: its old term is rejected by everyone who has seen the new one, and it couldn't commit anything during the partition because it lacked a majority. Outside the protocol, yes: if it took actions on other systems because it believed it was leader, such as writing to a database, sending emails, or dispatching jobs, those happened in parallel with the new leader's actions, possibly in the window before it learned of the new term. Prevent that by passing the term or lease revision as a fencing token with every external action and having resources reject lower tokens, and by having a leader stop acting before its lease could expire.
+Answer: Inside the consensus protocol, no: its old term is rejected by everyone who has seen the new one, and it couldn't commit anything during the partition because it lacked a majority. Outside the protocol, yes: if it took actions on other systems because it believed it was leader, such as writing to a database, sending emails, or dispatching jobs, those happened in parallel with the new leader's actions, possibly in the window before it learned of the new term. Prevent that by passing the term or etcd create revision as a fencing token with every external action and having resources reject lower tokens, and by having a leader stop acting before its lease could expire.
 
 The trap: assuming consensus alone prevents two nodes from acting as leader; it prevents two leaders from committing in the same term.
 
@@ -274,6 +277,12 @@ The trap: claiming one is fundamentally more fault-tolerant than the other.
 Answer: No. The FLP result (Fischer, Lynch and Paterson, 1985) shows that in a fully asynchronous system, where message delays are unbounded, no deterministic protocol can guarantee consensus terminates if even one node may crash. Practical protocols are always safe (they never decide two different values) but rely on timeouts for liveness: when the network is stable enough for a leader to be elected and heard, they make progress. Under constant partitions, repeated split votes or a leader that keeps getting deposed, the group can stall. They also assume nodes don't lie; tolerating arbitrary or malicious behavior (Byzantine faults) needs 3f + 1 nodes and different protocols.
 
 The trap: claiming consensus is always available. Without a reachable majority, it deliberately stops.
+
+**Q (Low): In a healthy 5-node Raft cluster, one follower sits on a flaky network link, and the cluster keeps losing its leader for a second at a time. Why, and how do you stop it?**
+
+Answer: Each time the flaky follower misses heartbeats, it times out, increments its term and asks for votes. It can't win, because its log is behind or the others can still hear the leader, but when its messages get through, the higher term makes the leader step down, and the cluster runs an election it didn't need. PreVote fixes this: a node first asks whether others would vote for it, without changing its term, and peers that have heard from a leader recently refuse, so the flaky node never inflates its term. CheckQuorum is its companion: followers that have heard from the leader recently ignore vote requests, and the leader steps down only when it can't reach a majority, not because one follower is noisy. Also fix the link, and check for slow fsyncs that make heartbeats late.
+
+The trap: "raise the election timeout on every node." That slows real failover for the whole cluster and doesn't stop the isolated node from inflating its term; it only makes it do so less often.
 
 ## Self-Assessment
 

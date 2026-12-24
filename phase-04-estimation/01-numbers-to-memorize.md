@@ -2,21 +2,13 @@
 
 ## Quick Reference
 
-| Operation | Latency |
+| | |
 |---|---|
-| L1 cache reference | ~1 ns |
-| Main memory reference | ~100 ns |
-| SSD random read | ~100 μs |
-| Network round trip, same zone | ~0.5 ms |
-| Network round trip, cross-region | ~50–150 ms |
-| HDD seek (legacy, rarely relevant now) | ~10 ms |
-
-| Powers of two | Value |
-|---|---|
-| 2^10 | ~1 thousand (KB) |
-| 2^20 | ~1 million (MB) |
-| 2^30 | ~1 billion (GB) |
-| 2^40 | ~1 trillion (TB) |
+| Memory, SSD | Memory reference ~100 ns; local SSD random read ~100 μs |
+| Network round trips | Same zone ~0.5 ms; between zones in a region ~1–2 ms; across regions ~50–150 ms |
+| Powers of two | 2^10 ≈ thousand (KB), 2^20 ≈ million (MB), 2^30 ≈ billion (GB), 2^40 ≈ trillion (TB) |
+| Time | 86,400 seconds in a day (≈ 10^5 if you say so) |
+| One server | App server ~1,000s req/s; Redis ~100K ops/s; Postgres ~1,000s–10,000s queries/s; Kafka partition ~10s of MB/s |
 
 ## What Is This?
 
@@ -39,15 +31,17 @@ Estimation questions (4.2–4.5) are only as good as the inputs they start from.
 | L2 cache reference | ~5–10 ns |
 | Main memory (RAM) reference | ~100 ns |
 | Compress 1 KB with a fast compressor | ~a few μs |
-| Send 1 KB over a 1 Gbps network | ~a few μs |
-| SSD random read | ~100 μs |
-| Read 1 MB sequentially from SSD | ~1 ms |
+| Send 1 KB over a 10 Gbps network | ~1 μs |
+| SSD random read (local NVMe) | ~100 μs or less |
+| Read 1 MB sequentially from a local NVMe SSD | ~0.2–0.5 ms |
 | Network round trip within the same datacenter/zone | ~0.5 ms |
-| Read 1 MB sequentially from network | ~a few ms |
+| Read from network-attached cloud block storage (EBS-style volumes) | ~0.5 ms to a few ms |
+| Read 1 MB over a 10 Gbps network | ~1 ms |
+| Network round trip between zones in one region | ~1–2 ms |
 | Network round trip across regions (e.g. US to Europe) | ~50–150 ms |
 | HDD seek | ~10 ms (legacy — rarely the bottleneck in a modern system, but a useful contrast point) |
 
-The relative *gaps* matter more than exact values: memory is roughly 1000x faster than an SSD random read, which is roughly 1000x faster than a cross-region round trip. That ordering — memory ≫ SSD ≫ same-zone network ≫ cross-region network — rarely changes, even as absolute hardware numbers improve over time.
+The relative *gaps* matter more than exact values: memory is roughly 1000x faster than an SSD random read, which is roughly 1000x faster than a cross-region round trip. That ordering — memory ≫ local SSD > same-zone network > cross-zone network ≫ cross-region network — rarely changes, even as absolute hardware numbers improve over time.
 
 ```mermaid
 graph LR
@@ -83,6 +77,8 @@ Rough, order-of-magnitude figures for a single, reasonably-provisioned instance:
 | Postgres instance | ~1,000s–10,000s of queries/sec, heavily workload-dependent |
 | A single Kafka partition | ~10s of MB/sec sustained throughput |
 
+The box they run on matters too. A general-purpose cloud server today has roughly 8–64 vCPUs, 32–512 GB of RAM and a 10–25 Gbps network interface (more on the largest instances). Those figures decide how many cache nodes a hot set needs and whether one machine's network can carry a bandwidth estimate (4.3, 4.4).
+
 These vary hugely by workload, hardware, and query complexity — the point isn't precision, it's having a plausible starting point to reason from rather than guessing blindly or assuming infinite capacity per instance.
 
 ### Typical object sizes
@@ -98,7 +94,7 @@ These vary hugely by workload, hardware, and query complexity — the point isn'
 
 ## Trade-offs
 
-Memorizing exact figures to several significant digits is a poor use of effort — hardware changes, and the exact number is never the point. Memorizing the *relative ordering* and *rough magnitude* of each figure is what actually generalizes: knowing memory is roughly 1000x faster than network within a zone lets you reason about a new, unfamiliar scenario, where a specific memorized number might not directly apply.
+Memorizing exact figures to several significant digits is a poor use of effort — hardware changes, and the exact number is never the point. Memorizing the *relative ordering* and *rough magnitude* of each figure is what actually generalizes: knowing memory is roughly 1000x faster than a local SSD read, which in turn beats any network round trip lets you reason about a new, unfamiliar scenario, where a specific memorized number might not directly apply.
 
 ## Gotchas
 
@@ -136,19 +132,19 @@ The trap: stacking several roundings that all push the same way (rounding 86,400
 
 **Q (Medium): An interviewer asks how long a random read from disk takes, and you answer "about 10 ms". What's wrong with that?**
 
-Answer: 10 ms is a spinning-disk seek. Most production databases now run on SSDs, where a random read is around 100 μs, about 100x faster, and NVMe drives are faster again. The old rule "avoid random disk reads at all costs, sequential is 100x better" is much weaker on SSDs; random reads are still slower than sequential, but no longer by orders of magnitude. Using the HDD figure makes a database-backed design look far slower than it is, and can push you to cache things that didn't need caching.
+Answer: 10 ms is a spinning-disk seek. Most production databases now run on SSDs: a local NVMe random read is around 100 μs or less, about 100x faster. In the cloud, network-attached block volumes add their own round trip, so expect roughly half a millisecond to a few milliseconds there, still well under the HDD figure. The old rule "avoid random disk reads at all costs, sequential is 100x better" is much weaker on SSDs; random reads are still slower than sequential, but no longer by orders of magnitude. Using the HDD figure makes a database-backed design look far slower than it is, and can push you to cache things that didn't need caching.
 
 The trap: reciting latency tables from the spinning-disk era as if they describe today's common case. Mention HDD numbers only for cold archival storage, where they still apply.
 
-**Q (Low): Why is approximating 2^10 as 1000 acceptable for back-of-the-envelope estimation?**
+**Q (Low): A write must be copied synchronously to a second replica before it's acknowledged. Roughly what does that add if the replica is in another zone, and if it's in another region?**
 
-Answer: 2^10 is actually 1024, about a 2.4% difference from 1000 — far smaller than the rounding already inherent in most estimation inputs (traffic guesses, object size assumptions), so it almost never changes which order of magnitude an answer lands in, or which design decision the estimate is meant to support. Using 1000 keeps the mental math simple and fast, which is the actual goal of an estimation exercise under time pressure.
+Answer: Another zone in the same region adds about one round trip of 1–2 ms, which most write paths can absorb; this is why synchronous replication across zones is a common default. Another region adds a full cross-region round trip, 50–150 ms, to every write, which usually breaks a latency target of a few hundred milliseconds and caps how many sequential writes one request can make. That gap is why multi-region designs replicate asynchronously and accept some data loss on a region failure, or pay the round trip only for writes that need it.
 
-The trap: correcting every 1000 to 1024 mid-estimate, which adds effort without meaningfully changing the result, at the cost of the estimate's pace.
+The trap: "It's just one more replica," treating a cross-region synchronous copy as costing the same as a cross-zone one.
 
 ## Self-Assessment
 
-- [ ] I can recite, from memory, the rough relative ordering of memory/SSD/same-zone/cross-region latencies.
+- [ ] I can recite, from memory, the rough relative ordering of memory/SSD/same-zone/cross-zone/cross-region latencies.
 - [ ] I can convert powers of two to KB/MB/GB/TB approximately without a calculator.
 - [ ] I can state seconds-in-a-day and use it to convert a daily figure to per-second.
 - [ ] I can give a plausible order-of-magnitude capacity figure for a web server, Redis, Postgres, and a Kafka partition.

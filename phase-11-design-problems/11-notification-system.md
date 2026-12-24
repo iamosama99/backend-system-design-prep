@@ -6,7 +6,7 @@
 |---|---|
 | Core problem | Turn events from many services into push, email, SMS and in-app notifications that arrive on time, once, only if the user wants them, and without one slow provider holding up the rest |
 | Pipeline | Producer event → ingest (store, return 202) → per-recipient processing (preferences, frequency limits, dedup, templates, channel choice) → **a queue per channel and priority** → channel workers → providers (APNs, FCM, email, SMS) → status callbacks |
-| Duplicates | Idempotency key on every producer request; a delivery key per (notification, user, channel) with a state machine; collapse IDs on push so a rare repeat replaces rather than stacks |
+| Duplicates | Idempotency key on every producer request; a delivery key per (notification, user, channel) with a state machine and a sweeper for stuck deliveries; collapse IDs on push (APNs collapse ID, Android notification tag) so a rare repeat replaces rather than stacks |
 | User control | Preferences per category and channel, quiet hours in the user's time zone, frequency caps per category, aggregation ("Ali and 4 others liked your post") |
 | Priorities | Separate queues and reserved capacity: security codes and transactional messages can never wait behind a marketing campaign |
 | Biggest traps | Sending from inside the request path; duplicates on retry with no idempotency key; one queue for every channel, so a slow SMS provider delays push |
@@ -52,7 +52,7 @@ Attempt this in 45 minutes before reading on: design a notification service used
 
 **Throughput.**
 
-- 2B/day ÷ 86,400 ≈ 23,000/s on average. Campaign bursts reach about 250,000/s for push.
+- 2B/day ÷ 86,400 ≈ 23,000/s on average. Campaign bursts at 10× reach about 170,000/s for push.
 - By channel on average: push ≈ 17,000/s, email ≈ 4,600/s, SMS ≈ 600/s.
 
 **Provider limits shape the design** more than our own capacity does:
@@ -64,6 +64,8 @@ Attempt this in 45 minutes before reading on: design a notification service used
 | SMS | Per-sender-number limits (often single-digit messages per second for a standard number, more for short codes), per-country rules, real cost per message | Pools of numbers, strict rate limits, cost controls |
 
 A campaign of 50 million emails can't be sent in a minute even if our own servers could. It's shaped over minutes to hours.
+
+**Sizing the SMS sender pool.** SMS averages about 600/s, and a burst of login codes (a big app's morning logins, or a password-reset wave) can reach a few thousand a second. If a standard number sends about 1 message a second (an assumption for the estimate; real limits vary by country, carrier and number type), 2,000/s would need about 2,000 numbers. That's why the SMS channel relies on high-throughput senders where a country offers them (short codes, registered sender IDs) plus a pool of numbers per country, and why SMS workers pace per sender rather than per provider account.
 
 **Storage.**
 
@@ -96,6 +98,8 @@ A campaign of 50 million emails can't be sent in a minute even if our own server
 | `delivery_id` | deterministic: hash of (`notification_id`, `user_id`, `channel`) |
 | `user_id`, `channel`, `notification_id`, `type` | |
 | `state` | `pending` → `sending` → `sent` → `delivered` / `opened`, or `suppressed`, `failed`, `bounced` |
+| `job` | target, rendered message, priority and collapse key: everything needed to re-enqueue the delivery |
+| `lease_until` | set when a worker claims the delivery (`sending`) |
 | `provider`, `provider_message_id`, `attempts`, `last_error` | |
 | `created_at`, `sent_at`, `updated_at` | |
 
@@ -106,6 +110,8 @@ A campaign of 50 million emails can't be sent in a minute even if our own server
 **Suppression list** (by address): hard-bounced and complaining email addresses, numbers that replied STOP. Checked before every email or SMS.
 
 **Templates** (versioned): per type, per channel, per language.
+
+**Stuck-delivery index** (time-bucketed by `updated_at`): IDs of deliveries in `pending` or `sending`, removed when they reach a final state. The sweeper scans only this, never the whole delivery log.
 
 **Rate limit counters** (Redis): per user per category per window, per provider, per email domain.
 
@@ -150,6 +156,7 @@ graph LR
 4. **The processor** handles each (notification, user): it checks preferences and suppression, applies quiet hours and frequency caps, deduplicates, aggregates, picks channels, looks up devices and addresses, renders templates, and enqueues one job per delivery on the right channel-and-priority queue. Deferred work (quiet hours, `send_at`) goes to the scheduler.
 5. **Channel workers** consume their queues, call providers with per-provider concurrency and rate limits, retries and circuit breakers, and record results.
 6. **Callback handlers** take provider feedback (delivered, bounced, invalid token, opened) and update the delivery log, suppression lists and device tokens.
+7. **A sweeper** (not drawn) re-enqueues deliveries left `pending` by a processor crash and deliveries whose worker lease expired mid-send, following each channel's retry policy.
 
 ## API Design
 
@@ -218,49 +225,74 @@ export async function processForUser(req: NotificationRequest, userId: string): 
   if (prefs.globalUnsubscribe && !typeCfg.mandatory) return record(req, userId, "suppressed", "unsubscribed");
 
   // 1. Channels the user allows for this category, in the type's order of preference.
-  let channels = (req.channels ?? typeCfg.defaultChannels).filter((ch) => prefs.allows(req.type, ch));
+  const channels = (req.channels ?? typeCfg.defaultChannels).filter((ch) => prefs.allows(req.type, ch));
   if (channels.length === 0) return record(req, userId, "suppressed", "preferences");
 
-  // 2. Frequency caps per user per category (token bucket in Redis), except mandatory types.
-  if (!typeCfg.mandatory && !(await caps.tryConsume(userId, typeCfg.category))) {
-    return record(req, userId, "suppressed", "frequency_cap");
-  }
-
-  // 3. Aggregation: fold into a pending digest instead of sending now ("Ali and 4 others liked...").
-  if (typeCfg.aggregateWindowSec) {
+  // 2. Aggregation: fold into a pending digest instead of sending now ("Ali and 4 others liked...").
+  //    The digest re-enters this function with isDigest set when its window closes.
+  if (typeCfg.aggregateWindowSec && !req.isDigest) {
     const folded = await aggregator.add(userId, typeCfg.aggregationKey(req), req, typeCfg.aggregateWindowSec);
-    if (folded) return; // the aggregator schedules one combined notification when the window closes
+    if (folded) return;
   }
 
-  // 4. Quiet hours: defer non-urgent notifications to the end of the user's quiet period.
+  // 3. Quiet hours: defer non-urgent notifications; the scheduler feeds them back in later.
   const now = DateTime.now().setZone(prefs.timezone);
   if (!typeCfg.bypassQuietHours && prefs.inQuietHours(now)) {
     return scheduler.deferUntil(prefs.quietHoursEnd(now), { req, userId });
   }
 
-  // 5. One delivery per channel, with a deterministic ID so reprocessing can't double-enqueue.
+  // 4. Frequency caps last, so a token is spent only on a notification that is about to go out.
+  if (!typeCfg.mandatory && !(await caps.tryConsume(userId, typeCfg.category))) {
+    return record(req, userId, "suppressed", "frequency_cap");
+  }
+
+  // 5. One delivery per channel, with a deterministic ID so reprocessing can't double-send.
+  const priority = req.priority ?? typeCfg.priority;
   for (const channel of channels) {
     const deliveryId = hash(req.notificationId, userId, channel);
-    const created = await deliveries.insertIfAbsent({ deliveryId, userId, channel, state: "pending", req });
-    if (!created) continue;                                          // already enqueued earlier
-
     const target = await targets.resolve(userId, channel);           // device tokens, email, phone
     if (!target || (await suppression.has(channel, target))) {
-      await deliveries.transition(deliveryId, "pending", "suppressed");
+      await deliveries.insertIfAbsent({ deliveryId, userId, channel, state: "suppressed" });
       continue;
     }
     const message = await templates.render(req.type, channel, prefs.language, req.data);
-    await queues.enqueue(queueFor(channel, req.priority ?? typeCfg.priority), {
-      deliveryId, target, message, collapseKey: req.collapseKey,
-    });
+    const job = { deliveryId, channel, priority, target, message, collapseKey: req.collapseKey };
+
+    // The row stores the whole job, so a crash between this insert and the enqueue below
+    // leaves a `pending` row that a retry or the sweeper can re-enqueue. Nothing is lost.
+    const created = await deliveries.insertIfAbsent({ ...job, userId, state: "pending" });
+    if (!created && (await deliveries.get(deliveryId))?.state !== "pending") continue; // already claimed or done
+    await queues.enqueue(queueFor(channel, priority), job);  // a duplicate message is harmless: workers claim by CAS
   }
 }
 ```
 
+The insert and the enqueue are two systems, so the code doesn't pretend they're atomic. Instead, the delivery row is the record of intent, and anything still `pending` gets enqueued again; a duplicate queue message costs one failed claim. A sweeper closes the remaining gaps:
+
+```typescript
+// Every few seconds, over the stuck-delivery index only.
+export async function sweepStuckDeliveries(): Promise<void> {
+  for await (const d of deliveries.stuck({ pendingOlderThanSec: 60, now: Date.now() })) {
+    if (d.state === "sending") {
+      if (d.leaseUntil > Date.now()) continue;                        // a worker still owns it
+      // The worker died mid-send: the provider may or may not have accepted the message.
+      if (d.channel === "sms") {                                      // at-most-once for SMS
+        await deliveries.transition(d.deliveryId, "sending", "failed", { reason: "ambiguous_send" });
+        continue;
+      }
+      if (!(await deliveries.transition(d.deliveryId, "sending", "pending"))) continue; // lost the race
+    }
+    await queues.enqueue(queueFor(d.channel, d.job.priority), d.job);
+  }
+}
+```
+
+The order of the steps matters. Folding and deferring come before the frequency cap: if the cap were checked first, every like inside an aggregation window would spend a token and the fourth like would be dropped instead of folded, and a deferred notification would be counted twice, once when deferred and again when it comes back.
+
 Each step exists for a reason worth naming in an interview:
 
 - **Preferences** are per category and channel ("marketing by email yes, by push no"), cached because they're read on every notification. Some types are **mandatory** (security alerts, legal notices) and bypass opt-outs and caps.
-- **Frequency caps** use a token bucket per user per category (5.13): "at most 3 social pushes an hour, 2 marketing pushes a week". When exceeded, the notification is dropped or demoted to the in-app inbox, never queued for later in a growing pile.
+- **Frequency caps** are checked last, after aggregation and deferral, using a token bucket per user per category (5.13): "at most 3 social pushes an hour, 2 marketing pushes a week". When exceeded, the notification is dropped or demoted to the in-app inbox, never queued for later in a growing pile.
 - **Aggregation** collapses bursts: 30 likes in 10 minutes become one notification. The aggregator holds a per-user, per-key window and emits a single combined notification when it closes.
 - **Quiet hours** are evaluated in the user's own time zone, deferring non-urgent notifications until the quiet period ends.
 - **Channel choice and fallback:** some types say "push; if the user has no enabled device, email". The processor resolves that before enqueueing.
@@ -305,7 +337,7 @@ export async function sendPush(job: DeliveryJob): Promise<void> {
 
   try {
     const res = await apns.send(job.target.token, job.message, {
-      apnsId: job.deliveryId,                         // our ID, for tracing and support
+      apnsId: uuidFromHash(job.deliveryId),           // apns-id must be a UUID; derived from our ID for tracing
       collapseId: job.collapseKey ?? job.deliveryId,  // a repeated send replaces instead of stacking
       timeoutMs: 3_000,
     });
@@ -314,7 +346,8 @@ export async function sendPush(job: DeliveryJob): Promise<void> {
     breaker.record("apns", err);
     if (isInvalidToken(err)) {                        // e.g. APNs 410 Unregistered
       await devices.disableToken(job.target.token);
-      return void deliveries.transition(job.deliveryId, "sending", "failed", { reason: "invalid_token" });
+      await deliveries.transition(job.deliveryId, "sending", "failed", { reason: "invalid_token" });
+      return;
     }
     if (isRetryable(err) && job.attempt < 5) {
       await deliveries.transition(job.deliveryId, "sending", "pending");
@@ -349,12 +382,13 @@ Duplicates can be introduced at every hop, and each hop needs its own defense:
 | The same business event is published twice (outbox relays are at-least-once) | The producer derives the key from the event (`order-81723-shipped`), so both publishes share it |
 | The processor handles the same request twice (redelivery after a crash) | The deterministic `delivery_id` from (notification, user, channel) with insert-if-absent: the second attempt finds the delivery already exists |
 | A queue redelivers a job (at-least-once queues) | The worker's conditional transition `pending → sending`: only one worker can claim a delivery |
-| The worker crashes after the provider accepted the message but before recording `sent` | **Unavoidable ambiguity.** On lease expiry, the delivery is retried. Mitigated with collapse IDs on push (the repeat replaces the first on the device) and, for SMS, choosing not to retry ambiguous sends |
+| The processor crashes between creating a delivery and enqueueing it | The row stays `pending` with its job stored; a reprocessing attempt or the sweeper enqueues it |
+| The worker crashes after the provider accepted the message but before recording `sent` | **Unavoidable ambiguity.** The sweeper finds the expired lease and retries the delivery. Mitigated with collapse IDs on push (the repeat replaces the first on the device) and, for SMS, marking ambiguous sends failed instead of retrying |
 
 That last row deserves an honest answer in an interview: **exactly-once delivery to a user's phone isn't possible**, because providers don't deduplicate on our IDs and a crash between "provider accepted" and "we recorded it" can't be distinguished from "provider never received it". The choice per channel is:
 
-- **Push:** retry (at-least-once), with a collapse ID (`apns-collapse-id` on APNs, `collapse_key` on FCM) so a repeat shows as one notification.
-- **Email:** retry; a rare duplicate email is tolerable for transactional mail, and many providers accept an idempotency or message ID header to deduplicate on their side.
+- **Push:** retry (at-least-once), with a collapse identifier so a repeat shows as one notification: `apns-collapse-id` on APNs, and on Android the notification `tag`, which replaces a notification already in the drawer. FCM's `collapse_key` is different: it only collapses messages still queued for an offline device.
+- **Email:** retry; a rare duplicate email is tolerable for transactional mail, and some providers accept an idempotency key to deduplicate on their side.
 - **SMS:** each message costs money and a duplicate login code confuses people, so ambiguous sends are often not retried automatically (at-most-once), and the user can request a new code.
 
 ### User preferences and frequency limits
@@ -383,7 +417,7 @@ Preferences are read on every notification, so they're cached with short TTLs an
 |---|---|---|
 | SMS provider slow or down | SMS backlog | Separate queue and workers; circuit breaker; failover to a second provider; other channels unaffected |
 | Campaign to 50M users | Huge queue and backend spike | Paced expansion; bulk queues separate from critical; reserved capacity for critical; release by time zone |
-| Processor crash mid-batch | Redelivered requests | Deterministic delivery IDs with insert-if-absent; conditional state transitions |
+| Processor or worker crash mid-batch | Redelivered requests, or deliveries left `pending` or `sending` | Deterministic delivery IDs with insert-if-absent; re-enqueue of `pending` rows; conditional state transitions; a lease sweeper |
 | Ambiguous provider timeout | Possible duplicate or loss | Per-channel policy: collapse IDs for push; no automatic retry for ambiguous SMS |
 | Preference cache stale | A notification after unsubscribing | Short TTLs, invalidation on change, re-check before sending marketing |
 | Dead tokens and bad addresses | Wasted sends, throttling, reputation damage | Process feedback: disable tokens, suppression lists for bounces, complaints and STOP |
@@ -429,19 +463,19 @@ Preferences are read on every notification, so they're cached with short TTLs an
 
 Answer: Because then the provider's latency and availability become checkout's. A slow provider slows checkout, an outage either fails checkout or loses the email, and a client retry after a timeout sends two receipts. Every team would also re-implement preferences and unsubscribe rules. Instead, checkout writes an outbox row in the same transaction as the order, a relay publishes it to the notification platform, which accepts it with 202 and processes it asynchronously with retries, preferences and rate limits.
 
-The trap: Sending from inside the request path, coupling the business operation to a third-party API.
+The trap: "Call the email API right after the order commits, and wrap it in a try/catch": the provider's latency and outages become checkout's, and a client retry sends a second receipt.
 
 **Q (High): A producer retries after a timeout, and users get two notifications. How do you fix it?**
 
-Answer: Make every hop idempotent. The producer sends an `Idempotency-Key` derived from the business event (`order-81723-shipped`); ingest stores `(producer, key)` uniquely and returns the original `notification_id` for retries. The processor creates deliveries with a deterministic ID from (notification, user, channel) using insert-if-absent. Workers claim a delivery with a conditional `pending → sending` transition, so redelivered queue messages are ignored. For the remaining ambiguity (a crash after the provider accepted), push uses collapse IDs so a repeat replaces the first.
+Answer: Make every hop idempotent. The producer sends an `Idempotency-Key` derived from the business event (`order-81723-shipped`); ingest stores `(producer, key)` uniquely and returns the original `notification_id` for retries. The processor creates deliveries with a deterministic ID from (notification, user, channel) using insert-if-absent. Workers claim a delivery with a conditional `pending → sending` transition, so redelivered queue messages are ignored. If the processor crashed after creating a delivery but before enqueueing it, the `pending` row is enqueued again by the retry or a sweeper. For the remaining ambiguity (a worker crash after the provider accepted), push uses collapse identifiers so a repeat replaces the first.
 
-The trap: Duplicate notifications on retry with no idempotency key, or a key checked but recorded after the send.
+The trap: "Retry with exponential backoff" and nothing else: duplicate notifications on retry with no idempotency key, or a key checked but recorded after the send.
 
 **Q (High): The SMS provider becomes very slow. What happens to push notifications?**
 
 Answer: Nothing, if channels are isolated. Each channel and priority has its own queue and worker pool, so SMS jobs back up only in the SMS queue. SMS workers hit timeouts, a circuit breaker opens for that provider, and traffic fails over to a secondary SMS provider if one is configured, or waits with backoff. Push workers keep consuming the push queues at full speed.
 
-The trap: One queue for every channel, so slow SMS calls block push jobs behind them.
+The trap: "Add more workers to the notification queue": with one queue for every channel, the new workers also get stuck on slow SMS calls and push still waits behind them.
 
 **Q (High): Walk through what happens to one notification request.**
 
@@ -475,7 +509,7 @@ The trap: Ignoring provider feedback and continuing to send to dead tokens, whic
 
 **Q (Medium): Can you guarantee a notification is delivered exactly once?**
 
-Answer: Not to the device. We can process exactly-once effectively (idempotency keys, deterministic delivery IDs, conditional state transitions), but providers don't deduplicate on our IDs, and if a worker crashes after the provider accepted a message but before recording it, we can't tell whether it was sent. So the choice is per channel: push retries with a collapse ID so a repeat replaces the earlier one; email retries, accepting a rare duplicate; SMS often doesn't retry ambiguous sends, because duplicates cost money and confuse people.
+Answer: Not to the device. We can process exactly-once effectively (idempotency keys, deterministic delivery IDs, conditional state transitions), but providers don't deduplicate on our IDs, and if a worker crashes after the provider accepted a message but before recording it, we can't tell whether it was sent. So the choice is per channel: push retries with a collapse identifier (APNs collapse ID, Android notification tag) so a repeat replaces the earlier one; email retries, accepting a rare duplicate; SMS often doesn't retry ambiguous sends, because duplicates cost money and confuse people.
 
 The trap: Claiming exactly-once delivery end to end.
 

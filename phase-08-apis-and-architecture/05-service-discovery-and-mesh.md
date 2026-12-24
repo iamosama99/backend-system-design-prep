@@ -48,9 +48,9 @@ The caller queries the registry, caches the list of instances, and picks one its
 
 ```mermaid
 graph LR
-  A[Checkout instance<br/>with discovery client] -->|1. which instances of orders?| R[(Registry)]
-  R -->|2. 10.0.1.5, 10.0.2.8, 10.0.3.2| A
-  A -->|3. call, choosing an instance itself| O2[orders 10.0.2.8]
+  A[Checkout instance<br/>with discovery client] -->|lookup: which instances of orders?| R[(Registry)]
+  R -->|reply: 10.0.1.5, 10.0.2.8, 10.0.3.2| A
+  A -->|call, choosing an instance itself| O2[orders 10.0.2.8]
   O1[orders 10.0.1.5] -.registers.-> R
   O2 -.registers.-> R
   O3[orders 10.0.3.2] -.registers.-> R
@@ -108,6 +108,8 @@ Kubernetes combines both registration and server-side discovery:
 
 The balancing happens **per connection**, at layer 4. For HTTP/1.1 clients that open many connections, that spreads load fine. For gRPC or HTTP/2, where one connection carries all requests, every request from a client goes to one pod. The fixes are a **headless Service** (`clusterIP: None`), whose DNS returns all pod IPs so a client-side balancer can use them, an L7 proxy, or a mesh.
 
+**Shutdown races deregistration.** When a pod is deleted, Kubernetes sends SIGTERM and starts removing the pod from the Service's endpoints at the same time. The removal takes a few seconds to reach every node's kube-proxy, external load balancers and client-side caches, so requests keep arriving after the signal. A server that exits on SIGTERM drops them. Keep serving through that window: a `preStop` hook that sleeps a few seconds (or a delay in the SIGTERM handler), then stop accepting new connections, finish in-flight requests and exit, all within `terminationGracePeriodSeconds` (30 seconds by default).
+
 ### Registries
 
 | Registry | Notes |
@@ -132,10 +134,10 @@ A mesh has two parts:
 
 ```mermaid
 graph LR
-  subgraph Pod: checkout
+  subgraph checkoutPod["Pod: checkout"]
     A[checkout app] --> SA[sidecar proxy]
   end
-  subgraph Pod: orders
+  subgraph ordersPod["Pod: orders"]
     SB[sidecar proxy] --> B[orders app]
   end
   SA -->|mTLS, retries, timeouts,<br/>load balancing, metrics| SB
@@ -168,7 +170,7 @@ The most common mesh mistake is configuring retries in the mesh while the applic
 - The app makes up to 3 attempts; the caller's sidecar retries each up to 3 times: up to 9 requests reach the receiver for one logical call.
 - If the receiver is struggling because it's overloaded, that's 9 times the load at exactly the wrong moment, and it can turn a slowdown into an outage (8.6).
 
-Pick **one layer** to own retries for each call. A common split: the mesh handles connection-level retries (connection refused, a reset before any response, which are safe for any request) and timeouts, while the application owns retries that require knowing whether an operation is idempotent. Retry budgets (8.6) cap the total either way.
+Pick **one layer** to own retries for each call. A common split: the mesh retries only failures where the request provably never reached the application (a failed connection attempt, or an HTTP/2 stream the server refused without processing) and enforces timeouts, while the application owns retries that require knowing whether an operation is idempotent. A connection reset after the request was sent is not in the safe group: the server may already have done the work. 8.6 is the reference for which failures are safe to retry; its retry budgets cap the total either way.
 
 **Check yourself:** A gRPC client in Kubernetes calls a Service backed by 10 pods. You scale to 20 pods, but CPU stays high on the original 10. Why, and what are two fixes?
 
@@ -194,6 +196,7 @@ Pick **one layer** to own retries for each call. A common split: the mesh handle
 - **Retries configured in both the mesh and the app, multiplying load.** Up to 9 requests per call with 3 attempts in each, arriving during an overload. Own retries in one layer per call, and cap them with a retry budget.
 - **A mesh for a handful of services.** A few services in one language don't need sidecars, a control plane and the operational burden; platform discovery and a good client library are enough.
 - **Liveness without readiness,** so instances that are running but not able to serve stay in the pool.
+- **Exiting immediately on SIGTERM,** while endpoint removal is still propagating, so every deploy drops a few requests. Sleep in `preStop`, then drain.
 - **gRPC behind connection-level balancing,** so new instances get no traffic. Use headless Services with client-side balancing, or an L7 proxy or mesh.
 - **Clients caching DNS beyond its TTL,** calling instances that are long gone.
 - **No plan for registry failure.** Clients should keep their last known list.
@@ -218,11 +221,11 @@ Answer: A proxy beside each instance, configured by a control plane, gives mutua
 
 The trap: a mesh for a handful of services, where its cost and complexity outweigh what it adds.
 
-**Q (Medium): Your mesh retries failed calls up to 3 times, and so does your application. What happens during an incident?**
+**Q (Medium): You're rolling out a mesh, and your services' HTTP clients already retry. How do you split retry responsibility?**
 
-Answer: The attempts multiply: each of the application's 3 attempts is retried up to 3 times by the sidecar, so a single logical call can send 9 requests to a service that is failing, often because it's overloaded. The retries add load exactly when the service can least take it, which can turn a partial slowdown into a full outage and delays recovery. Decide which layer owns retries for each call (often the mesh for safe connection-level retries, the app for anything needing idempotency knowledge), and cap retries with a budget, such as retries at most 10–20% of requests.
+Answer: One layer owns retries for each call, because attempts multiply across layers (3 in the app × 3 in the sidecar is 9 requests per logical call, arriving while the receiver is struggling; 8.6 has the arithmetic). Give the mesh the failures that are safe for any request: connection attempts that failed, and streams the server refused without processing. Have the mesh enforce per-route timeouts and outlier ejection too. Leave retries that depend on idempotency (timeouts, resets after the request was sent, 503s on writes) to the application, which knows whether the operation is idempotent or carries a key. Turn off the app's retries for whatever the mesh now handles, and cap the total with a retry budget.
 
-The trap: retries configured in both the mesh and the app, multiplying load.
+The trap: "keep both, more retries means more resilience": retries configured in both the mesh and the app, multiplying load during an incident.
 
 **Q (Low): You scale a gRPC service from 10 to 20 pods, but the original 10 stay overloaded. Why?**
 
@@ -235,6 +238,12 @@ The trap: adding more pods and expecting load to spread.
 Answer: The control plane runs a certificate authority. Each workload's sidecar gets a short-lived certificate identifying the workload (a SPIFFE ID derived from its namespace and service account), rotated automatically, often every day or less. Traffic from the app is redirected through its sidecar, which opens a TLS connection to the receiving sidecar; each presents its certificate and verifies the other's. The apps talk plain HTTP to their local sidecar. Authorization policies can then allow or deny calls based on the verified identity rather than IP addresses.
 
 The trap: thinking network location (being inside the cluster) is enough to trust a caller.
+
+**Q (Low): Every deploy causes a short burst of connection errors, even though readiness probes are set up. Why?**
+
+Answer: Pod shutdown and endpoint removal happen in parallel. Kubernetes sends SIGTERM and starts removing the pod from the Service's endpoints at the same moment, but kube-proxy rules, external load balancers and client-side caches take a few seconds to catch up. A server that exits as soon as it gets SIGTERM refuses or resets requests still being routed to it. The fix is to keep serving for that window (a `preStop` sleep of a few seconds), then stop accepting new connections, finish in-flight requests and exit within the termination grace period.
+
+The trap: "the readiness probe takes care of it", when readiness only affects routing after the change propagates and doesn't delay the shutdown.
 
 ## Self-Assessment
 

@@ -111,9 +111,9 @@ graph LR
     APP[Services expose /metrics] --> AG[Host agent<br/>scrapes locally]
     JOB[Short-lived jobs] -->|push| AG
   end
-  AG -->|batched push| GW[Ingest gateways<br/>auth, limits]
+  AG -->|batched push| GW[Ingest gateways<br/>auth, rate limits]
   GW --> K[[Kafka: samples<br/>by series hash]]
-  K --> ING[Ingesters<br/>head + WAL, 3 replicas]
+  K --> ING[Ingesters<br/>head + WAL, series limits,<br/>3 replicas]
   ING -->|2-hour blocks| OBJ[(Object storage)]
   OBJ --> CMP[Compactor + downsampler<br/>+ retention]
   CMP --> OBJ
@@ -121,19 +121,27 @@ graph LR
   Q --> ING
   Q --> SG[Store gateways] --> OBJ
   DASH[Dashboards] --> QF
-  RULE[Rule evaluators<br/>recording + alert rules] --> QF
-  RULE -->|alerts| AM[Alert manager cluster<br/>dedupe, group, route]
-  AM --> PAGE[Pager, chat, email]
-  META[Meta-monitoring<br/>other region] -.watches.-> ING
+  RULE[Rule evaluators<br/>recording rules, ticket alerts] --> QF
+  AG -->|critical series, direct| LE[Per-cluster local evaluator<br/>paging rules, own small TSDB]
+  subgraph ALERTDOMAIN["Alerting failure domain: separate cluster and region"]
+    AM[Alert manager cluster<br/>dedupe, group, route]
+    META[Meta-monitoring]
+  end
+  LE -->|paging alerts| AM
+  RULE -->|ticket alerts| AM
+  AM --> PAGE[External pager, SMS, phone]
+  META -.watches.-> ING
+  META -.watches.-> LE
   AM -.heartbeat.-> DMS[External dead man's switch]
 ```
 
 - **Collection:** an agent on each host scrapes the processes on that host (pull, locally), accepts pushes from short-lived jobs, and pushes compressed batches to ingest gateways.
-- **Ingestion:** gateways authenticate tenants and enforce limits, then write to Kafka partitioned by series hash. Ingesters consume their partitions, append to in-memory heads with a WAL, and every two hours cut immutable blocks to object storage.
+- **Ingestion:** gateways authenticate tenants and enforce sample-rate limits, then write to Kafka partitioned by series hash. Ingesters consume their partitions, enforce active-series limits against their own series maps, append to in-memory heads with a WAL, and every two hours cut immutable blocks to object storage.
 - **Background:** the compactor merges small blocks into larger ones, produces downsampled blocks and deletes expired ones.
 - **Queries:** the query frontend splits, caches and limits; queriers read recent data from ingesters and older data from blocks via store gateways.
-- **Rules:** evaluators run recording rules (writing new series) and alert rules, sending firing alerts to an alert manager cluster, which deduplicates, groups, silences and routes them.
-- **Meta-monitoring** and an **external heartbeat** watch the monitoring system itself, from outside its failure domain.
+- **Rules, two paths:** paging alerts are evaluated by a **local evaluator in each cluster**, fed directly by the host agents with the few critical series it needs, so they depend on neither Kafka, the ingesters nor the query stack. Recording rules and ticket-level alerts run on the central rule evaluators through the query frontend, where a slow store only delays them.
+- **The alert manager cluster** runs in its own failure domain (another cluster and region), receives both paths' alerts, deduplicates, groups, silences and routes them to an external pager.
+- **Meta-monitoring** (in the alerting domain) and an **external heartbeat** watch the monitoring system itself, from outside its failure domain.
 
 ## API Design
 
@@ -202,7 +210,9 @@ The workload is append-only, time-ordered, rarely updated and queried by time ra
 
 ### Time-series storage
 
-**Ingestion and sharding.** Each series is owned by ingesters chosen by `hash(series_id)`. With 100M series and, say, 100 ingesters, each holds about 1 million series in its head. Samples flow through Kafka partitioned by series hash (or are written directly to three ingester replicas with a quorum), so each series' samples arrive in order at its owners. Three replicas mean an ingester can fail without losing recent data or availability.
+**Ingestion and sharding.** Each series is owned by ingesters chosen by `hash(series_id)`. With 100M series, three replicas and, say, 100 ingesters, each holds about 3 million series in its head (100M × 3 / 100), around 5 GB of open chunks plus the index. Samples flow through Kafka partitioned by series hash (or are written directly to three ingester replicas with a quorum), so each series' samples arrive in order at its owners. Three replicas mean an ingester can fail without losing recent data or availability.
+
+**Out-of-order samples.** Chunks are append-only and the encoding assumes increasing timestamps, so an ingester accepts a sample only if it's newer than the series' last one. Ordering per series is preserved by the series-hash partitioning, so out-of-order samples mostly come from a host agent replaying its buffer after an outage, or from clock problems on a host. They're rejected and counted per tenant. Some TSDBs (recent Prometheus versions among them) can instead accept samples within a bounded out-of-order window, at the cost of extra memory and merging work at query and compaction time.
 
 **The head.** The last ~2 hours of each series live in memory as compressed chunks, plus a WAL on local disk so a restarted ingester replays rather than loses them. Recent data is most of what dashboards and alerts read, so it's served from memory.
 
@@ -235,14 +245,17 @@ export class ChunkEncoder {
       const xor = vBits ^ this.prevValueBits;
       if (xor === 0n) this.bits.write(0n, 1);                                   // unchanged value: 1 bit
       else {
-        const leading = clz64(xor), trailing = ctz64(xor);
+        const leading = Math.min(clz64(xor), 31);       // 5-bit field: cap at 31 (a few extra bits stored)
+        const trailing = ctz64(xor);
         if (this.prevLeading >= 0 && leading >= this.prevLeading && trailing >= this.prevTrailing) {
           this.bits.write(0b10n, 2);                                            // reuse previous window
           this.bits.write(xor >> BigInt(this.prevTrailing), 64 - this.prevLeading - this.prevTrailing);
         } else {
+          const significant = 64 - leading - trailing;                          // 1..64
           this.bits.write(0b11n, 2);
-          this.bits.write(BigInt(leading), 5); this.bits.write(BigInt(64 - leading - trailing), 6);
-          this.bits.write(xor >> BigInt(trailing), 64 - leading - trailing);
+          this.bits.write(BigInt(leading), 5);
+          this.bits.write(BigInt(significant === 64 ? 0 : significant), 6);     // 6-bit field: 64 is written as 0
+          this.bits.write(xor >> BigInt(trailing), significant);
           this.prevLeading = leading; this.prevTrailing = trailing;
         }
       }
@@ -314,30 +327,31 @@ Unbounded labels are the usual culprits: user IDs, request IDs, session IDs, ful
 
 - **Guidelines and review:** labels must have a small, bounded set of values. Use route templates (`/users/:id`), not raw paths.
 - **Relabelling at the agent:** drop or rewrite known-bad labels before they leave the host.
-- **Limits at ingestion:** per tenant, per metric, the maximum number of active series. New series beyond the limit are rejected (existing ones continue), with a clear error naming the metric. One team's mistake hits only that team's new series.
+- **Limits at ingestion:** per tenant, per metric, the maximum number of active series. New series beyond the limit are rejected (existing ones continue), with a clear error naming the metric. One team's mistake hits only that team's new series. The check runs **in the ingester that owns the series**, against the series map it already holds in memory: no remote lookup per sample, and the count and the insert happen in one place. Each ingester enforces its share of the limit (the tenant limit × replication factor ÷ number of ingesters), which is accurate because series are spread evenly by hash. The gateways only enforce cheap per-tenant sample-rate limits.
 - **Visibility:** a cardinality explorer showing the top metrics and labels by series count and growth, and alerts on sudden growth.
 - **The right tool for high-cardinality detail:** per-user or per-request information belongs in logs and traces. **Exemplars** attach a trace ID to a histogram bucket sample, linking a latency spike to an example request without making request IDs a label.
 
 ```typescript
-// Ingest gateway: enforce per-tenant, per-metric active-series limits before accepting new series.
-export async function admit(tenant: string, series: IncomingSeries[]): Promise<AdmitResult> {
-  const limits = await limitsFor(tenant);                         // e.g. { perMetric: 200_000, total: 5_000_000 }
-  const rejected: string[] = [];
+// Ingester: enforce per-tenant, per-metric active-series limits for the series this ingester owns.
+// Everything is in local memory and single-threaded per tenant shard, so count-then-add can't race.
+export function admit(head: TenantHead, series: IncomingSeries[], shards: { ingesters: number; replication: number }): AdmitResult {
+  const local = (n: number) => Math.ceil((n * shards.replication) / shards.ingesters);   // this ingester's share
+  const perMetric = local(head.limits.perMetric);       // e.g. 200,000 for the whole tenant
+  const total = local(head.limits.total);               // e.g. 5,000,000 for the whole tenant
   const accepted: IncomingSeries[] = [];
+  const rejected = new Set<string>();
 
   for (const s of series) {
-    if (await activeSeries.exists(tenant, s.id)) { accepted.push(s); continue; }   // existing series always OK
-    const metricCount = await activeSeries.count(tenant, s.metric);
-    const tenantCount = await activeSeries.countTenant(tenant);
-    if (metricCount >= limits.perMetric || tenantCount >= limits.total) {
-      rejected.push(s.metric);
-      metrics.inc("ingest_series_rejected_total", { tenant, metric: s.metric });
+    if (head.series.has(s.id)) { accepted.push(s); continue; }              // existing series always OK
+    if ((head.seriesPerMetric.get(s.metric) ?? 0) >= perMetric || head.series.size >= total) {
+      rejected.add(s.metric);
+      metrics.inc("ingest_series_rejected_total", { tenant: head.tenant, metric: s.metric });
       continue;
     }
-    await activeSeries.add(tenant, s.id, s.metric);               // expires when the series goes stale
+    head.createSeries(s);                                // updates series map and per-metric count together
     accepted.push(s);
   }
-  return { accepted, rejectedMetrics: [...new Set(rejected)] };
+  return { accepted, rejectedMetrics: [...rejected] };   // reported back so the 429 names the metric
 }
 ```
 
@@ -355,7 +369,7 @@ Ways monitoring commonly shares fate with what it watches:
 **Design for independence:**
 
 - **A separate failure domain for alerting:** rule evaluators and the alert manager run on dedicated infrastructure (another cluster, ideally another region or provider), with minimal dependencies: no shared Kafka, static configuration, local credentials.
-- **Short alert path:** evaluate alerts from the ingesters' recent data, or run per-cluster local collectors (a small Prometheus in each cluster) that evaluate critical alerts themselves and send directly to the alert manager. A failure in long-term storage or the query frontend then delays dashboards, not pages.
+- **Short alert path:** paging rules run on per-cluster local evaluators (a small Prometheus in each cluster, fed directly by the host agents) that send straight to the alert manager, as in the diagram. Only recording rules and ticket-level alerts go through Kafka, the ingesters and the query frontend. A failure anywhere in that central stack then delays dashboards and tickets, not pages.
 - **Meta-monitoring:** a separate, small monitoring stack in another region watches the main one: ingestion lag, rule evaluation failures, alert manager health, notification delivery rates.
 - **Dead man's switch:** an always-firing "Watchdog" alert is sent every minute to an external service (a third-party paging provider's heartbeat feature). If the heartbeats stop, the external service pages on-call: "your alerting is down". This catches failures nobody thought of, because it checks the whole path end to end.
 - **External probes:** synthetic checks from outside the company's network (another provider) hit public endpoints, so "the whole site is down" is detected even if all internal monitoring is down.

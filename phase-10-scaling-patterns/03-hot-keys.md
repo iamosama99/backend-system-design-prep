@@ -6,8 +6,7 @@
 |---|---|
 | The problem | Hashing spreads keys evenly, not traffic. One key (a viral post, a celebrity, a flash-sale product) lands on one shard, partition or cache node, and overloads it while the rest sit idle |
 | Detecting | Per-shard imbalance in metrics first, then per-key counts: sampled counters or a Count-Min Sketch with a top-K heap in clients or proxies |
-| Hot reads | In-process cache with a short TTL, copies of the key on several nodes, request coalescing (single flight), serving stale data, CDN for public content |
-| Hot writes | Split the key into N sub-keys with suffixes (and a plan to read them back), aggregate before writing, or send the key to one in-memory writer |
+| Fixes | Hot reads: in-process cache with a short TTL, copies on several nodes, request coalescing (single flight), serving stale, CDN. Hot writes: split into N sub-keys with suffixes (and a plan to read them back), aggregate before writing, or one in-memory writer |
 | Celebrities | Treat accounts with huge followings differently: pull their posts at read time instead of fanning out, cache their profiles aggressively, partition their follower lists |
 | Biggest traps | Assuming even hashing prevents hot spots; splitting a key for writes with no plan to read it back; ignoring celebrities in a fan-out design |
 
@@ -130,8 +129,13 @@ class SingleFlight<T> {
 const flights = new SingleFlight<Product>();
 
 async function getProduct(id: string): Promise<Product> {
-  const cached = l1.get(id) ?? (await redis.getJson<Product>(`product:${id}`));
-  if (cached) return cached;
+  const local = l1.get(id);
+  if (local) return local;                       // no network call at all
+  const shared = await redis.getJson<Product>(`product:${id}`);
+  if (shared) {
+    l1.set(id, shared, 2_000);                   // fill L1 on a shared-cache hit too, or the hot node keeps every read
+    return shared;
+  }
   return flights.do(id, async () => {
     const p = await db.products.find(id);       // one DB query per key per server, not one per request
     await redis.setJson(`product:${id}`, p, { ttlSec: 60 });
@@ -183,7 +187,7 @@ export async function likeCount(postId: string): Promise<number> {
 
 Two alternatives to splitting (10.2):
 
-- **Aggregate before writing:** buffer increments per key in each process (or in a stream processor), and write one combined update per interval. A million likes per minute on one post become a few hundred writes.
+- **Aggregate before writing:** buffer increments per key in each process (or in a stream processor), and write one combined update per interval. A million likes per minute on one post, spread over 20 app servers that each flush once per second, become 1,200 writes per minute instead of a million.
 - **A single in-memory writer per key:** route all updates for the key, through a queue partitioned by key, to one process that holds the current value in memory and persists it from the log. This suits state that needs one consistent view, like an order book per stock symbol or a live auction's highest bid. Its ceiling is one process's throughput, which is very high for in-memory work.
 
 ### Hot partition keys in streams
@@ -268,17 +272,17 @@ Answer: First confirm it's one key: per-node metrics show the skew, and a hot-ke
 
 The trap: assuming even hashing prevents hot spots, or "adding more cache nodes", which leaves the hot key on one node.
 
-**Q (High): How does Twitter-style fan-out handle celebrities?**
+**Q (High): Your fan-out-on-write feed works well in testing. What breaks when an account with 80 million followers joins, and what do you change beyond the timeline?**
 
-Answer: With a hybrid. For ordinary accounts, new posts are pushed into each follower's precomputed timeline at write time, so reads are cheap. For accounts above a follower threshold, posts aren't fanned out: they're stored once, and when a follower loads their timeline, the system fetches recent posts from the celebrities they follow and merges them with the precomputed timeline. That turns 100 million writes per celebrity post into a few extra reads per timeline load. Celebrity posts and profiles are also cached heavily, and their follower lists are partitioned.
+Answer: Each of its posts becomes 80 million timeline inserts: at 100,000 inserts per second that's over 13 minutes per post, and the backlog delays every ordinary user's posts behind it. Flag accounts above a follower threshold (kept up to date as accounts grow) and pull their posts at read time instead (10.4). The same account is hot elsewhere too: its profile and posts are read-hot (L1 caches, replicated copies, CDN); its follower list is an oversized key (store it in chunks and iterate in batches); its like, view and follower counters are write-hot (split or aggregate); and notifying its followers is a rate-limited bulk job on its own queue. When an account crosses the threshold, some of its posts were pushed and later ones are pulled, so the merge deduplicates by post ID.
 
-The trap: ignoring celebrities in a fan-out design, so one post creates a backlog that delays every user's timeline.
+The trap: "The fan-out queue just takes longer for big accounts". That's ignoring celebrities in a fan-out design, and fixing only the timeline still leaves their follower list, counters and notifications hot.
 
-**Q (High): How would you handle a counter that receives 200,000 increments per second?**
+**Q (High): A like counter was split into 16 sub-keys. For a viral post the team raises the split to 64, and the displayed count drops by most of the new likes. What went wrong, and how should the split be designed?**
 
-Answer: Don't update one row or key. Either split it into N sub-counters (say 32) and have each write increment a random one, or aggregate increments in memory or a stream processor and write one combined increment per key per second. Then design the read: sum the sub-counters with a multi-get, or maintain a periodically rolled-up total that readers hit, accepting a second of staleness. If losing a second of counts on a crash is unacceptable, aggregate from a durable log rather than process memory.
+Answer: Writers now spread over 64 sub-keys, but the read path (in another service, or in a cached rollup job) still sums 16, so likes landing in sub-keys 16 to 63 are invisible. The number of parts has to live in one place that both sides read: a fixed N per key type in shared code, or a small registry (`split:likes:post42 = 64`) for keys split dynamically when the detector flags them. Only ever grow N, and have readers sum every part up to the largest N used. Then choose the read path: a multi-get of all parts for moderate read rates, or a rollup that sums the parts every second into one total that hot readers hit.
 
-The trap: splitting a key for writes with no plan to read it back.
+The trap: "Pick a random suffix on each write and you're done", which is splitting a key for writes with no plan to read it back.
 
 **Q (Medium): How do you detect hot keys in production?**
 
@@ -294,7 +298,7 @@ The trap: raising the TTL instead, which only makes the stampede less frequent, 
 
 **Q (Low): A Kafka topic keyed by ad ID has one partition lagging because one ad went viral. How do you fix it?**
 
-Answer: Add a random salt to the key for that ad (or all keys) so its events spread across several partitions, and aggregate in two stages: consumers compute partial counts per salted key and time window, and a second stage combines partials per real ad ID. Salting gives up per-key ordering, which counting doesn't need. If ordering matters, the alternatives are a dedicated faster consumer path for the hot key or a larger partition count with a different key. Watch lag per partition so the next hot key is caught early.
+Answer: Add a random salt to the key for that ad (or all keys) so its events spread across several partitions, and aggregate in two stages: consumers compute partial counts per salted key and time window, and a second stage combines partials per real ad ID. Salting gives up per-key ordering, which counting doesn't need. If ordering matters, salting is out: give the hot key a dedicated, faster consumer path, or partition by a finer key whose order is all you need (for example ad ID plus campaign), since adding partitions alone never splits one key. Watch lag per partition so the next hot key is caught early.
 
 The trap: salting the key and forgetting the second stage, leaving several partial counts per ad.
 

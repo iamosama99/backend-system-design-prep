@@ -137,12 +137,12 @@ When a table is split across shards by a shard key (6.8), queries by the shard k
 
 ```mermaid
 graph LR
-  subgraph Local index: query by email hits every shard
+  subgraph LOCAL["Local index: query by email hits every shard"]
     Q1[Query email=x] --> S1[Shard 1<br/>rows + index of its rows]
     Q1 --> S2[Shard 2<br/>rows + index of its rows]
     Q1 --> S3[Shard 3<br/>rows + index of its rows]
   end
-  subgraph Global index: query hits one index partition
+  subgraph GLOBAL["Global index: query hits one index partition"]
     Q2[Query email=x] --> IP[Index partition for emails a-m]
     IP --> T2[Shard holding the row]
     W[Write to row] -.async or 2PC.-> IP
@@ -187,14 +187,21 @@ The first reads 27,400 rows and sorts them to return 20; the second reads 20 row
 ```typescript
 async function ordersPage(customerId: string, after?: { createdAt: Date; id: string }) {
   // Index: (customer_id, created_at DESC, id DESC)
-  const { rows } = await db.query(
-    `SELECT id, created_at, total FROM orders
-      WHERE customer_id = $1
-        AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
-      ORDER BY created_at DESC, id DESC
-      LIMIT 20`,
-    [customerId, after?.createdAt ?? null, after?.id ?? null],
-  );
+  // Two plain query shapes, so the cursor condition is always a seek on the index,
+  // not hidden inside an OR the planner may not turn into an index condition.
+  const { rows } = after
+    ? await db.query(
+        `SELECT id, created_at, total FROM orders
+          WHERE customer_id = $1 AND (created_at, id) < ($2, $3)
+          ORDER BY created_at DESC, id DESC
+          LIMIT 20`,
+        [customerId, after.createdAt, after.id])
+    : await db.query(
+        `SELECT id, created_at, total FROM orders
+          WHERE customer_id = $1
+          ORDER BY created_at DESC, id DESC
+          LIMIT 20`,
+        [customerId]);
   const last = rows.at(-1);
   return { rows, next: last ? { createdAt: last.created_at, id: last.id } : undefined };
 }

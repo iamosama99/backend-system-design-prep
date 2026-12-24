@@ -56,7 +56,7 @@ Attempt this in 45 minutes before reading on: design a maps service for 200 mill
 
 - A map view on a phone shows about 15–30 tiles; panning and zooming in a typical session loads a few hundred.
 - 200M users × about 200 tiles/day ≈ 40 billion tile requests/day ≈ **460,000/s** on average, peaking around **1–2 million/s**.
-- That's a CDN workload. At a 95–99% hit rate, the origin sees 10,000–50,000 requests/s.
+- That's a CDN workload. At a 95–99% hit rate, the origin sees 1–5% of 1–2 million/s: **10,000–100,000 requests/s** at peak. Even the low end is too much to render on demand, but it's easy for a blob store serving pre-rendered files.
 
 **How many tiles exist.**
 
@@ -80,8 +80,9 @@ Attempt this in 45 minutes before reading on: design a maps service for 200 mill
 
 **Traffic pings.**
 
-- 10M navigating phones, each sending a batch of GPS points every 5 seconds: **2 million batches/s** at peak, about 100 bytes per point.
-- That's tens of GB per hour into a stream processor, reduced to speeds for about 100 million road segments.
+- 10M navigating phones, each sending a batch of GPS points every 5 seconds: **2 million batches/s** at peak. With one point a second, a batch holds 5 points at about 100 bytes each: 500 bytes.
+- 2M × 500 bytes ≈ **1 GB/s**, about **3.6 TB an hour** into Kafka and the stream processor, reduced to speeds for about 100 million road segments.
+- That sizes the ingest tier: at a comfortable 10 MB/s per partition (4.1), `gps.points` needs on the order of 100–200 partitions, and the map-matching job a matching number of workers. It's also why raw points go to the data lake compressed, and only per-segment speeds (100M small values a minute) reach routing.
 
 ## Storage Schema
 
@@ -123,7 +124,8 @@ graph LR
   ING --> K[[Kafka: gps.points]]
   K --> MM[Stream: map matching<br/>+ segment speeds]
   MM --> LS[(Live speeds)]
-  LS -->|every minute| RS
+  LS -->|every minute| CUS[Customization job<br/>per continent]
+  CUS -->|versioned metric| RS
   LS --> TT[Traffic overlay tiles<br/>short TTL]
   TT --> CDN
   MAP[(Map feature DB)] --> TB[Batch: tile rendering]
@@ -135,7 +137,7 @@ graph LR
 ```
 
 - **Display:** clients compute which tiles cover the view and fetch them by URL from the CDN. Base tiles change only with map data releases. A separate traffic overlay changes every minute.
-- **Routing:** routing servers hold the compiled graph for their region in memory. Live speeds arrive every minute and update the edge weights; historical profiles cover future times.
+- **Routing:** routing servers hold the compiled graph for their region in memory. Every minute a customization job turns live speeds into a new metric (edge and cell weights) that replicas swap in; historical profiles are used when computing ETAs for segments reached later.
 - **Traffic pipeline:** GPS points stream through Kafka into a processor that snaps them to road segments and computes current speeds.
 - **Batch pipelines:** tile rendering and graph building run on each map data release; historical profiles are recomputed from the data lake regularly.
 
@@ -182,6 +184,7 @@ export function lonLatToTile(lon: number, lat: number, z: number): { z: number; 
 }
 
 // Tiles covering a viewport: all x,y between the corner tiles.
+// (A view crossing the antimeridian has west > east and is split into two ranges first.)
 export function tilesForView(west: number, south: number, east: number, north: number, z: number) {
   const a = lonLatToTile(west, north, z), b = lonLatToTile(east, south, z);
   const tiles = [];
@@ -254,6 +257,15 @@ export function chDistance(g: ChGraph, source: number, target: number): number {
 
 Either way, the expensive structure is computed offline per map release, and the cheap weight update runs every minute with live traffic.
 
+**Who customizes.** A **customization job** per continent takes the current blended segment speeds each minute, computes the cell tables (or CCH shortcut weights) once, and publishes them as a versioned metric. Routing replicas download it and swap it in atomically, as they do with a new graph. Doing the customization on every replica would repeat the same CPU-heavy work hundreds of times, and replicas would briefly disagree about the weights.
+
+**One metric per search, time-dependent ETA after.** A CH or CRP query runs on one fixed set of weights, so it can't use a different speed for each segment depending on when the car will reach it. The common split is:
+
+1. **Choose the route** on the current customized metric (live speeds blended with history for now).
+2. **Compute the ETA** by walking the unpacked route segment by segment with `segmentSpeed(seg, now, at)` (below), where `at` is when the car reaches that segment.
+
+For short and medium trips the route chosen this way is the same one a fully time-dependent search would pick. For long trips, the alternatives can also be scored with the time-dependent ETA, and the best one offered. Fully time-dependent CH variants exist, but they're well beyond a 45-minute answer.
+
 **Serving.**
 
 - **Replicate, don't shard, within a region.** The graph is read-only between updates and fits in memory per continent, so each routing server holds a whole continent's graph, and capacity scales by adding replicas behind a load balancer. Sharding a graph across machines for one query would add network hops to a millisecond computation.
@@ -270,7 +282,7 @@ Either way, the expensive structure is computed offline per map release, and the
 2. **Anonymise:** strip user identity, assign a short-lived trip ID, and drop points near the trip's start and end, so the data can't reveal where someone lives.
 3. **Map matching:** GPS is noisy (5–20 m, worse among tall buildings), so a point can't just be snapped to the nearest road. A hidden-Markov-model matcher considers candidate segments near each point and picks the most likely sequence, using the fact that consecutive points must be connected by a plausible drive. The output is a series of (segment, entry time, exit time) traversals.
 4. **Aggregate:** each traversal gives a travel time for the segment. The processor keeps, per segment, a sliding window (say 5 minutes, by **event time**, with a watermark for late batches) and computes a robust speed (a median, so one parked delivery van doesn't fake a jam) and a sample count.
-5. **Publish:** current speeds for segments with fresh data are written to the live speed store every minute and pushed to routing servers and the traffic overlay renderer.
+5. **Publish:** current speeds for segments with fresh data are written to the live speed store every minute, read by the customization job (which produces the routing metric) and by the traffic overlay renderer.
 
 Other inputs join the same store: incidents and closures (from road authorities, user reports and detected stopped traffic), which set a segment's weight to "closed" or a heavy penalty until they expire.
 
@@ -312,7 +324,7 @@ During navigation, the client follows the route locally (it has the polyline and
 - **Load:** 10M sessions re-checking every few minutes is tens of thousands of route queries a second, the same order as fresh requests. CH queries at about a millisecond each make that affordable.
 - **Offline resilience:** the client keeps the route and nearby tiles, so a tunnel or dead zone doesn't stop guidance.
 
-### Search and geocoding
+### Search and geocoding (if asked)
 
 - **Place search** combines a text index (names, categories) with proximity: results are filtered to S2 cells around the map view or user (6.9) and ranked by relevance, distance and popularity. The same design as Yelp (11.12).
 - **Geocoding** parses an address ("77 Unter den Linden, Berlin") into components and matches them against an address index (country → city → street → house number), interpolating house numbers along a street when the exact one isn't known.
@@ -379,7 +391,7 @@ The trap: Rendering tiles on demand.
 
 **Q (High): How does live traffic get into routes, and how do you keep it from misleading drivers?**
 
-Answer: Navigating phones send anonymised GPS points into Kafka. A stream processor map-matches them to road segments and computes a median speed per segment over a 5-minute event-time window, with a sample count. Every minute, speeds go to routing servers, which update edge weights. Each segment's weight blends live and historical speed, with the live weight decaying with the measurement's age and growing with its sample count, so a cleared jam fades out and a single slow car doesn't create one. Pipeline lag is monitored, because stale "live" data is worse than none.
+Answer: Navigating phones send anonymised GPS points into Kafka. A stream processor map-matches them to road segments and computes a median speed per segment over a 5-minute event-time window, with a sample count. Every minute, a customization job turns the speeds into a new routing metric that the routing replicas swap in. Each segment's weight blends live and historical speed, with the live weight decaying with the measurement's age and growing with its sample count, so a cleared jam fades out and a single slow car doesn't create one. Pipeline lag is monitored, because stale "live" data is worse than none.
 
 The trap: Ignoring how fresh traffic data is, either trusting old live data or using only historical speeds.
 

@@ -78,7 +78,7 @@ The fix is **virtual nodes (vnodes)**: each physical node is hashed to many posi
 graph LR
   subgraph Ring["Ring with 3 virtual nodes per physical node"]
     direction LR
-    A1[A#0] --> B1[B#2] --> C1[C#0] --> A2[A#1] --> C2[C#2] --> B2[B#0] --> A3[A#2] --> C3[C#1] --> B3[B#1] --> A1
+    A1["A#0"] --> B1["B#2"] --> C1["C#0"] --> A2["A#1"] --> C2["C#2"] --> B2["B#0"] --> A3["A#2"] --> C3["C#1"] --> B3["B#1"] --> A1
   end
 ```
 
@@ -144,7 +144,7 @@ class HashRing {
 
 ### Replicas on the ring
 
-A replicated store keeps each key on RF nodes (commonly 3). The usual placement: the key's owner, plus the next RF − 1 **distinct physical** nodes clockwise. That list is the key's **preference list** (5.6). Two details matter:
+A replicated store keeps each key on RF nodes (commonly 3). RF is the replication factor that 7.2 and 5.6 call N; on this page N is already the number of nodes, so the replica count stays RF. The usual placement: the key's owner, plus the next RF − 1 **distinct physical** nodes clockwise. That list is the key's **preference list** (5.6). Two details matter:
 
 - **Skip virtual nodes of machines already chosen,** or two "replicas" can be the same physical machine, and one failure loses both copies. The `nodesFor` loop above does this.
 - **Make placement failure-domain aware.** Walk the ring but skip nodes in a rack or availability zone already used, so the three copies sit in three zones. Cassandra's `NetworkTopologyStrategy` does this per data center.
@@ -170,7 +170,7 @@ Consistent hashing balances the **number of keys** per node, assuming keys are e
 
 **Consistent hashing with bounded loads** (Mirrokni, Thorup and Zadimoghaddam, Google, 2016) adds a cap: no node may take more than (1 + ε) times the average load, say 1.25×. A request goes to its usual node on the ring; if that node is at its cap, it goes to the next node clockwise that isn't. Most requests still go to their home node, so locality stays high, and no node can be pushed far above average. Vimeo added it to HAProxy as `hash-balance-factor` for its video cache tier.
 
-The cost: placement now depends on current load, not just the key, so it suits request routing to caches and stateless-ish backends, not deciding where data is stored.
+The cost: every router needs a current view of each node's load, and placement now depends on that load, not just the key, so it suits request routing to caches and stateless-ish backends, not deciding where data is stored.
 
 ### Rendezvous hashing
 

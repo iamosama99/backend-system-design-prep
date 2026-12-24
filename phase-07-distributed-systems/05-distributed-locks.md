@@ -124,7 +124,7 @@ async function saveReport(reportId: string, body: string, fence: number): Promis
 
 Two requirements:
 
-- **The token must be strictly increasing and never reused**, even across lock service failures. A random value isn't a fencing token: the resource can't tell which of two random values is newer. A counter in a single Redis node can go backwards after a failover. Consensus-backed stores provide good tokens: ZooKeeper's transaction ID (zxid) or znode version, etcd's revision numbers.
+- **The token must be strictly increasing and never reused**, even across lock service failures. A random value isn't a fencing token: the resource can't tell which of two random values is newer. A counter in a single Redis node can go backwards after a failover. Consensus-backed stores provide good tokens: the lock znode's **czxid** (the ID of the transaction that created it) or its sequence number in ZooKeeper, and the lock key's **create revision** in etcd.
 - **The resource must check it.** A database (conditional update), an object store with conditional writes, or a service you control can. An external payment API or an email provider can't, which is why calls to them need idempotency keys (7.6) instead.
 
 With fencing, the lock becomes an efficiency mechanism (it stops most concurrent attempts) and the resource's check becomes the correctness mechanism. That's the right split.
@@ -159,9 +159,9 @@ The useful conclusions for an interview: every lease-based lock can be held by t
 
 Consensus-based stores give stronger locks:
 
-**ZooKeeper:** each contender creates an ephemeral sequential znode, such as `/locks/report-42/lock-0000000017`. The lowest sequence number holds the lock. Every other contender watches the znode immediately before its own and waits; when that one is deleted, it rechecks whether it's now lowest. Ephemeral znodes disappear when the holder's session expires (the client stops heartbeating for the session timeout), which acts as the lease. The znode's creation transaction ID is a strictly increasing fencing token. Writes are linearizable, so there's no failover gap like Redis replication.
+**ZooKeeper:** each contender creates an ephemeral sequential znode, such as `/locks/report-42/lock-0000000017`. The lowest sequence number holds the lock. Every other contender watches the znode immediately before its own and waits; when that one is deleted, it rechecks whether it's now lowest. Ephemeral znodes disappear when the holder's session expires (the client stops heartbeating for the session timeout), which acts as the lease. The znode's creation transaction ID (czxid) is a strictly increasing fencing token. Writes are linearizable, so there's no failover gap like Redis replication.
 
-**etcd:** grant a lease with a TTL and keep it alive; in a transaction, create the lock key attached to the lease only if it doesn't exist (create revision equal to 0); otherwise wait on a watch. etcd's concurrency library implements this as a mutex where contenders queue by revision. The key's revision is the fencing token. When the lease expires, etcd deletes the key, and the next contender acquires it.
+**etcd:** grant a lease with a TTL and keep it alive; in a transaction, create the lock key attached to the lease only if it doesn't exist (create revision equal to 0); otherwise wait on a watch. etcd's concurrency library implements this as a mutex where contenders queue by create revision. The lock key's create revision is the fencing token; its mod revision changes on every update, so it isn't one. When the lease expires, etcd deletes the key, and the next contender acquires it.
 
 Both still have the pause problem (a holder whose session or lease expired during a GC pause doesn't know until it next talks to the server), so they still need fencing for correctness. What they add over Redis is linearizable state, no loss on failover, and tokens that are actually ordered. The cost: a consensus write (a few milliseconds) per acquire and release, and a cluster to operate. That suits locks that are held for seconds to minutes and acquired a few times per second, not locks taken thousands of times a second per item.
 
@@ -173,7 +173,7 @@ Often a lock isn't needed at all:
 - **Unique constraints.** "Only one active subscription per user" is a unique index, not a lock.
 - **Idempotency.** If doing the work twice has the same effect as doing it once (7.6), double execution is harmless and a best-effort lock (or none) is enough.
 - **One writer per partition.** Route all operations for a given key to one consumer, for example by using the key as the Kafka partition key (5.12): each partition is consumed by exactly one consumer in a group, so operations on the same key run in order with no locking. Rebalancing can still briefly overlap two consumers, so pair it with idempotent or fenced writes (Kafka's consumer group generation number serves as a fencing token).
-- **Database locks for database work.** If the processes already share a Postgres database, `pg_try_advisory_lock(key)` or a row lock gives mutual exclusion without another system. Session-level advisory locks are released if the connection drops.
+- **Database locks for database work.** If the processes already share a Postgres database, `pg_try_advisory_lock(key)` or a row lock gives mutual exclusion without another system. Session-level advisory locks are released if the connection drops, and they break behind a connection pooler in transaction mode (PgBouncer), where the lock and unlock can run on different server connections.
 
 ### Choosing
 
@@ -200,7 +200,7 @@ Often a lock isn't needed at all:
 - etcd or ZooKeeper lock acquire: one consensus write, about 1–10 ms in a region.
 - Typical lease: 10–30 seconds, renewed every third of the TTL.
 - Garbage collection pauses: milliseconds normally, but seconds (occasionally much longer) on large heaps or under memory pressure; VM pauses and live migration can add seconds.
-- ZooKeeper session timeout: between 2 and 20 times `tickTime`, which defaults to 2 s, so 4–40 s.
+- ZooKeeper session timeout: between 2 and 20 times `tickTime`; with the commonly configured `tickTime` of 2 s, that's 4–40 s.
 - Redlock: usually 5 independent Redis primaries; the lock needs 3.
 
 ## Gotchas
@@ -225,7 +225,7 @@ The trap: presenting `SET NX` with a TTL as a correct mutex.
 
 **Q (High): A client acquires a lock, then has a 30-second GC pause, longer than the lock's TTL. What happens, and how do you make it safe?**
 
-Answer: The lock expires during the pause and another client acquires it and starts writing. The first client resumes still believing it holds the lock, because nothing tells it otherwise until it next talks to the lock service, and its write lands too: two holders, corrupted data. Checking the lock before writing doesn't help, since the pause can happen right after the check. The fix is fencing: the lock service issues a strictly increasing token with each grant (etcd revision, ZooKeeper zxid), the client sends it with each write, and the resource rejects writes with a token lower than the highest it has seen. The new holder's first write locks the old holder out.
+Answer: The lock expires during the pause and another client acquires it and starts writing. The first client resumes still believing it holds the lock, because nothing tells it otherwise until it next talks to the lock service, and its write lands too: two holders, corrupted data. Checking the lock before writing doesn't help, since the pause can happen right after the check. The fix is fencing: the lock service issues a strictly increasing token with each grant (etcd create revision, ZooKeeper czxid), the client sends it with each write, and the resource rejects writes with a token lower than the highest it has seen. The new holder's first write locks the old holder out.
 
 The trap: a lock with an expiry but no fencing token, relying on the holder to notice it lost the lock.
 
@@ -249,7 +249,7 @@ The trap: saying Redlock "fixes" the pause problem. No lease-based lock can.
 
 **Q (Medium): How do ZooKeeper or etcd locks differ from Redis locks?**
 
-Answer: They run on consensus, so the lock state is linearizable and survives node failures without the asynchronous-replication gap. In ZooKeeper, each contender creates an ephemeral sequential znode; the lowest holds the lock, each waiter watches its predecessor, and the znode vanishes when the holder's session expires. In etcd, a contender creates a key attached to its lease only if absent, and others watch it. Both provide a strictly increasing number (zxid, revision) to use as a fencing token. They're slower (a consensus write per operation) and need a cluster to operate, and a paused holder still doesn't know its session expired, so the resource must still check the token.
+Answer: They run on consensus, so the lock state is linearizable and survives node failures without the asynchronous-replication gap. In ZooKeeper, each contender creates an ephemeral sequential znode; the lowest holds the lock, each waiter watches its predecessor, and the znode vanishes when the holder's session expires. In etcd, a contender creates a key attached to its lease only if absent, and others watch it. Both provide a strictly increasing number (the znode's czxid or sequence number, the key's create revision) to use as a fencing token. They're slower (a consensus write per operation) and need a cluster to operate, and a paused holder still doesn't know its session expired, so the resource must still check the token.
 
 The trap: assuming a consensus-based lock removes the need for fencing.
 

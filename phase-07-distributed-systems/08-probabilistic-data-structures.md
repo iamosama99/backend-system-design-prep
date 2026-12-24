@@ -52,7 +52,7 @@ graph LR
 
 So a Bloom filter has **false positives** (it says "maybe" for an item never added) but **no false negatives** (it never says "no" for an item that was added). That asymmetry decides where it can be used: the "no" answer is certain and lets you skip work; the "maybe" answer has to be acceptable as is, or be checked against the real data.
 
-**Sizing.** For n items and a target false-positive rate p:
+**Sizing.** After n items are added to m bits with k hashes, the false-positive rate is about p ≈ (1 − e^(−kn/m))^k: the chance that all k bits an absent item checks are already set. It rises steeply as n grows past what m was sized for. Choosing m and k to minimize it for a target p gives:
 
 - bits needed: m = −n · ln(p) / (ln 2)², about **9.6 bits per item at 1%**, 14.4 at 0.1%;
 - best number of hash functions: k = (m/n) · ln 2, about **7 at 1%**, 10 at 0.1%;
@@ -74,20 +74,23 @@ class BloomFilter {
     this.bits = new Uint8Array(Math.ceil(this.m / 8));
   }
 
-  // k positions from two hashes: h1 + i·h2 (Kirsch–Mitzenmacher). Use a fast non-crypto hash in production.
+  // k positions from two 64-bit hashes: h1 + i·h2 (Kirsch–Mitzenmacher). BigInt keeps this exact when m
+  // is billions of bits, beyond 32-bit integer math. Use a fast non-crypto hash in production.
   private positions(item: string): number[] {
     const d = createHash("sha256").update(item).digest();
-    const h1 = d.readUInt32BE(0);
-    const h2 = d.readUInt32BE(4) | 1;
-    return Array.from({ length: this.k }, (_, i) => (h1 + i * h2) % this.m);
+    const h1 = d.readBigUInt64BE(0);
+    const h2 = d.readBigUInt64BE(8) | 1n;
+    const m = BigInt(this.m);
+    return Array.from({ length: this.k }, (_, i) => Number((h1 + BigInt(i) * h2) % m));
   }
 
+  // Plain division, not >> and &, which are 32-bit and would wrap for positions past 2^31.
   add(item: string): void {
-    for (const p of this.positions(item)) this.bits[p >> 3] |= 1 << (p & 7);
+    for (const p of this.positions(item)) this.bits[Math.floor(p / 8)] |= 1 << (p % 8);
   }
 
   mightContain(item: string): boolean {
-    return this.positions(item).every((p) => (this.bits[p >> 3] & (1 << (p & 7))) !== 0);
+    return this.positions(item).every((p) => (this.bits[Math.floor(p / 8)] & (1 << (p % 8))) !== 0);
   }
 }
 ```
@@ -268,7 +271,7 @@ The trap: needing deletes from a standard Bloom filter and clearing bits anyway.
 
 **Q (Medium): How would you find the top 100 trending hashtags in a stream of millions of posts per minute?**
 
-Answer: Partition the stream (Kafka) across workers. On each, keep a Count-Min Sketch for the current time window plus a min-heap of the top 100: for each hashtag, update the sketch, estimate its count, and if it beats the heap's minimum, insert or update it. Each window's sketch is a fixed size (tens of KB), and sketches from different workers merge by adding counters, as do their candidate lists. For "the last hour", keep one sketch per minute and combine the latest 60. Count-Min only overestimates, and only by a fraction of the total count, so heavy hitters are ranked accurately; rare hashtags aren't, but they don't matter for a top 100 (11.19).
+Answer: Partition the stream (Kafka) across workers. On each, keep a Count-Min Sketch for the current time window plus a min-heap of the top 100: for each hashtag, update the sketch, estimate its count, and if it beats the heap's minimum, insert or update it. Each window's sketch is a fixed size (tens of KB), and their results combine in one of two ways. If the stream is partitioned by hashtag, each worker's top 100 is final for its hashtags, and a merger takes the top 100 of their union. If it's partitioned randomly, the sketches merge by adding counters, and the merger re-estimates the union of all candidate lists against the merged sketch. For "the last hour", keep one sketch per minute and combine the latest 60. Count-Min only overestimates, and only by a fraction of the total count, so heavy hitters are ranked accurately; rare hashtags aren't, but they don't matter for a top 100 (11.19).
 
 The trap: keeping an exact counter for every hashtag ever seen, most of which appear once.
 

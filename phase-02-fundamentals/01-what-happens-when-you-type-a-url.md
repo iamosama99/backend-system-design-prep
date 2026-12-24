@@ -41,7 +41,7 @@ With an IP address in hand, the browser opens a TCP connection to the server (or
 
 ### 3. TLS handshake
 
-For HTTPS (which is effectively all production traffic now), a TLS handshake follows: the client and server negotiate a cipher suite, the server presents its certificate, and they derive a shared session key. TLS 1.3 does this in one round trip (down from two in TLS 1.2); TLS 1.3 with session resumption can do it in zero additional round trips (0-RTT). See 2.3 for the handshake's steps and the 0-RTT replay trap.
+For HTTPS (which is effectively all production traffic now), a TLS handshake follows: the client and server negotiate a cipher suite, the server presents its certificate, and they derive a shared session key. TLS 1.3 does this in one round trip (down from two in TLS 1.2). When the client is resuming an earlier session and the server accepts early data, the client can send its request in the first TLS message (0-RTT), so TLS adds no round trip. The TCP handshake's round trip is still paid either way. See 2.3 for the handshake's steps and the 0-RTT replay trap.
 
 ### 4. The request reaches infrastructure, not "the server"
 
@@ -69,7 +69,7 @@ The response retraces the same hops in reverse, and the TCP connection is usuall
 
 ### Where the time goes
 
-For a cold cache, uncached DNS, and a fresh TLS connection, a rough budget looks like: DNS (tens of ms, often 0 if cached) + TCP handshake (one RTT) + TLS handshake (one RTT, or 0 with resumption) + server processing + database round trip + network transfer. Each of these is a separate line item you can estimate (4.1) — "it depends on the network" is not a complete answer.
+For a cold cache, uncached DNS, and a fresh TLS connection, a rough budget looks like: DNS (tens of ms, often 0 if cached) + TCP handshake (one RTT) + TLS handshake (one RTT, or 0 with resumption plus 0-RTT early data) + server processing + database round trip + network transfer. Each of these is a separate line item you can estimate (4.1) — "it depends on the network" is not a complete answer.
 
 The round-trip time to the server decides how much the setup costs, so the same page feels very different depending on where the user is:
 
@@ -112,7 +112,7 @@ This topic has no trade-offs of its own — it's a map. Its value is letting you
 
 - DNS lookup (uncached): tens of milliseconds, highly variable; cached: ~0.
 - TCP handshake: 1 round trip.
-- TLS 1.3 handshake: 1 round trip (0 with valid session resumption).
+- TLS 1.3 handshake: 1 round trip (0 when a resumed session sends 0-RTT early data; TCP's round trip still applies).
 - Same-datacenter round trip: under 1 ms. Cross-region round trip: 50–150 ms depending on distance.
 - See 4.1 for the full table of latency numbers worth memorizing.
 
@@ -143,11 +143,11 @@ Answer: The first request pays for an uncached DNS lookup, a fresh TCP handshake
 
 The trap: assuming the slowdown is server-side processing, when most of it is connection setup that happens before the server does any work.
 
-**Q (Medium): Where does TLS typically terminate, and why does that matter?**
+**Q (Medium): Your app servers log the same few IP addresses as the source of every request. Why, and how do you get the real client IP?**
 
-Answer: Often at the load balancer or a dedicated edge/CDN layer, not at the application server — this offloads expensive cryptographic work from app servers and lets one place manage certificates. It matters because traffic between the termination point and the app server may then be plaintext (acceptable inside a trusted private network, a compliance problem if not), and because whoever terminates TLS is the one who sees the real client IP unless it's forwarded explicitly (e.g. via `X-Forwarded-For`).
+Answer: Every hop that ends the client's TCP connection and opens a new one to the next hop (a CDN edge, an L7 load balancer, a reverse proxy) becomes the source address the next hop sees. That has nothing to do with where TLS ends: a proxy that passes TLS through untouched still hides the client's address if it proxies the TCP connection. The original address has to be carried explicitly: HTTP proxies add it to an `X-Forwarded-For` (or the standard `Forwarded`) header, and L4 proxies that don't parse HTTP use the PROXY protocol, which prepends the client's address to the connection. The app should trust only the addresses added by its own infrastructure, which means reading the entry appended by the last trusted proxy, not the first one in the list.
 
-The trap: assuming TLS termination has no implications for the rest of the request path — it changes who sees plaintext and who sees the original client IP.
+The trap: reading the leftmost `X-Forwarded-For` entry as the client IP. Any client can send that header with a made-up value, so rate limits or IP allow-lists keyed on it can be bypassed. The edge must overwrite or append to it, and the app must read what the edge added.
 
 **Q (Medium): You say "the request reaches the server". What does it actually reach in a production system?**
 
@@ -165,13 +165,15 @@ The trap: assuming every request reaches the application, which breaks capacity 
 
 Answer: TCP and TLS solve different problems at different layers. TCP (transport layer) establishes a reliable, ordered byte stream between two IPs and ports, with no idea what will be sent over it. TLS (above transport) then negotiates encryption on top of that already-established stream. They're layered rather than combined so the same TCP connection mechanism works whether or not TLS runs on top of it, though QUIC (HTTP/3) does combine transport and encryption setup into fewer round trips — see 2.2 and 2.3.
 
-The trap: assuming HTTP/3's faster setup means TCP and TLS merged — it actually replaces TCP with QUIC (over UDP), which folds connection and encryption setup together.
+The trap: saying the browser could send its TLS hello alongside the SYN to save a round trip. The hello needs an established connection to travel on, so the two handshakes run one after the other; only TCP Fast Open (data in the SYN, on a repeat visit) or QUIC (one handshake for both) removes that extra round trip.
 
 ## Self-Assessment
 
 - [ ] I can list, in order, every hop between a browser and a database response, without skipping any.
 - [ ] I can say which of those hops disappear on a warm connection and why.
 - [ ] I can point to the exact hop a given optimization (CDN, connection pooling, HTTP/3) affects.
+- [ ] I can estimate time to first byte for a distant user by counting round trips, and say how much a nearby edge saves.
+- [ ] I can explain why the app sees a proxy's IP and how the real client IP is passed on safely.
 
 ## Links
 

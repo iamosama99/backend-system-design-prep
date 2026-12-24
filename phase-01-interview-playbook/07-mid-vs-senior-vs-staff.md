@@ -20,11 +20,11 @@ The same prompt ("design TinyURL") is given to candidates at very different leve
 
 ### What each level must show
 
-A **mid-level** candidate needs to produce a correct, complete design for a well-scoped problem: the right storage choice for the access pattern, a sensible architecture, no glaring single point of failure, and the ability to explain it clearly. This is already a real bar — most of the content on this topic's Gotchas (1.6) is about failing to clear it.
+A **mid-level** candidate needs to produce a correct, complete design for a well-scoped problem: the right storage choice for the access pattern, a sensible architecture, no glaring single point of failure, and the ability to explain it clearly. This is already a real bar — most of the mistakes in 1.6 are ways of failing to clear it. A mid-level candidate can still pass if the interviewer has to steer them with a few hints.
 
-A **senior** candidate is expected to do all of that and also: discuss what happens when individual components fail, present real alternatives for the major decisions with their trade-offs (1.5), and go genuinely deep on at least one component the problem calls for, not just describe it at a surface level. Depth here usually means engaging with a specific mechanism — the race condition in a rate limiter, the replication lag anomaly in a particular read pattern — not just naming that the mechanism exists.
+A **senior** candidate is expected to do all of that and also: discuss what happens when individual components fail, present real alternatives for the major decisions with their trade-offs (1.5), and go genuinely deep on at least one component the problem calls for, not just describe it at a surface level. Depth here usually means engaging with a specific mechanism — the race condition in a rate limiter, the replication lag anomaly in a particular read pattern — not just naming that the mechanism exists. A senior candidate is also expected to drive: finding the bottlenecks and failure modes without being prompted, rather than waiting for the interviewer's hints.
 
-A **staff** candidate is expected to add a layer beyond the system itself: cost awareness (3.8), operability (can this be run and debugged by an on-call engineer at 3am), how the design evolves as scale grows by an order of magnitude or as requirements change, and — where relevant — the organizational implications of a design choice (does this require a new team, does it create a dependency between two teams that didn't have one before). Staff-level signal is as much about judgment on what *not* to build yet as it is about technical depth.
+A **staff** candidate is expected to add a layer beyond the system itself: cost awareness (3.8), operability (can this be run and debugged by an on-call engineer at 3am), how the design evolves as scale grows by an order of magnitude or as requirements change, and — where relevant — the organizational implications of a design choice (does this require a new team, does it create a dependency between two teams that didn't have one before). A staff candidate also shapes the problem itself: questioning a requirement that makes the design much harder for little value, and describing how to get from the system that exists today to the new one (a migration plan, not just an end state). Staff-level signal is as much about judgment on what *not* to build yet as it is about technical depth. Interviewers rate against a level, so a correct design that shows none of these layers is often offered one level down rather than rejected outright.
 
 ```mermaid
 graph TD
@@ -43,6 +43,8 @@ Breadth — covering every part of RESHADED reasonably — matters at every leve
 The failure mode in both directions is common: a senior candidate who stays entirely at the level of boxes and arrows, never going deep on anything, under-signals relative to the bar for that level even with a technically correct design. A candidate — often one who's over-prepared on one topic — who goes deep on a niche area before the end-to-end design even works signals poor judgment about sequencing, which itself undercuts the depth they're trying to show. The fix in both cases is the same: get the full design to a working state first, then go deep where the problem (not your personal specialty) calls for it.
 
 A staff candidate who never mentions cost, operability, or evolution — staying entirely at the technical design level the whole session — under-signals for that level even if the technical design itself is excellent, because staff-level judgment is specifically about the layer above the technical design.
+
+**Check yourself:** You're interviewing for senior, the end-to-end design works at minute 20, and you know LSM compaction well. When is it right to bring compaction up, and when is it a niche detour?
 
 ## Trade-offs
 
@@ -75,11 +77,11 @@ Answer: Volunteer it at natural points — after proposing a multi-region or hea
 
 The trap: Assuming that because the interviewer didn't ask about cost or operability, it isn't part of what's being evaluated.
 
-**Q (Medium): A mid-level candidate goes unusually deep on a database internals topic (say, LSM tree compaction) that the problem doesn't really call for. Is that a good sign?**
+**Q (Medium): A candidate goes deep on a database internals topic (say, LSM tree compaction) at minute 12, before the end-to-end design is drawn. Is that a good sign?**
 
 Answer: Not necessarily — depth that doesn't serve the problem at hand can read as a memorized topic surfacing regardless of fit, rather than judgment about what this specific design needs. If the end-to-end design is also complete and correct, the extra depth is a bonus; if it came at the cost of an unfinished design, it's a sequencing mistake that outweighs the depth shown.
 
-The trap: Assuming any depth, regardless of relevance, is automatically a positive signal.
+The trap: Diving into compaction at minute 12, while the read path still isn't drawn, because it's the topic the candidate knows best, and running out of time with the end-to-end design unfinished.
 
 **Q (Medium): What does "evolution over time" mean as a staff-level topic, concretely?**
 

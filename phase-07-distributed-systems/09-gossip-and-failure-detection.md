@@ -56,10 +56,11 @@ The **phi (φ) accrual detector** (Hayashibara and others, 2004) replaces "dead 
 
 φ = −log₁₀(probability that a heartbeat would arrive this late or later, given recent history)
 
-So φ = 1 means there's about a 10% chance the node is fine and the heartbeat is just late; φ = 2 means 1%; φ = 8 means about one in a hundred million. Applications pick a threshold (Cassandra and Akka both default to 8) and act when φ exceeds it.
+So φ = 1 means a live node's heartbeat would arrive this late about 10% of the time; φ = 2 means 1%; φ = 8 means about one in a hundred million. That's how often suspecting at this point would be a mistake, if the recent history is representative. Applications pick a threshold (Cassandra and Akka both default to 8) and act when φ exceeds it.
 
 ```typescript
-// Phi accrual detector, assuming roughly normal heartbeat intervals.
+// Phi accrual detector, assuming roughly normal heartbeat intervals, as Akka does. Cassandra instead
+// assumes exponential inter-arrival times, so its phi depends only on the mean interval.
 class PhiAccrualDetector {
   private intervals: number[] = [];
   private last?: number;
@@ -107,12 +108,12 @@ graph LR
     A1((A knows X)) --> B1((B))
   end
   subgraph Round2["Round 2"]
-    A2((A)) --> C2((C))
+    A2((A knows X)) --> C2((C))
     B2((B knows X)) --> D2((D))
   end
   subgraph Round3["Round 3"]
-    A3((A)) --> E3((E))
-    B3((B)) --> F3((F))
+    A3((A knows X)) --> E3((E))
+    B3((B knows X)) --> F3((F))
     C3((C knows X)) --> G3((G))
     D3((D knows X)) --> H3((H))
   end

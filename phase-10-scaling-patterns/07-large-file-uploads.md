@@ -5,10 +5,9 @@
 | | |
 |---|---|
 | Direct to storage | The API authorizes and returns presigned URLs; bytes go straight from the client to the blob store, never through app servers |
-| Multipart and resumable | Split the file into parts (8–64 MB), upload them in parallel, retry only failed parts, and resume after a drop by asking which parts the store already has |
-| Checksums | A checksum per part catches corruption in transit; a whole-file hash computed by the client verifies the assembled object and enables deduplication |
+| Multipart, resumable, checksummed | Split the file into parts (8–64 MB), upload them in parallel with a checksum each, retry only failed parts, and resume after a drop by asking which parts the store already has. A whole-file checksum verifies the assembled object; a whole-file hash enables dedup |
 | Processing after upload | A storage event queues asynchronous work: validation, malware and content scanning, thumbnails, transcoding. Nothing is served until it passes |
-| Upload state | An explicit state machine (initiated → uploading → uploaded → processing → ready, or failed or expired) so "the bytes arrived" and "the file is usable" are never confused |
+| Upload state | An explicit state machine (pending → uploaded → processing → available, or rejected, failed or expired) so "the bytes arrived" and "the file is usable" are never confused |
 | Biggest traps | Proxying gigabytes through app servers; no resume, so a dropped connection restarts a 5 GB upload; no state machine, so "uploaded" and "processed" get confused |
 
 ## What Is This?
@@ -44,8 +43,8 @@ sequenceDiagram
   participant S as Blob store
   participant Q as Queue
   participant W as Processing workers
-  C->>API: POST /uploads {name, size, sha256, type}
-  API->>DB: insert upload (initiated), check quota, dedup by hash
+  C->>API: POST /uploads with name, size, sha256, type
+  API->>DB: insert upload (pending), check quota, dedup by hash
   API->>S: CreateMultipartUpload
   API-->>C: uploadId, partSize, presigned URLs for parts 1..N
   par parts in parallel
@@ -53,12 +52,12 @@ sequenceDiagram
     C->>S: PUT part 2
     C->>S: PUT part N
   end
-  C->>API: POST /uploads/{id}/complete {parts + checksums}
-  API->>S: CompleteMultipartUpload
+  C->>API: POST /uploads/id/complete with whole-file checksum
+  API->>S: ListParts, check total size, then CompleteMultipartUpload
   API->>DB: state = uploaded (conditional)
   S-->>Q: object-created event
   Q->>W: scan, validate, thumbnails, transcode
-  W->>DB: state = ready (or rejected / failed)
+  W->>DB: state = available (or rejected / failed)
   API-->>C: status via polling, push or webhook
 ```
 
@@ -79,7 +78,7 @@ A large file is uploaded as **parts**:
 3. **Complete:** the client (via the API) sends the list of part numbers and their ETags or checksums; the store assembles them into one object. Until then, the object doesn't exist.
 4. **Abort or expire:** abandoned uploads are aborted explicitly or by a lifecycle rule, since uploaded parts are stored and billed until then.
 
-**Choosing a part size.** S3, for example, allows parts of 5 MiB to 5 GiB and at most 10,000 parts per upload. So the part size must be at least file size ÷ 10,000 (2 MB for a 20 GB file), and in practice 8–64 MB: small enough that a lost part is cheap to redo on a poor connection, large enough that per-request overhead is negligible. Mobile clients on flaky networks favour smaller parts; data-center transfers favour larger ones.
+**Choosing a part size.** S3, for example, allows parts of 5 MiB to 5 GiB and at most 10,000 parts per upload. So the part size must be at least file size ÷ 10,000 (10 MB for a 100 GB file) and never below 5 MiB, and in practice 8–64 MB: small enough that a lost part is cheap to redo on a poor connection, large enough that per-request overhead is negligible. Mobile clients on flaky networks favour smaller parts; data-center transfers favour larger ones.
 
 **Resuming** is what makes large uploads work in the real world. A connection drop, app restart or laptop sleep should cost at most the parts in flight:
 
@@ -93,37 +92,69 @@ Alternatives with the same idea: the open **tus** protocol (the client asks the 
 ```typescript
 // Upload API (control path only: no file bytes pass through here).
 import {
-  S3Client, CreateMultipartUploadCommand, UploadPartCommand, ListPartsCommand, CompleteMultipartUploadCommand,
+  S3Client, CreateMultipartUploadCommand, UploadPartCommand, ListPartsCommand, CompleteMultipartUploadCommand, Part,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 const s3 = new S3Client({});
 const BUCKET = "uploads-staging";
-const PART_SIZE = 16 * 1024 * 1024;
+const MiB = 1024 * 1024;
+const MAX_PARTS = 10_000;
+
+// 16 MiB by default; larger when the file would otherwise need more than 10,000 parts.
+const partSizeFor = (size: number) => Math.max(16 * MiB, Math.ceil(size / MAX_PARTS / MiB) * MiB);
 
 export async function createUpload(user: User, req: { name: string; size: number; sha256: string; type: string }) {
   await quotas.assertCanStore(user.id, req.size);
-  const existing = await files.findReadyByHash(user.id, req.sha256);
+  const existing = await files.findAvailableByHash(user.id, req.sha256);
   if (existing) return { duplicateOf: existing.id };            // per-user dedup: no bytes to send
 
   const uploadId = crypto.randomUUID();
   const key = `t/${user.tenantId}/${uploadId}`;                 // server-chosen, unguessable key
   const mp = await s3.send(new CreateMultipartUploadCommand({
-    Bucket: BUCKET, Key: key, ContentType: req.type, ChecksumAlgorithm: "SHA256",
+    Bucket: BUCKET, Key: key, ContentType: req.type,
+    ChecksumAlgorithm: "CRC64NVME", ChecksumType: "FULL_OBJECT", // the store can then verify the whole object
   }));
-  const parts = Math.ceil(req.size / PART_SIZE);
-  await uploadsDb.insert({ id: uploadId, userId: user.id, key, s3UploadId: mp.UploadId!, size: req.size,
-                           sha256: req.sha256, parts, state: "initiated", expiresAt: Date.now() + 24 * 3600_000 });
-  return { uploadId, partSize: PART_SIZE, urls: await presignParts(key, mp.UploadId!, range(1, parts)) };
+  const partSize = partSizeFor(req.size);
+  const parts = Math.ceil(req.size / partSize);
+  await uploadsDb.insert({ id: uploadId, userId: user.id, key, s3UploadId: mp.UploadId!, size: req.size, partSize,
+                           sha256: req.sha256, parts, state: "pending", expiresAt: Date.now() + 24 * 3600_000 });
+  return { uploadId, partSize, urls: await presignParts(key, mp.UploadId!, range(1, parts)) };
 }
 
 export async function resumeUpload(user: User, uploadId: string) {
   const up = await uploadsDb.getOwned(uploadId, user.id);
-  if (!["initiated", "uploading"].includes(up.state)) throw new Conflict(up.state);
-  const listed = await s3.send(new ListPartsCommand({ Bucket: BUCKET, Key: up.key, UploadId: up.s3UploadId }));
-  const have = new Set((listed.Parts ?? []).map((p) => p.PartNumber));  // the store's view is authoritative
+  if (up.state !== "pending") throw new Conflict(up.state);
+  const have = new Set((await listAllParts(up)).map((p) => p.PartNumber)); // the store's view is authoritative
   const missing = range(1, up.parts).filter((n) => !have.has(n));
-  return { partSize: PART_SIZE, urls: await presignParts(up.key, up.s3UploadId, missing) }; // fresh URLs
+  return { partSize: up.partSize, urls: await presignParts(up.key, up.s3UploadId, missing) }; // fresh URLs
+}
+
+export async function completeUpload(user: User, uploadId: string, wholeFileCrc64: string) {
+  const up = await uploadsDb.getOwned(uploadId, user.id);
+  const parts = await listAllParts(up);
+  const total = parts.reduce((sum, p) => sum + (p.Size ?? 0), 0);
+  // Per-part URLs can't cap the total, so check it here, or a client could declare 1 MB and upload 50 GB.
+  if (parts.length !== up.parts || total !== up.size) throw new BadRequest("parts don't match the declared size");
+  await s3.send(new CompleteMultipartUploadCommand({
+    Bucket: BUCKET, Key: up.key, UploadId: up.s3UploadId,
+    ChecksumType: "FULL_OBJECT", ChecksumCRC64NVME: wholeFileCrc64, // rejected if the assembled object differs
+    MultipartUpload: { Parts: parts.map((p) => ({ PartNumber: p.PartNumber, ETag: p.ETag, ChecksumCRC64NVME: p.ChecksumCRC64NVME })) },
+  }));
+  await uploadsDb.transition(uploadId, "pending", "uploaded"); // UPDATE ... WHERE id = ? AND state = 'pending'
+}
+
+async function listAllParts(up: UploadRow): Promise<Part[]> {
+  const parts: Part[] = [];
+  let marker: string | undefined;
+  do {                                                          // ListParts returns at most 1,000 parts per call
+    const page = await s3.send(new ListPartsCommand({
+      Bucket: BUCKET, Key: up.key, UploadId: up.s3UploadId, PartNumberMarker: marker,
+    }));
+    parts.push(...(page.Parts ?? []));
+    marker = page.IsTruncated ? page.NextPartNumberMarker : undefined;
+  } while (marker);
+  return parts;
 }
 
 async function presignParts(key: string, s3UploadId: string, partNumbers: number[]) {
@@ -139,8 +170,9 @@ async function presignParts(key: string, s3UploadId: string, partNumbers: number
 
 Bytes get corrupted: flaky networks, buggy proxies, memory errors on devices. Checksums detect it at each stage:
 
-- **Per part:** the client computes a checksum (CRC32C, SHA-256 or MD5) of each part and sends it with the upload; the store recomputes and rejects a mismatched part, which the client re-sends. S3 accepts `x-amz-checksum-*` headers for this, and the classic `Content-MD5` header works the same way.
-- **Whole file:** the client computes a hash of the entire file (SHA-256) before uploading and sends it when creating the upload. After assembly, the server verifies it: either from a full-object checksum the store computes, or by reading the object in a processing step. This also gives a stable content identity for deduplication.
+- **Per part:** the client computes a checksum (CRC32C, CRC64NVME, SHA-256 or MD5) of each part and sends it with the upload; the store recomputes and rejects a mismatched part, which the client re-sends. S3 accepts `x-amz-checksum-*` headers for this, and the classic `Content-MD5` header works the same way.
+- **Whole file, for integrity:** the store can verify the assembled object only for checksum types it can combine from the parts. On S3, multipart uploads support a **full-object** checksum only for CRC algorithms (CRC64NVME, CRC32, CRC32C); with SHA-256 or SHA-1 you get a **composite** checksum, a checksum of the part checksums that ends in `-N` and matches no hash you can compute locally from the file. So send a whole-file CRC on completion (as in the code above) and let the store reject a mismatch.
+- **Whole file, for identity:** the client also sends a SHA-256 of the entire file when creating the upload, used for deduplication. The store doesn't verify it on multipart uploads, so a processing step re-hashes the object and rejects a mismatch before the hash is trusted for dedup.
 - **Don't treat a multipart ETag as the file's hash.** On S3, the ETag of a multipart object is derived from the parts' MD5s and the part count (it ends in `-N`), not the MD5 of the whole file, so comparing it to a locally computed MD5 always fails. Use explicit checksums.
 - **On download,** clients can verify against the stored hash, and range requests let them resume downloads too.
 
@@ -156,7 +188,7 @@ graph LR
   M -->|clean| P[Process: strip EXIF,<br/>thumbnails, variants,<br/>transcode renditions]
   M -->|flagged| QU[(Quarantine)]
   P --> O[(Serving bucket + CDN)]
-  P --> DB[(Mark ready,<br/>store variant keys)]
+  P --> DB[(Mark available,<br/>store variant keys)]
 ```
 
 - **Trigger:** the blob store's object-created event (or the API's complete call) puts a job on a queue (5.11). Workers pick it up; the client gets a "processing" status.
@@ -173,22 +205,21 @@ An upload passes through several stages owned by different components: the clien
 
 ```mermaid
 stateDiagram-v2
-  [*] --> initiated: upload created
-  initiated --> uploading: first part received
-  uploading --> uploaded: complete succeeded, checksum ok
+  [*] --> pending: API creates the upload
+  pending --> uploaded: API completes it, size and checksum ok
   uploaded --> processing: worker picked it up
-  processing --> ready: all variants produced
+  processing --> available: all variants produced
   processing --> rejected: failed scan or validation
   processing --> failed: processing error after retries
-  initiated --> expired: no completion before deadline
-  uploading --> expired: no completion before deadline
+  pending --> expired: no completion before deadline
   failed --> processing: retry
 ```
 
 Rules:
 
+- **Names match 5.14:** `pending` and `available` are the two states there; this page splits what 5.14 calls verification into `uploaded` and `processing`, and adds the failure states. Upload progress ("43%") comes from the client while the record is `pending`; the store sends no per-part events, so no state depends on them.
 - **One state field, explicit transitions,** each applied with a conditional update (`UPDATE uploads SET state = 'processing' WHERE id = ? AND state = 'uploaded'`), so duplicate events and racing workers can't move it backwards or skip steps (10.5).
-- **Only `ready` is visible** to other users, feeds and shares. The uploader's UI shows the real state ("uploading 43%", "processing", "ready", "couldn't process this file").
+- **Only `available` is visible** to other users, feeds and shares. The uploader's UI shows the real state ("uploading 43%", "processing", "ready to watch", "couldn't process this file").
 - **Tell the client** when the state changes: polling a status endpoint, a push over an existing connection (10.6), or a webhook for API customers (8.3).
 - **Clean up stuck states:** a lifecycle rule aborts incomplete multipart uploads after a few days; a periodic job expires uploads past their deadline and deletes their parts; a reconciliation job finds objects with no record and records with no object (5.14). Alert on uploads stuck in `processing` beyond a threshold.
 
@@ -196,7 +227,7 @@ Rules:
 
 Many uploads are files the system already has: the same video reposted, the same installer synced by thousands of users, a file moved between folders. Identifying content by its hash avoids storing and transferring it again:
 
-- **Whole-file dedup:** the client sends the file's SHA-256 when creating the upload. If a `ready` file with that hash exists, the API creates a new file record pointing to the existing object and skips the upload entirely: an "instant upload".
+- **Whole-file dedup:** the client sends the file's SHA-256 when creating the upload. If an `available` file with that hash exists, the API creates a new file record pointing to the existing object and skips the upload entirely: an "instant upload".
 - **Chunk-level dedup:** split files into chunks (fixed size, such as 4 MB, or content-defined chunking so an insertion doesn't shift every later chunk boundary), hash each chunk, and store chunks by hash. A file becomes a list of chunk hashes. Uploading a new version of a large file sends only the chunks that changed; identical chunks across users and files are stored once. This is the core of sync products like Dropbox (11.10).
 - **Reference counting and garbage collection:** a stored object or chunk may be used by many files, so deleting one file must not delete the content. Track references and delete content only when the count reaches zero, with a delay and a periodic sweep to catch mistakes.
 
@@ -222,7 +253,7 @@ Security matters with cross-user dedup:
 - S3 multipart limits: parts of 5 MiB to 5 GiB (the last part may be smaller), at most 10,000 parts per upload; single PUTs up to 5 GiB. Other object stores have similar limits.
 - Typical part sizes: 8–64 MB; parallel parts per client: 4–8.
 - Upload time: a 5 GB file at 20 Mbps (a decent mobile uplink) takes about 33 minutes; at 1 Gbps, about 40 seconds. Long transfers make resume essential.
-- Proxy cost: one 1 Gbps app server can move about 125 MB/s in total, so a handful of concurrent large uploads saturates it.
+- Proxy cost: one 1 Gbps app server moves about 125 MB/s in total, so the fleet's upload capacity is set by its network cards, shared with all its other traffic, not by the blob store.
 - Presigned URL lifetimes: minutes to an hour for parts; issue fresh ones on resume.
 - Dropbox-style chunking: block sizes of a few MB (Dropbox has described 4 MB blocks) hashed with SHA-256.
 - Lifecycle rule for incomplete multipart uploads: abort after a few days (for example 3–7).
@@ -231,7 +262,7 @@ Security matters with cross-user dedup:
 
 - **Proxying gigabytes through app servers.** Upload bandwidth, memory and long-lived connections overwhelm a fleet sized for small requests, uploads hit load-balancer timeouts and body limits, and every deploy kills uploads in progress. Authorize in the API and let clients upload directly to the blob store with presigned URLs.
 - **No resume, so a dropped connection restarts a 5 GB upload.** On mobile networks, long single requests rarely finish. Use multipart uploads, persist the upload ID and completed parts on the client, ask the store which parts it has on resume, and re-issue presigned URLs for the rest.
-- **No state machine, so "uploaded" and "processed" get confused.** Files appear before transcoding or scanning finishes, jobs run on incomplete uploads, and failed files get shared. Track explicit states with conditional transitions, show the real state to users, and expose only `ready` files.
+- **No state machine, so "uploaded" and "processed" get confused.** Files appear before transcoding or scanning finishes, jobs run on incomplete uploads, and failed files get shared. Track explicit states with conditional transitions, show the real state to users, and expose only `available` files.
 - **Trusting the file extension or `Content-Type`** instead of inspecting content.
 - **Serving files before malware and content scanning,** or from the same bucket they were uploaded to.
 - **No lifecycle rule for incomplete multipart uploads,** paying for orphaned parts forever.
@@ -245,7 +276,7 @@ Security matters with cross-user dedup:
 
 **Q (High): How would you let users upload multi-gigabyte files?**
 
-Answer: Keep bytes off the app servers. The client asks the API to create an upload; the API checks auth, quota and (optionally) dedup by the file's hash, starts a multipart upload in the blob store, records it as `initiated`, and returns presigned URLs per part. The client uploads 8–64 MB parts directly to storage, several in parallel, with per-part checksums, retrying failed parts; on a drop it resumes by asking which parts the store has. Completion assembles the object and marks it `uploaded`; an event triggers asynchronous validation, scanning and processing; only then is it `ready`.
+Answer: Keep bytes off the app servers. The client asks the API to create an upload; the API checks auth, quota and (optionally) dedup by the file's hash, starts a multipart upload in the blob store, records it as `pending`, and returns presigned URLs per part. The client uploads 8–64 MB parts directly to storage, several in parallel, with per-part checksums, retrying failed parts; on a drop it resumes by asking which parts the store has. Completion checks the total size against the declared one, assembles the object and marks it `uploaded`; an event triggers asynchronous validation, scanning and processing; only then is it `available`.
 
 The trap: proxying gigabytes through app servers.
 
@@ -257,25 +288,25 @@ The trap: no resume, so a dropped connection restarts a 5 GB upload from zero.
 
 **Q (High): After a video is uploaded, how do you know when it's ready to watch?**
 
-Answer: With an explicit state machine on the upload or file record: initiated, uploading, uploaded, processing, then ready, rejected or failed, plus expired for abandoned uploads. Each transition is a conditional update by the component that owns it: the API on completion, workers when they pick up and finish processing. Only `ready` files appear in feeds and shares. The uploader sees the real state through polling, a push or a webhook, and jobs stuck in processing are alerted on and retried.
+Answer: With an explicit state machine on the upload or file record: pending, uploaded, processing, then available, rejected or failed, plus expired for abandoned uploads. Each transition is a conditional update by the component that owns it: the API on completion, workers when they pick up and finish processing. Only `available` files appear in feeds and shares. The uploader sees the real state through polling, a push or a webhook, and jobs stuck in processing are alerted on and retried.
 
 The trap: no state machine, so "uploaded" and "processed" get confused and unplayable videos appear in feeds.
 
 **Q (Medium): What processing should happen after an upload, and where?**
 
-Answer: Asynchronously, triggered by the storage event through a queue: validate size and real type from the file's bytes; scan for malware and run content moderation; strip privacy-sensitive metadata; generate thumbnails and image variants; transcode video into multiple renditions, split into segments processed in parallel; write outputs to a serving bucket behind a CDN; mark the file ready. Files stay in a non-public staging area until they pass. Workers must be idempotent, because events can arrive twice.
+Answer: Asynchronously, triggered by the storage event through a queue: validate size and real type from the file's bytes; scan for malware and run content moderation; strip privacy-sensitive metadata; generate thumbnails and image variants; transcode video into multiple renditions, split into segments processed in parallel; write outputs to a serving bucket behind a CDN; mark the file available. Files stay in a non-public staging area until they pass. Workers must be idempotent, because events can arrive twice.
 
 The trap: doing processing inside the upload request, or serving files straight from the upload bucket before scanning.
 
 **Q (Medium): How do checksums work in a multipart upload?**
 
-Answer: The client computes a checksum per part and sends it with the part; the store verifies it and rejects mismatches, so the client re-sends just that part. The client also computes a whole-file SHA-256 up front and sends it when creating the upload; after assembly, the server verifies the object against it, using a full-object checksum from the store or by hashing during processing. That hash also identifies content for dedup. Don't compare a multipart ETag with a locally computed MD5; it's derived from the parts, not the whole file.
+Answer: The client computes a checksum per part and sends it with the part; the store verifies it and rejects mismatches, so the client re-sends just that part. For the whole object, send a full-object checksum on completion so the store verifies the assembly; on S3 that works only for CRC types, because SHA-256 on a multipart upload gives a composite checksum of the parts. A whole-file SHA-256, sent when creating the upload, identifies content for dedup, and a processing step re-hashes the object before trusting it. Don't compare a multipart ETag with a locally computed MD5; it's derived from the parts, not the whole file.
 
 The trap: relying on TCP or TLS alone, or treating the multipart ETag as the file's hash.
 
 **Q (Medium): How would you deduplicate uploads, and what are the risks?**
 
-Answer: Identify content by hash. For whole files, the client sends the SHA-256 when creating the upload; if a ready file with that hash exists in scope, create a reference instead of uploading. For sync products, split files into chunks (fixed or content-defined), store chunks by hash, and upload only chunks the server lacks, so edits send only changed chunks. Reference-count shared content and garbage-collect at zero. Risks: cross-user dedup lets anyone who knows a hash claim the file and reveals that a file exists, so dedup per user or tenant, or require proof of possession; encrypted content can't be deduplicated across users.
+Answer: Identify content by hash. For whole files, the client sends the SHA-256 when creating the upload; if an available file with that hash exists in scope, create a reference instead of uploading. For sync products, split files into chunks (fixed or content-defined), store chunks by hash, and upload only chunks the server lacks, so edits send only changed chunks. Reference-count shared content and garbage-collect at zero. Risks: cross-user dedup lets anyone who knows a hash claim the file and reveals that a file exists, so dedup per user or tenant, or require proof of possession; encrypted content can't be deduplicated across users.
 
 The trap: accepting "I have hash H" as proof of having the file.
 

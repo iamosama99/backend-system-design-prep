@@ -54,9 +54,9 @@ Assume conflict, and lock the rows before reading them for a decision. Other tra
 ```typescript
 async function transfer(fromId: string, toId: string, amount: number) {
   await db.transaction(async (tx) => {
-    // Lock both rows, always in the same order (by ID), to avoid deadlocks.
-    const [first, second] = [fromId, toId].sort();
-    await tx.query(`SELECT id FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE`, [first, second]);
+    // Lock both rows in one statement; ORDER BY makes every transfer lock them in the
+    // same order (the database's ordering of id), so two opposite transfers can't deadlock.
+    await tx.query(`SELECT id FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE`, [fromId, toId]);
 
     const { rows } = await tx.query(`SELECT balance FROM accounts WHERE id = $1`, [fromId]);
     if (rows[0].balance < amount) throw new InsufficientFundsError();
@@ -67,7 +67,7 @@ async function transfer(fromId: string, toId: string, amount: number) {
 }
 ```
 
-Row lock options (Postgres naming; MySQL has the first two):
+Row lock options (Postgres and MySQL 8.0 both support all four; Postgres adds weaker variants, `FOR NO KEY UPDATE` and `FOR KEY SHARE`):
 
 | Clause | Meaning |
 |---|---|
@@ -99,20 +99,34 @@ Assume conflict is rare. Don't lock; instead, detect conflict at write time and 
 Add a `version` column (or use an `updated_at` timestamp, or a hash of the row). Read the row and its version, do the work, then write only if the version hasn't changed:
 
 ```typescript
-async function renameProduct(id: string, newName: string, maxAttempts = 3) {
+// A user's edit: the version is the one the client loaded. On a mismatch, report it; never retry.
+async function renameProduct(id: string, newName: string, expectedVersion: number) {
+  const result = await db.query(
+    `UPDATE products SET name = $2, version = version + 1
+      WHERE id = $1 AND version = $3`,
+    [id, newName, expectedVersion],
+  );
+  if (result.rowCount === 0) throw new ConcurrentModificationError(id); // someone saved first
+}
+
+// A computed change: the new value is derived from the row, so re-read and retry is correct.
+async function addTag(id: string, tag: string, maxAttempts = 3) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const { rows: [p] } = await db.query(`SELECT name, version FROM products WHERE id = $1`, [id]);
+    const { rows: [p] } = await db.query(`SELECT tags, version FROM products WHERE id = $1`, [id]);
+    if (!p) throw new NotFoundError(id);
+    const tags = [...new Set([...p.tags, tag])];          // recomputed from the latest row
     const result = await db.query(
-      `UPDATE products SET name = $2, version = version + 1
+      `UPDATE products SET tags = $2, version = version + 1
         WHERE id = $1 AND version = $3`,
-      [id, newName, p.version],
+      [id, tags, p.version],
     );
-    if (result.rowCount === 1) return;   // nobody changed it in between
-    // rowCount 0: someone else updated it; re-read and try again (or report a conflict)
+    if (result.rowCount === 1) return;                     // nobody changed it in between
   }
   throw new ConcurrentModificationError(id);
 }
 ```
+
+A retry is only correct when it recomputes the new value from the re-read row. Re-sending the same value after a conflict, as an automatic retry of the rename would, simply overwrites the other writer: the lost update the version column was added to stop.
 
 The same idea runs across HTTP: the API returns the version as an `ETag`, the client sends it back in `If-Match`, and the server returns `409 Conflict` or `412 Precondition Failed` if the record changed since the client loaded it (8.1). For human edits that's usually better than retrying automatically: show the user the newer version and let them merge.
 
@@ -125,6 +139,15 @@ Most databases use multi-version concurrency control (6.5): writers create new r
 This is why `SELECT` followed by `UPDATE` in application code is unsafe: the `SELECT` took no lock, so nothing stopped another transaction from changing the row before the `UPDATE`. Locking reads (`FOR UPDATE`) or a condition in the `UPDATE` close that gap.
 
 MVCC has its own operational cost: old row versions pile up until cleanup (VACUUM in Postgres, undo purge in InnoDB) removes them, and cleanup can't remove any version an open transaction might still see. A single transaction left open for hours causes table and index bloat across the whole database.
+
+### Locking rows that don't exist yet
+
+A common guard for "insert only if absent" (a username, a booking for a slot) is `SELECT ... FOR UPDATE` on the key, then `INSERT` if nothing came back. It doesn't do what it looks like:
+
+- **Postgres** locks only rows the query returns. No row matched, so nothing is locked, and two transactions both see "absent" and both insert.
+- **InnoDB at Repeatable Read** takes **next-key locks** (an index record plus the gap before it) for locking reads, `UPDATE` and `DELETE`, and a **gap lock** on an empty range it searched, so no one else can insert into that range. That blocks the phantom, but gap locks don't conflict with each other: two transactions both lock the same empty gap, both try to `INSERT`, each waits for the other's gap lock, and the database aborts one as a deadlock. At Read Committed, InnoDB drops gap locks for searches, and the phantom is back.
+
+The reliable fix in both is to let a constraint decide: a unique index with `INSERT ... ON CONFLICT DO NOTHING` (Postgres) or `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE` (MySQL), or just insert and handle the duplicate-key error. Where the rule isn't a uniqueness rule, lock a parent row that does exist (the room, the event) or use an exclusion constraint or Serializable (6.5).
 
 ### Deadlocks
 
@@ -211,6 +234,7 @@ Throughput on one contended row is bounded by how long each transaction holds it
 - **Locking rows in inconsistent orders** across code paths, which causes deadlocks under load. Sort and lock up front.
 - **`SELECT ... FOR UPDATE` outside a transaction** (in autocommit mode), where the lock is released as soon as the statement ends and protects nothing.
 - **Long-open transactions** that hold locks or block MVCC cleanup, often from an ORM session left open across a request.
+- **`SELECT ... FOR UPDATE` to guard an insert.** In Postgres it locks nothing when no row matches; in InnoDB its gap locks make concurrent "insert if absent" requests deadlock. Use a unique constraint and `ON CONFLICT` or `ON DUPLICATE KEY`.
 - **Assuming a database row lock works across services or databases.** It only protects rows in that database (7.5).
 
 **Check yourself:** Find a "load entity, change a field, save" path in code you know. Which tool, if any, protects it from a concurrent save?
@@ -246,6 +270,12 @@ The trap: treating deadlock errors as rare bugs to log and ignore, instead of re
 Answer: With MVCC, reads see a snapshot and take no locks, so readers and writers don't block each other. Writers to the same row still conflict through row locks. The consequence is that a plain `SELECT` gives no protection: the row can change right after you read it. Any decision based on a read that you then write back needs a locking read (`FOR UPDATE`), a condition in the write, or a stricter isolation level.
 
 The trap: assuming that because a value was read inside a transaction, it can't change before the transaction writes.
+
+**Q (Medium): Sign-up checks that a username is free with `SELECT ... FOR UPDATE`, then inserts it. Under load you see duplicates in Postgres and deadlocks in MySQL. Why?**
+
+Answer: The row being protected doesn't exist yet. In Postgres, `FOR UPDATE` locks only returned rows, so both transactions lock nothing, both see the name free and both insert (unless a unique index stops the second). In MySQL at Repeatable Read, the locking read takes a gap lock on the empty index range; both transactions get it, since gap locks are compatible, then each `INSERT` waits for the other's gap lock, and InnoDB aborts one as a deadlock. The fix is a unique index on the username, with `INSERT ... ON CONFLICT DO NOTHING` (or `INSERT IGNORE` in MySQL) and a check of whether a row was inserted, or simply catching the duplicate-key error.
+
+The trap: "lock it first with `SELECT ... FOR UPDATE`". There's no row to lock, so the lock either protects nothing or turns the race into deadlocks.
 
 **Q (Medium): How would you build a job queue on Postgres that many workers poll at once?**
 

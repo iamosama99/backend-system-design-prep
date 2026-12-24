@@ -6,8 +6,7 @@
 |---|---|
 | Gateway tier | Dedicated connection servers hold millions of WebSocket or SSE connections, authenticate on connect, send heartbeats, and keep no state that can't be rebuilt |
 | Routing | To reach a user, look them up in a connection registry (user → gateway). To reach a room, gateways subscribe to the rooms their clients are in. Never broadcast everything to every gateway |
-| Delivery | Store first, then push. Every message has an ID and a per-channel sequence number; clients acknowledge and deduplicate |
-| Catch-up | On reconnect, the client sends its last sequence number per channel and the server replays the gap from a durable store, or sends a snapshot if the gap is too large |
+| Delivery and catch-up | Store first, then push, with a per-channel sequence number; clients acknowledge, deduplicate and fetch any gap. On reconnect the client sends its last sequence per channel; the server subscribes, then replays the gap from a durable store, or sends a snapshot if it's too large |
 | Large rooms and presence | Fan out hierarchically (one copy per gateway, then local sockets), batch and sample high-rate streams, and send presence only to people who are looking |
 | Biggest traps | Broadcasting every message to every gateway; no catch-up after a reconnect, so messages are lost; every client reconnecting at once after a deploy |
 
@@ -74,9 +73,9 @@ Three approaches, often combined:
 
 **1. Broadcast to every gateway.** The producer publishes the event to a channel all gateways subscribe to; each gateway checks whether the recipient is connected locally and drops it otherwise. It's simple, and fine with a handful of gateways. At scale it fails: with G gateways, each event is delivered G times and used at most a few times. 200 gateways and 500,000 events per second means 100 million deliveries per second, with each gateway processing 500,000 events per second to use a tiny fraction of them. Gateway CPU and network go to filtering.
 
-**2. Connection registry (for per-user delivery).** A registry maps each user (and device) to the gateway holding their connection: `conn:user42 → {gw-17: device-a, gw-03: device-b}`, typically in a sharded Redis with TTLs refreshed by heartbeats.
+**2. Connection registry (for per-user delivery).** A registry maps each user (and device) to the gateway holding their connection: `conn:user42 → {device-a: gw-17, device-b: gw-03}`, typically in a sharded Redis, with an expiry **per device** refreshed by that device's heartbeats, so one lookup finds every device and a live phone can't keep a dead laptop's entry alive.
 
-- On connect, the gateway writes the entry; on disconnect, it removes it; the TTL cleans up after crashes.
+- On connect, the gateway writes an entry per device; on disconnect, it removes it (only if it still points at this gateway); the TTL cleans up after crashes.
 - To deliver, the sending service looks up the user's gateways and sends the message to each one directly: over an RPC, or through a per-gateway queue or channel (`gw-17.inbox`) that only that gateway consumes.
 - Each gateway receives only messages for its own connections.
 - If there's no entry, the user is offline: the message is already stored durably; send a push notification instead.
@@ -92,7 +91,9 @@ const GW_ID = process.env.GATEWAY_ID!;
 
 async function onConnect(ws: WebSocket, user: { id: string; device: string }, rooms: string[]) {
   await registry.hset(`conn:${user.id}`, user.device, GW_ID);
-  await registry.expire(`conn:${user.id}`, 90); // refreshed by heartbeats; expires if this gateway dies
+  // Expire this device's field, not the whole hash (HEXPIRE, Redis 7.4+; on older versions store
+  // "gateway|lastHeartbeat" and ignore stale fields on read). Refreshed by heartbeats.
+  await registry.hexpire(`conn:${user.id}`, 90, [user.device]);
   for (const room of rooms) await join(ws, `room:${room}`);
 }
 
@@ -146,13 +147,13 @@ sequenceDiagram
   participant G as Gateway (any)
   participant S as Message store
   Note over C: Connection dropped at seq 1041 for room 7
-  C->>G: reconnect (token, lastSeq: {room7: 1041, dm:alice: 88})
+  C->>G: reconnect with token and lastSeq room7=1041, dm-alice=88
+  G->>G: register connection, subscribe room7, buffer live messages
   G->>S: messages in room7 after 1041 (limit 500)
   S-->>G: 1042…1063
   G-->>C: replay 1042…1063
-  G->>G: subscribe room7, register connection
-  G-->>C: live messages from 1064 onwards
-  Note over C: Deduplicate by seq if a live message overlaps the replay
+  G-->>C: buffered and live messages from 1064 onwards
+  Note over C: Deduplicate by seq where live and replay overlap
 ```
 
 - The client tracks the **last sequence number** it processed per channel (or one offset for a per-user inbox) and sends it on reconnect. SSE does this automatically with `Last-Event-ID` (8.3); WebSocket clients do it themselves.
@@ -200,7 +201,7 @@ Every client of a gateway reconnects at once when that gateway restarts, crashes
 
 Defences:
 
-- **Client backoff with jitter:** reconnect after a random delay that grows exponentially with each failed attempt (8.6), with "full jitter" (a random value between 0 and the current cap) so clients spread out instead of retrying in waves. The first reconnect also gets a small random delay.
+- **Client backoff with jitter:** reconnect after a random delay that grows exponentially with each failed attempt (8.6), with "full jitter" (a random value between 0 and the current cap) so clients spread out instead of retrying in waves. The first reconnect after a healthy connection drops is spread too, over a window sized for how many clients drop together: 400,000 clients spread over 5 seconds is 80,000 reconnects per second; over half a second it's 800,000.
 - **Graceful drains for deploys:** don't restart a gateway with all its connections open. Mark it as draining (the load balancer stops sending new connections), then close existing connections gradually, in batches over several minutes, or send clients a "reconnect" message with a randomized delay so they move to other gateways at a controlled rate.
 - **Rolling gateway deploys slowly** (one or a few gateways at a time, 9.6), and deploy gateways rarely by keeping logic out of them.
 - **Admission control on connect:** a token bucket on new connections per gateway; excess connections get a fast rejection with a retry hint rather than a slow failure (8.7).
@@ -209,26 +210,40 @@ Defences:
 - **Capacity for the surge:** remaining gateways must absorb the connections of a failed one; with N gateways, each needs headroom for about 1/(N−1) more.
 
 ```typescript
-// Client: reconnect with exponential backoff and full jitter, then catch up from the last sequence numbers.
+// Client: lastSeq per channel only ever advances by one, so it never skips a hole; gaps are re-requested.
+// Reconnects use full jitter, including the first one after a healthy connection drops.
+const replayPending = new Set<string>();
+
 function connect(lastSeq: Record<string, number>, attempt = 0) {
   const ws = new WebSocket(`wss://rt.example.com/connect?token=${token()}`);
-  let healthy = false;
+  let opened = false;
 
   ws.onopen = () => {
-    healthy = true; attempt = 0;
-    ws.send(JSON.stringify({ type: "resume", lastSeq })); // server replays the gaps
+    opened = true;
+    replayPending.clear();
+    ws.send(JSON.stringify({ type: "resume", lastSeq })); // server subscribes, then replays everything after these
   };
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.seq <= (lastSeq[msg.channel] ?? 0)) return; // duplicate from replay overlap
-    lastSeq[msg.channel] = msg.seq;
+    const last = lastSeq[msg.channel] ?? 0;
+    if (msg.seq <= last) return;                          // duplicate from the replay overlap
+    if (msg.seq > last + 1) {                             // gap: 42 is missing and 43 arrived (we were skipped as slow)
+      if (!replayPending.has(msg.channel)) {
+        replayPending.add(msg.channel);
+        ws.send(JSON.stringify({ type: "replay", channel: msg.channel, after: last }));
+      }
+      return;                                             // drop it: the replay re-sends it in order
+    }
+    lastSeq[msg.channel] = msg.seq;                       // contiguous, so a later resume can't skip anything
+    replayPending.delete(msg.channel);
     render(msg);
   };
   ws.onclose = (e) => {
+    const next = opened ? 0 : attempt + 1;                // healthy connection: start over; failed attempt: back off
+    const cap = Math.min(60_000, 5_000 * 2 ** next);      // first window 0–5 s, then 10, 20, 40, 60 s
     const hint = Number(e.reason?.match(/retry=(\d+)/)?.[1] ?? 0); // server-suggested delay when draining
-    const cap = Math.min(30_000, 500 * 2 ** (healthy ? 0 : attempt));
-    const delay = Math.max(hint, Math.random() * cap); // full jitter: spread clients out
-    setTimeout(() => connect(lastSeq, healthy ? 1 : attempt + 1), delay);
+    const delay = hint > 0 ? hint + Math.random() * 1_000 : Math.random() * cap; // full jitter
+    setTimeout(() => connect(lastSeq, next), delay);
   };
 }
 ```
@@ -259,7 +274,7 @@ Other trade-offs:
 - Heartbeats: every 15–30 seconds; load balancer idle timeouts are often 60 seconds (AWS ALB default) or configurable up to much longer.
 - Registry TTL: a few heartbeat intervals (for example 60–120 seconds).
 - Batching interval for large rooms: 50–200 ms per frame.
-- Reconnect backoff: start around 0.5–1 s, cap around 30–60 s, with full jitter.
+- Reconnect backoff: full jitter over a first window of a few seconds (wide enough for everyone who drops at once), doubling per failed attempt to a cap of 30–60 s.
 - Draining a gateway: spread over minutes, for example 400,000 connections at 2,000 per second takes about 3–4 minutes.
 
 ## Gotchas
@@ -284,11 +299,11 @@ Answer: Clients connect to a gateway tier. On connect, B's gateway writes B → 
 
 The trap: broadcasting every message to every gateway and letting each one filter.
 
-**Q (High): A user's connection drops for 30 seconds. How do you make sure they don't miss messages?**
+**Q (High): Messages are stored before they're pushed, gateways skip slow sockets, and clients resume from their last sequence number on reconnect. Users still report rare, permanent holes in conversations. Where are messages being lost?**
 
-Answer: Messages are stored before they're pushed, each with a per-channel sequence number. The client records the last sequence it processed per channel and sends those on reconnect, to whichever gateway it lands on. The gateway subscribes to live updates, then replays everything newer from the durable store, and the client deduplicates by sequence. If the gap is huge, it sends a snapshot and lets the client page back. Gaps detected in live traffic trigger the same fetch.
+Answer: Catch-up only fills gaps the client knows about, so look at how the cursor moves. If the client sets "last sequence" to whatever arrived most recently, then when 42 is skipped (slow socket, a dropped pub-sub message) and 43 arrives, it records 43, and the next resume asks for messages after 43: 42 is gone for good. A second hole: the gateway replays history and only then subscribes, so anything published between the replay query and the subscription is never delivered. Fixes: advance the cursor only by one, and on a jump request a replay from the last contiguous number; on reconnect, subscribe and buffer first, then replay, deduplicating by sequence; and bound replays with snapshots for clients far behind.
 
-The trap: no catch-up after a reconnect, so messages sent during the drop are silently lost.
+The trap: "We have catch-up on reconnect, so nothing can be lost." A cursor that skips holes, or a replay that runs before the subscription, means no catch-up for exactly those messages.
 
 **Q (High): How do you deploy or restart gateways without a reconnect storm?**
 

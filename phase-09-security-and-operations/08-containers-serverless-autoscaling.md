@@ -6,8 +6,7 @@
 |---|---|
 | Containers vs VMs | A container is an isolated process sharing the host's kernel: starts in about a second, packs densely. A VM has its own kernel: stronger isolation, boots in tens of seconds to minutes |
 | Kubernetes basics | Pods (one or more containers sharing an IP) are created by Deployments, reached through Services (a stable name and virtual IP), and scaled by the Horizontal Pod Autoscaler and a node autoscaler |
-| Scaling signal | Scale on what saturates first: CPU for CPU-bound work, in-flight requests or latency for I/O-bound services, queue depth or age for workers |
-| Scale-up lag | Metrics window + autoscaler loop + scheduling + (maybe) a new node + image pull + startup and warm-up: tens of seconds to several minutes |
+| Scaling signal and lag | Scale on what saturates first: CPU for CPU-bound work, in-flight requests or latency for I/O-bound services, queue depth or age for workers. New capacity takes tens of seconds to several minutes to arrive (metrics, autoscaler loop, maybe a new node, image pull, warm-up) |
 | Serverless | No servers to manage, scales per request and to zero, billed per invocation and duration. Pays off for spiky or low traffic; costs more for steady heavy load, and cold starts add latency |
 | Biggest traps | Scaling an I/O-bound service on CPU; scaling app servers until the database falls over; serverless for steady heavy traffic or latency-critical paths |
 
@@ -87,7 +86,7 @@ graph LR
 - **Deployment:** declares the image, the number of replicas and the rollout policy for stateless pods; it manages ReplicaSets and performs rolling updates (9.6).
 - **Service:** a stable DNS name and virtual IP in front of a changing set of pods selected by labels; traffic goes only to pods that pass their readiness probe. This is Kubernetes' built-in service discovery (8.5). **Ingress** or the **Gateway API** brings external HTTP traffic in.
 - **Requests and limits:** each container declares the CPU and memory it **requests** (used by the scheduler to place pods and by the autoscaler to compute utilization) and its **limits** (exceeding the memory limit kills the container; exceeding the CPU limit throttles it, which shows up as latency spikes).
-- **Probes:** **readiness** (should this pod get traffic now?), **liveness** (is it stuck and should be restarted?), **startup** (give slow starters time before liveness applies).
+- **Probes:** **readiness** (should this pod get traffic now? It reflects the pod's own state, not shared dependencies like the database, 9.6), **liveness** (is it hung and should be restarted?), **startup** (give slow starters time before liveness applies).
 - **Others worth naming:** StatefulSets for pods that need stable identities and storage (databases, Kafka brokers), DaemonSets for one pod per node (agents), Jobs and CronJobs for batch work, ConfigMaps and Secrets for configuration, PodDisruptionBudgets to limit how many pods voluntary maintenance can take down at once.
 - **Control plane:** the API server, etcd (the cluster's consistent store, 7.4), the scheduler and controllers. Managed offerings (EKS, GKE, AKS) run it for you.
 
@@ -101,7 +100,8 @@ Scaling happens at two levels, and both must work:
 - **Event-driven autoscaling** (KEDA) scales on external signals such as queue length, Kafka consumer lag or a Prometheus query, and can scale to zero.
 
 ```yaml
-# HPA scaling a queue worker on backlog per pod instead of CPU
+# HPA scaling a queue worker on backlog per pod instead of CPU.
+# External metrics need an adapter (KEDA or prometheus-adapter) serving the external metrics API.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata: { name: thumbnail-worker }
@@ -199,7 +199,7 @@ Serverless functions run your code in response to events (HTTP requests via a ga
 
 How they behave, taking AWS Lambda as the reference:
 
-- **One request per instance at a time.** Ten concurrent requests use ten execution environments. Instances are reused for later requests ("warm"), and idle ones are reclaimed after a while.
+- **One request per instance at a time** in the standard model. Ten concurrent requests use ten execution environments. (Lambda Managed Instances, a newer option running functions on EC2 capacity, lets one environment serve several requests at once.) Instances are reused for later requests ("warm"), and idle ones are reclaimed after a while.
 - **Cold starts:** when no warm instance is free, the platform creates one: start a microVM, load the runtime and your code, run initialization (imports, SDK clients, database connections). That adds roughly 100 ms to over a second, more for large packages and JVM or .NET runtimes. **Provisioned concurrency** keeps a number of instances warm, for a fee, and snapshot-based features shorten JVM starts.
 - **Concurrency limits:** an account has a regional concurrency quota (1,000 by default, raisable), shared by all functions, plus a limit on how fast concurrency can grow. One function stuck on a slow dependency can use up the account's concurrency and throttle every other function; **reserved concurrency** per function isolates them (a bulkhead) and caps how hard a function can hit a downstream database.
 - **Limits on execution:** a maximum duration (15 minutes for Lambda), memory sizes up to about 10 GB, and limits on payload size. Long jobs, persistent connections and large in-memory state don't fit.
@@ -267,7 +267,7 @@ Rules of thumb:
 - **Serverless for steady heavy traffic or latency-critical paths.** Per-request and per-GB-second pricing becomes several times the cost of containers at sustained volume, and cold starts land in the p99 of latency-sensitive endpoints. Use serverless for spiky, low-volume and event-driven work; use containers for steady, heavy and latency-critical services.
 - **No node autoscaling,** so new pods sit in `Pending`.
 - **Missing or wrong resource requests,** which break both scheduling and utilization-based autoscaling; tight CPU limits that throttle latency-sensitive services.
-- **Readiness probes that pass before the app is warm,** sending traffic to instances that time out.
+- **Readiness probes that pass before the app is warm,** sending traffic to instances that time out, or that check the shared database, so one database blip pulls every pod out of the Service at once.
 - **Serverless functions opening a database connection per invocation,** or one runaway function using the whole account's concurrency.
 - **Expecting autoscaling to absorb a sudden spike** without headroom or load shedding.
 
@@ -279,25 +279,25 @@ Rules of thumb:
 
 Answer: The one that saturates first. For CPU-bound work, CPU utilization relative to requests at around 50–70% is fine. Most APIs are I/O-bound: they wait on databases, caches and other services, so they run out of concurrency (threads, connections, event-loop capacity) while CPU stays low. Scale those on in-flight requests or request rate per pod, or on latency against target, with per-pod capacity found by load testing. Queue workers scale on backlog per worker or message age. Add a minimum floor and a maximum based on what downstreams can take.
 
-The trap: scaling an I/O-bound service on CPU, so the autoscaler never reacts while latency and timeouts climb.
+The trap: "HPA on 70% CPU" for every service. Scaling an I/O-bound service on CPU means the autoscaler never reacts while latency and timeouts climb.
 
 **Q (High): Your app tier autoscales well, but during spikes the database falls over. What's going on and what do you do?**
 
 Answer: Every new app instance brings a connection pool and more queries. Connections multiply past what the database handles, and if the database was already the bottleneck, more app instances only add contention and retries. Cap maximum replicas at what the database can sustain, put a connection pooler (PgBouncer, RDS Proxy) in front with small per-instance pools, add concurrency limits and circuit breakers per dependency, and shed load at the edge when the database is saturated. Then scale the database itself: fix queries and indexes, add caching and read replicas, and shard writes if needed.
 
-The trap: scaling app servers until the database falls over, treating "the app tier is stateless" as "the system scales".
+The trap: "raise maxReplicas so the app tier can absorb the spike". That keeps scaling app servers until the database falls over, treating "the app tier is stateless" as "the system scales".
 
 **Q (Medium): When is serverless a good choice, and when isn't it?**
 
 Answer: Good for spiky or unpredictable traffic, low-volume APIs, event-driven handlers, scheduled jobs and glue between managed services: it scales per request and to zero, and there are no servers to run. Poor for steady, heavy traffic, because pay-per-request and per-GB-second pricing becomes several times the cost of well-utilized containers; for latency-critical paths, where cold starts hit the p99; and for long-running work, persistent connections or large in-memory state. It also needs care with database connections and account-wide concurrency limits.
 
-The trap: serverless for steady heavy traffic or latency-critical paths, because "it scales automatically".
+The trap: "always serverless, since there are no servers to manage and it scales to anything". That puts steady heavy traffic or latency-critical paths on serverless, paying several times the cost and putting cold starts in the p99.
 
 **Q (Medium): Why doesn't autoscaling handle a sudden traffic spike, and what fills the gap?**
 
 Answer: The pipeline is slow relative to a spike: metrics are averaged over tens of seconds, the autoscaler runs every 15 seconds or so, pods must be scheduled, a new node may take minutes, images must be pulled, and the app must start and warm up. That's from under a minute to several minutes, against a spike that arrives in seconds. Cover it with headroom (target 50–70% utilization), scaling on leading signals, faster startup, spare node capacity held by low-priority placeholder pods, scheduled scaling before known events, and load shedding and degradation for the rest.
 
-The trap: autoscaling as the only plan for spikes.
+The trap: "the HPA will handle it", with targets near 90% and no headroom or load shedding for the minutes before new pods are ready.
 
 **Q (Medium): Explain pods, Deployments and Services in Kubernetes.**
 
@@ -305,11 +305,29 @@ Answer: A pod is one or more containers that share an IP address and volumes and
 
 The trap: treating pods as durable servers. They are replaced freely, so nothing that matters can live only on a pod's local disk or memory.
 
+**Q (Medium): Estimate the monthly cost of an API at a steady 1,000 requests per second, 100 ms each, on Lambda with 512 MB, and compare it with containers.**
+
+Answer: Concurrency is 1,000 × 0.1 s = 100 environments busy all the time. Compute is 100 × 0.5 GB = 50 GB-seconds every second, about 130 million GB-seconds a month, roughly $2,200 at about $0.0000167 per GB-second; 2.6 billion requests at $0.20 per million add about $500, so around $2,700, before an API gateway that may charge per request too. If those 100 ms are mostly waiting on a database, a few container instances each serving many concurrent requests handle the same load for a few hundred dollars. At 10,000 requests a day the comparison flips: the function costs cents and an always-on service costs more.
+
+The trap: counting only CPU time. Functions bill memory × wall-clock duration, including time spent waiting on I/O, so an I/O-bound function pays for every millisecond it waits.
+
+**Q (Medium): One Lambda function started timing out on a slow downstream API, and soon unrelated functions in the same account were being throttled. Why, and how do you prevent it?**
+
+Answer: Concurrency is a shared regional pool per account. Slow invocations hold their execution environments longer, so the stuck function's concurrency climbs (arrival rate × duration) until it consumes the whole quota, and every other function gets throttled. Set **reserved concurrency** on functions so each has a guaranteed share and a ceiling, which acts as a bulkhead and also caps how hard a function can hit a downstream database. Add short timeouts and circuit breakers on the dependency, and alert on throttles and concurrency per function.
+
+The trap: "serverless scales automatically, so one function can't affect another". Scaling is bounded by an account-wide quota, and a slow dependency turns into high concurrency.
+
 **Q (Low): What's a cold start and how do you reduce its impact?**
 
 Answer: When a serverless platform has no idle warm instance for a request, it creates one: starts a sandbox, loads the runtime and code, and runs initialization, adding about 100 ms to over a second before the handler runs. Reduce it with small deployment packages and fast runtimes, lazy loading of rarely used dependencies, initializing clients outside the handler so warm invocations reuse them, snapshot-based start features for JVMs, and provisioned concurrency for latency-sensitive functions. For consistently latency-critical endpoints, run containers instead.
 
 The trap: pinging functions on a timer to "keep them warm", which keeps only one instance warm and does nothing when concurrency rises.
+
+**Q (Low): You're building a platform that runs customers' code. Are containers enough isolation?**
+
+Answer: Not on their own. Containers share the host kernel and isolate through namespaces and cgroups, so one kernel vulnerability or misconfiguration (privileged mode, a mounted host path, extra capabilities) lets code escape to the host and reach other tenants. For untrusted code, put a stronger boundary underneath: microVMs such as Firecracker (VM isolation with boot times around 125 ms, as Lambda and Fargate use) or a user-space kernel like gVisor, plus seccomp, a non-root user, no network or an allowlisted egress proxy, and strict CPU, memory and process limits. Trusted internal services can share hosts as ordinary containers inside VMs.
+
+The trap: "each customer gets their own container, so they're isolated". A container is not a security boundary for hostile code.
 
 ## Self-Assessment
 

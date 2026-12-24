@@ -36,7 +36,7 @@ Each family exists because one of these workloads is common enough to justify a 
 
 **Model:** a key maps to a value the database doesn't look inside (or, in Redis, to a typed structure such as a list, hash, set or sorted set).
 
-**Storage and scaling:** hash-partitioned across nodes by key (consistent hashing, 7.1), each key replicated to a few nodes (5.6). In-memory stores (Redis, Memcached) answer in well under a millisecond; disk-backed ones (DynamoDB, Riak, RocksDB embedded) in a few milliseconds.
+**Storage and scaling:** hash-partitioned across nodes by key (consistent hashing, 7.1), each key replicated to a few nodes (5.6). In-memory stores (Redis, Memcached) answer in well under a millisecond; networked disk-backed ones (DynamoDB, Riak) in a few milliseconds. An embedded engine such as RocksDB runs inside the application process, with no network hop.
 
 **Good at:** get, put and delete by exact key at very high volume; atomic operations on one key (increment, compare-and-set); TTLs. Caches, sessions, rate-limit counters, shopping carts, feature flags.
 
@@ -110,7 +110,7 @@ So wide-column stores suit workloads where the queries are known in advance and 
 
 ### NewSQL (distributed SQL)
 
-**Model:** relational tables, SQL, secondary indexes and serializable ACID transactions, like Postgres.
+**Model:** relational tables, SQL, secondary indexes and ACID transactions across machines. The isolation level varies: CockroachDB defaults to serializable and Spanner to external consistency, while TiDB and YugabyteDB default to snapshot isolation, which still allows write skew (6.5).
 
 **How it scales:** the key space is split into ranges (CockroachDB) or splits (Spanner), each a few hundred MB, and each range is replicated to three or five nodes with a consensus protocol (Raft or Paxos, 7.4). Ranges move and split automatically as data grows. A transaction touching several ranges uses a distributed commit (7.7). To order transactions across machines without a single clock, Spanner uses TrueTime, GPS- and atomic-clock-backed time with a known error bound, and waits out that uncertainty before committing; CockroachDB uses hybrid logical clocks (7.3) and retries transactions when clock uncertainty could cause an anomaly.
 
@@ -142,7 +142,7 @@ graph TD
 | Graph | Deep, variable-length traversals | Bulk aggregation, horizontal scale | Usually strong on one leader |
 | Time-series | Recent time-range aggregates | Updates, joins, high-cardinality tags | Usually eventual for ingestion |
 | Search | Relevance-ranked text, facets | Source-of-truth duties, frequent updates | Near-real-time (about 1 s refresh) |
-| NewSQL | SQL, joins, ACID across machines and regions | Low-latency writes, hot rows | Serializable / linearizable |
+| NewSQL | SQL, joins, ACID across machines and regions | Low-latency writes, hot rows | Strong; serializable in Spanner and CockroachDB, snapshot isolation by default in TiDB and YugabyteDB |
 
 **Check yourself:** An analyst wants "total revenue by product category for last quarter" from data stored in Cassandra, partitioned by customer ID. What happens if they run it there, and where should that query run instead?
 
@@ -200,7 +200,7 @@ The trap: using any of them as the source of truth. Each can lose recent writes,
 
 **Q (Medium): What is NewSQL, and what do you pay for it?**
 
-Answer: Databases such as Spanner, CockroachDB and YugabyteDB keep SQL, secondary indexes and serializable transactions, but split data into ranges that are each replicated with consensus and moved automatically between nodes. You get horizontal scale and survival of node, zone or region loss without losing committed writes. You pay with write latency (each write waits for a quorum, which across regions means tens to hundreds of milliseconds), retries on conflicts, the cost of more nodes, and performance that depends on keeping transactions within one range or region.
+Answer: Databases such as Spanner, CockroachDB and YugabyteDB keep SQL, secondary indexes and ACID transactions (serializable in Spanner and CockroachDB; snapshot isolation by default in YugabyteDB and TiDB), but split data into ranges that are each replicated with consensus and moved automatically between nodes. You get horizontal scale and survival of node, zone or region loss without losing committed writes. You pay with write latency (each write waits for a quorum, which across regions means tens to hundreds of milliseconds), retries on conflicts, the cost of more nodes, and performance that depends on keeping transactions within one range or region.
 
 The trap: treating it as "Postgres that scales for free". The consensus round trip is paid on every write, and cross-region transactions are slow.
 

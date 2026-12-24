@@ -5,10 +5,9 @@
 | | |
 |---|---|
 | What it does | Runs jobs at a given time (one-off) or on a schedule (recurring, like cron), across a fleet of workers |
-| Finding due jobs | An index on `next_run_at` (or time-bucketed partitions), never a scan of the whole table |
-| Handing out work | Workers claim jobs with a lease (`SELECT ... FOR UPDATE SKIP LOCKED`, or a conditional update) that expires |
+| Finding due jobs | An index on `(priority, next_run_at)` for scheduled jobs (or time-bucketed partitions), never a scan of the whole table |
+| Handing out work | Workers claim jobs with an expiring lease (`SELECT ... FOR UPDATE SKIP LOCKED`, or a conditional update) carrying a fencing token; heartbeats extend it for long jobs |
 | Guarantee | At-least-once execution: jobs must be idempotent, because a lease can expire on a job that's still running |
-| Long jobs | Heartbeats extend the lease; a missed heartbeat lets another worker take over |
 | Biggest trap | Two scheduler instances firing the same job, or one firing it and a slow worker running it twice |
 
 ## What Is This?
@@ -68,9 +67,10 @@ CREATE TABLE jobs (
   max_attempts  INT NOT NULL DEFAULT 5,
   lease_owner   TEXT,
   lease_until   TIMESTAMPTZ,
+  lease_token   BIGINT NOT NULL DEFAULT 0,  -- fencing token, incremented on every claim
   idempotency_key TEXT UNIQUE
 );
-CREATE INDEX jobs_due ON jobs (next_run_at) WHERE status = 'scheduled';
+CREATE INDEX jobs_due ON jobs (priority, next_run_at) WHERE status = 'scheduled';
 ```
 
 Run history (each attempt's start, end, outcome and error) goes in a separate table, so the jobs table stays small and hot.
@@ -79,7 +79,7 @@ Run history (each attempt's start, end, outcome and error) goes in a separate ta
 
 The core query is "which jobs are due now?" Scanning the whole jobs table every second costs time proportional to all jobs, including the millions scheduled for next month, and gets slower as the table grows. Instead:
 
-- **An index on `next_run_at`** (partial, covering only scheduled jobs): the query `WHERE status = 'scheduled' AND next_run_at <= now() ORDER BY next_run_at LIMIT 100` reads only the due jobs, at the front of the index.
+- **An index on `(priority, next_run_at)`** (partial, covering only scheduled jobs): for each priority level, the query `WHERE status = 'scheduled' AND priority = $p AND next_run_at <= now() ORDER BY next_run_at LIMIT 100` reads only the due jobs at the front of that priority's slice of the index. With a handful of priority levels, the scheduler queries them highest first. (Ordering by `priority, next_run_at` without fixing the priority would make the database walk every future job of a higher priority before reaching due jobs of a lower one.)
 - **Time-bucketed storage:** at very large scale, partition jobs by time bucket (one partition or key range per minute), so the scheduler reads the current bucket only. Cassandra- or DynamoDB-based schedulers commonly do this, with a shard ID inside each bucket to spread load.
 - **A two-tier design:** jobs due far in the future stay in the database; a loader moves jobs due in the next few minutes into a fast structure such as a Redis sorted set scored by run time, or a delay queue, from which they're dispatched precisely.
 - **Polling interval vs precision:** polling every second gives about one second of precision; jobs rarely need better. Add small random jitter to recurring schedules so millions of "midnight" jobs don't all fire in the same second.
@@ -91,21 +91,43 @@ When several scheduler or worker instances poll for due jobs, each job must go t
 **Row locks with SKIP LOCKED (Postgres, MySQL 8):** each worker claims a batch inside a transaction; rows locked by other workers are skipped instead of waited on, so workers don't block each other or double-claim.
 
 ```typescript
-async function claimDueJobs(workerId: string, batchSize: number, leaseSeconds: number): Promise<Job[]> {
+// Claim up to batchSize due jobs of one priority level. Each claim bumps lease_token,
+// which the worker must present on every heartbeat and on completion.
+async function claimDueJobs(workerId: string, priority: number, batchSize: number, leaseSeconds: number): Promise<Job[]> {
   const { rows } = await db.query(
     `UPDATE jobs SET status = 'running', lease_owner = $1,
-            lease_until = now() + make_interval(secs => $3), attempts = attempts + 1
+            lease_until = now() + make_interval(secs => $4),
+            lease_token = lease_token + 1, attempts = attempts + 1
      WHERE id IN (
        SELECT id FROM jobs
-       WHERE status = 'scheduled' AND next_run_at <= now()
-       ORDER BY priority, next_run_at
-       LIMIT $2
+       WHERE status = 'scheduled' AND priority = $2 AND next_run_at <= now()
+       ORDER BY next_run_at
+       LIMIT $3
        FOR UPDATE SKIP LOCKED
      )
      RETURNING *`,
-    [workerId, batchSize, leaseSeconds],
+    [workerId, priority, batchSize, leaseSeconds],
   );
   return rows;
+}
+
+// Heartbeat and completion succeed only for the current lease holder.
+async function heartbeat(jobId: string, token: number, leaseSeconds: number): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE jobs SET lease_until = now() + make_interval(secs => $3)
+     WHERE id = $1 AND status = 'running' AND lease_token = $2`,
+    [jobId, token, leaseSeconds],
+  );
+  return rowCount === 1; // false: the lease was lost, so stop working on this job
+}
+
+async function completeJob(jobId: string, token: number): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE jobs SET status = 'succeeded', lease_owner = NULL, lease_until = NULL
+     WHERE id = $1 AND status = 'running' AND lease_token = $2`,
+    [jobId, token],
+  );
+  return rowCount === 1; // false: another worker holds a newer lease; discard this result
 }
 ```
 
@@ -125,7 +147,7 @@ When a job fails, record the error and reschedule it: `next_run_at = now() + bac
 
 ### Priorities and fairness
 
-- **Priorities:** order claims by priority, then due time, or keep separate queues per priority with workers that prefer higher ones. Watch for starvation: if high-priority work never runs out, low-priority jobs never run; reserve some capacity or age priorities upward over time.
+- **Priorities:** claim from each priority level in turn, highest first (as `claimDueJobs` does), or keep separate queues per priority with workers that prefer higher ones. Watch for starvation: if high-priority work never runs out, low-priority jobs never run; reserve some capacity or age priorities upward over time.
 - **Fairness between tenants:** one tenant scheduling a million jobs shouldn't delay everyone else's. Limit concurrent jobs per tenant, round-robin between tenants' queues, or give each tenant a share of worker capacity (rate limiting, 5.13).
 - **Isolation by job type:** slow or resource-heavy job types get their own worker pools, so a backlog of reports doesn't delay password-reset emails.
 
@@ -135,7 +157,7 @@ A lease must be long enough for the job to finish, but a fixed long lease means 
 
 Without heartbeats you get one of two failures: a lease longer than any job means a crashed worker's job waits a long time to be retried (effectively lost for that period); a lease shorter than some jobs means a slow but healthy worker's job is claimed by a second worker and runs twice, concurrently.
 
-Heartbeats alone don't fully prevent double execution: a worker paused by a long garbage-collection pause or a network partition can miss its heartbeats, lose the lease, then wake up and keep working, unaware. Defenses: the worker checks it still holds the lease before committing results, and writes that matter carry a **fencing token** (the lease's version number) that downstream stores check, rejecting writes from an older lease holder (7.5).
+Heartbeats alone don't fully prevent double execution: a worker paused by a long garbage-collection pause or a network partition can miss its heartbeats, lose the lease, then wake up and keep working, unaware. Defenses: the worker checks it still holds the lease before committing results, and writes that matter carry a **fencing token** (the job's `lease_token`, which every claim increments) that the jobs table and downstream stores check, rejecting writes from an older lease holder (7.5).
 
 ```mermaid
 sequenceDiagram
@@ -172,11 +194,11 @@ sequenceDiagram
 
 ### Estimation
 
-100 million scheduled jobs × about 1 KB per row ≈ 100 GB: fits one well-provisioned database, though the claim rate may not. 10,000 starts per second means 10,000 claims plus at least 10,000 completions (and heartbeats for long jobs) per second: tens of thousands of writes per second, which suggests partitioning the jobs table by job ID hash into, say, 8–16 shards, each handling about 2,000–3,000 claims per second. Peaks concentrate at round times (midnight, the top of each hour), so jitter in recurring schedules matters as much as raw capacity.
+100 million scheduled jobs × about 1 KB per row ≈ 100 GB: fits one well-provisioned database, though the claim rate may not. 10,000 starts per second means 10,000 claims plus at least 10,000 completions (and heartbeats for long jobs) per second: 20,000–30,000 writes per second, which suggests partitioning the jobs table by job ID hash into, say, 8–16 shards, each handling about 625–1,250 claims and 1,250–3,750 writes per second in total, comfortably within a batched Postgres primary's range. Peaks concentrate at round times (midnight, the top of each hour), so jitter in recurring schedules matters as much as raw capacity.
 
 ### Storage schema
 
-The `jobs` table above, partitioned by `hash(id)`, with the partial index on `next_run_at`; a `job_runs` history table partitioned by time with short retention; and optionally a Redis sorted set per shard holding job IDs due in the next few minutes, scored by run time.
+The `jobs` table above, partitioned by `hash(id)`, with the partial index on `(priority, next_run_at)`; a `job_runs` history table partitioned by time with short retention; and optionally a Redis sorted set per shard holding job IDs due in the next few minutes, scored by run time.
 
 ### High-level design
 
@@ -243,7 +265,7 @@ Leases with heartbeats and fencing: the mechanism that lets any worker die at an
 ## Gotchas
 
 - Two scheduler instances firing the same job: running cron, or a naive "find due jobs and run them" loop, on several instances for redundancy runs every job on every instance. Claim jobs atomically (`SKIP LOCKED`, conditional updates) or partition jobs between schedulers.
-- Scanning the whole jobs table every second: cost grows with every job ever scheduled, not just the ones due now. Index on `next_run_at` (partial on scheduled jobs), or bucket jobs by time.
+- Scanning the whole jobs table every second: cost grows with every job ever scheduled, not just the ones due now. Index on `(priority, next_run_at)` (partial on scheduled jobs), or bucket jobs by time.
 - No heartbeat, so a dead worker's job is lost or a slow one runs twice: a lease shorter than the job lets a second worker take it while the first is still running; a lease much longer than needed delays recovery after a crash. Use short leases with heartbeats, check the lease before committing, and fence writes.
 - Non-idempotent handlers, which turn the unavoidable occasional rerun into a double charge or a duplicate email.
 - Recurring schedules stored in UTC without a time zone, so "9:00 local time" drifts by an hour twice a year.
@@ -261,21 +283,21 @@ The trap: two scheduler instances firing the same job, because each one independ
 
 **Q (High): How does the scheduler find the jobs that are due without slowing down as the table grows?**
 
-Answer: Never scan the table. Keep an index on the due time, ideally a partial index covering only scheduled jobs, and query the front of it: `WHERE status='scheduled' AND next_run_at <= now() ORDER BY next_run_at LIMIT 100`. The cost is proportional to the number of due jobs, not the total. At larger scale, bucket jobs by time (a partition or key range per minute) so the scheduler reads only the current bucket, or move jobs due in the next few minutes into a sorted set in Redis scored by run time. Keep completed jobs and history out of the hot table so the index stays small.
+Answer: Never scan the table. Keep an index on the due time, ideally a partial index covering only scheduled jobs, and query the front of it per priority level: `WHERE status='scheduled' AND priority=$p AND next_run_at <= now() ORDER BY next_run_at LIMIT 100`, with the index on `(priority, next_run_at)`. The cost is proportional to the number of due jobs, not the total. At larger scale, bucket jobs by time (a partition or key range per minute) so the scheduler reads only the current bucket, or move jobs due in the next few minutes into a sorted set in Redis scored by run time. Keep completed jobs and history out of the hot table so the index stays small.
 
 The trap: scanning the whole jobs table every second. It works with ten thousand jobs and collapses at a hundred million, most of which are due next month.
 
 **Q (High): A worker is running a 20-minute job and crashes halfway. What happens to the job, and how should the design handle it?**
 
-Answer: The worker held a lease on the job. With short leases renewed by heartbeats (say 30 seconds, renewed every 10), the heartbeats stop when the worker crashes, the lease expires within 30 seconds, and the job returns to the scheduled state (via the claim query's expiry check or a reaper), where another worker claims it and runs it again from the start, or from a checkpoint if the job saves progress. Because the first run may have done part of the work, the handler must be idempotent or resumable. Without heartbeats, a lease long enough for 20-minute jobs would leave the job stuck for that long after a crash, and a shorter one would hand a still-running job to a second worker.
+Answer: The worker held a lease on the job. With short leases renewed by heartbeats (say 30 seconds, renewed every 10), the heartbeats stop when the worker crashes, the lease expires within 30 seconds, and the job returns to the scheduled state (the lease reaper resets running jobs whose `lease_until` has passed), where another worker claims it and runs it again from the start, or from a checkpoint if the job saves progress. Because the first run may have done part of the work, the handler must be idempotent or resumable. Without heartbeats, a lease long enough for 20-minute jobs would leave the job stuck for that long after a crash, and a shorter one would hand a still-running job to a second worker.
 
 The trap: no heartbeat, so a dead worker's job is lost or a slow one runs twice. The lease length alone can't serve both crashed and slow workers.
 
-**Q (Medium): Can the scheduler guarantee a job runs exactly once?**
+**Q (Medium): The scheduler was down from 8:00 to 11:00. What should happen to an hourly cache-refresh job and an hourly usage-billing job when it comes back?**
 
-Answer: Not on its own. A worker can complete the work and then crash, or lose the network, before recording completion; the lease expires and the job runs again. A paused worker can also lose its lease and resume. The scheduler guarantees at least once, and keeps duplicates rare with leases, heartbeats and fencing tokens. Exactly-once effects come from idempotent handlers: record that reminder 42 was sent and check before sending, use upserts, pass idempotency keys to payment and email providers, and check the lease token before committing results.
+Answer: Make it a per-job policy rather than one global behavior. The cache refresh only cares about the latest state, so coalesce: run once now and continue on schedule, skipping the missed 9:00 and 10:00 runs. Billing needs every period accounted for, so run each missed occurrence, but pass the period it covers (`8:00–9:00`, not "now") so each run computes the right window and is idempotent by period, and let the catch-up runs go through at a limited rate rather than all at once. Store the policy with the schedule (`misfire: coalesce | run_all | skip`), and compute missed occurrences from the last successful run time, not from wall-clock "now", so a long outage doesn't silently drop periods.
 
-The trap: promising exactly-once execution. The honest answer is at-least-once plus idempotency, the same as for message queues.
+The trap: "on recovery, fire every overdue occurrence immediately". After a long outage that floods workers and downstreams with thousands of runs at once, and most of them are redundant.
 
 **Q (Medium): How do you handle recurring jobs across time zones and daylight saving changes?**
 

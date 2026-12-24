@@ -144,7 +144,7 @@ Backend system design/
 ├── README.md                           # study index: links, priorities, study checkboxes
 ├── CLAUDE.md                           # tells Claude Code to work from this plan
 ├── _templates/                         # concept, design problem, failure, LLD
-├── scripts/depth-check.py              # word ratio and question check
+├── scripts/depth-check.py              # definition-of-done checks
 ├── phase-01-interview-playbook/
 ├── phase-02-fundamentals/
 ├── phase-03-non-functional/
@@ -305,7 +305,7 @@ Grokking's non-functional characteristics, plus latency, SLOs and cost.
 `phase-03-non-functional/04-latency-and-throughput.md`
 - **Covers:** percentiles (p50, p99, p999), why averages hide problems, tail latency amplification under fan-out, latency budgets, queueing and why latency climbs steeply near full utilization, hedged requests
 - **Traps:** quoting averages; ignoring tail amplification when one request fans out to many servers; running servers near full utilization and expecting stable latency
-- **Builds on:** 2.7
+- **Builds on:** 2.7 · **Deeper in:** 4.1
 
 ### ✅ 3.5 CAP and PACELC · High
 `phase-03-non-functional/05-cap-and-pacelc.md`
@@ -329,6 +329,7 @@ Grokking's non-functional characteristics, plus latency, SLOs and cost.
 `phase-03-non-functional/08-maintainability-and-cost.md`
 - **Covers:** operability, simplicity, evolvability, cost as a requirement (storage tiers, egress, over-provisioning)
 - **Traps:** a design that needs its own team to run; ignoring egress and storage costs at scale; adding a new technology for a single feature
+- **Deeper in:** 4.4, 5.9
 
 ---
 

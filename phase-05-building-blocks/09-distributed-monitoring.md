@@ -37,8 +37,9 @@ graph LR
   P --> TS[(Time-series database)]
   TS --> D[Dashboards]
   TS --> AL[Alert evaluator] --> N[Paging / chat]
-  PROBE[External probes, other region] --> AL
   RUM[Browser / app telemetry] --> P
+  PROBE[External probes, other provider] --> EXT[External alerting service] --> N
+  AL -. heartbeat .-> EXT
 ```
 
 ### Metrics, logs and traces
@@ -60,7 +61,7 @@ A metric is a name plus labels plus values over time, such as `http_requests_tot
 - **Gauge:** goes up and down (memory in use, queue depth, connections open).
 - **Histogram:** counts observations into buckets (requests under 10 ms, under 50 ms...), so percentiles can be computed across many instances afterwards.
 
-Percentiles can't be averaged: the average of 20 instances' p99s isn't the fleet's p99. Histograms solve this, since buckets from many instances can be added and the percentile computed from the total.
+Percentiles can't be averaged: the average of 20 instances' p99s isn't the fleet's p99. Histograms solve this, since buckets from many instances can be added and the percentile computed from the total. The result is only as precise as the bucket boundaries: with buckets at 100 ms and 500 ms, a p99 of "somewhere between them" is all you get, so put boundaries around the SLO threshold.
 
 ### Push vs pull collection
 
@@ -76,13 +77,22 @@ Percentiles can't be averaged: the average of 20 instances' p99s isn't the fleet
 - A silent service looks the same as a dead one unless you explicitly alert on missing data.
 - A burst of clients can overload the collector, so it needs buffering and backpressure.
 
-Both are common; many setups push from agents into a central system that itself scrapes local targets. The real question is whether "no data" is detected and alerted on.
+Both are common, and many setups mix them: an agent on each host or cluster scrapes local targets, then pushes the samples to a central store. The real question is whether "no data" is detected and alerted on.
 
 ### Time-series storage and downsampling
 
 Time-series databases (Prometheus's own storage, Thanos, Cortex/Mimir, VictoriaMetrics, InfluxDB, M3) are optimized for this shape of data: appends of (timestamp, value) per series, queries over ranges of time across many series. They compress heavily, because consecutive timestamps are evenly spaced and consecutive values are similar (delta and XOR encodings bring a sample to around 1–2 bytes).
 
 History is kept cheap with **downsampling** and **retention tiers**: raw 15-second samples for a couple of weeks, 5-minute aggregates for months, 1-hour aggregates for years. Downsampled data keeps min, max, sum and count per interval, so trends and capacity planning still work, but a 30-second spike from last March is gone. Long-term data usually lives in object storage, queried through a layer like Thanos or Mimir.
+
+### Scaling the monitoring system
+
+At large scale the monitoring system is itself a distributed system. Take 10,000 hosts with 1,000 series each: 10 million active series, scraped every 15 seconds, is about 670,000 samples per second, or roughly 1 MB/s and 86 GB a day after compression. One Prometheus server can't hold that, so the pieces are split:
+
+- **Collection** is sharded: each scraper takes a share of the targets (by hash of the target, or one per cluster or team), with two replicas per shard so a scraper failure leaves no gap.
+- **Ingestion** goes to a horizontally scaled store (Mimir, Cortex, M3, VictoriaMetrics) that partitions series by a hash of their labels across ingester nodes, writes each sample to several of them, keeps recent data in memory and flushes compressed blocks to object storage. Some setups put a queue such as Kafka between collectors and store to absorb bursts and store outages.
+- **Queries** fan out: recent data from the ingesters, older data from object storage, merged and deduplicated across replicas.
+- **Alert evaluation** runs as a redundant pair (or sharded by rule group), with the alert router deduplicating notifications so a page is sent once.
 
 ### Cardinality
 
@@ -176,7 +186,7 @@ The trap: averages hiding problems that percentiles show. A dashboard of average
 
 Answer: Pull (Prometheus-style) by default for long-running services: the monitor controls scrape rate, so services can't overload it, and a failed scrape directly tells you a target is down. Push for things that don't fit: short-lived batch jobs and serverless functions that may finish between scrapes, and targets the monitor can't reach through the network. In practice many setups mix them, for example an agent on each host that collects locally and pushes onward. Whichever you choose, alert on missing data, because with push a dead service just goes quiet.
 
-The trap: treating the choice as fundamental. The difference that matters operationally is whether silence is detected, not which side opens the connection.
+The trap: choosing push "because it's simpler" and alerting only on bad values. When a pushing service dies it simply goes quiet, and with no alert on missing data, the dashboard shows no errors while the service is down.
 
 **Q (Medium): Your servers report 99.99% success, but users report the site is down. How is that possible?**
 

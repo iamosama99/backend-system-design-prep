@@ -46,7 +46,10 @@ Cost should be budgeted and reasoned about explicitly, the same way latency or a
 
 - **Storage tiers**: not all data needs to live on the fastest, most expensive storage. Hot data (frequently accessed) justifies SSD/high-performance storage; cold data (rarely accessed, e.g. old logs or archived records) belongs on far cheaper tiers (object storage with infrequent-access pricing, or even tape-like archival tiers), often at a fraction of the cost with a higher retrieval latency that's acceptable for data nobody's actively using.
 - **Egress**: moving data *out* of a cloud provider or region is frequently priced far higher than storing or ingesting it, and this cost compounds at scale (serving a lot of traffic, or replicating a lot of data cross-region). A design that doesn't account for egress can have a very different real-world cost than its compute/storage estimate alone suggests.
-- **Over-provisioning**: capacity held "just in case," sized well beyond actual peak need (4.2), costs money every hour it sits idle. Some headroom is necessary (3.4's point about latency near full utilization), but headroom should be sized deliberately from real peak-load numbers, not padded arbitrarily out of caution.
+- **Over-provisioning**: capacity held "just in case," sized well beyond actual peak need (4.2), costs money every hour it sits idle. Some headroom is necessary (3.4's point about latency near full utilization), but headroom should be sized deliberately from real peak-load numbers, not padded arbitrarily out of caution. Autoscaling (9.8) replaces static peak-sized fleets for stateless tiers, so you pay for the peak only while it lasts.
+- **Pricing model**: the same machine costs very different amounts depending on how you buy it. Committed or reserved capacity (one to three years) is much cheaper than on-demand for the steady baseline; spot or preemptible instances are cheaper still but can be reclaimed at short notice, so they suit batch jobs and stateless workers that can be interrupted. A common pattern is committed capacity for the baseline, on-demand for daily peaks, spot for batch.
+
+Track cost the way you track latency: as a unit metric, such as cost per thousand requests, per active user or per GB stored. A total bill that grows with traffic is fine; a cost per request that grows is a design problem.
 
 **Check yourself:** Why might storing all data — hot and cold alike — on the same high-performance storage tier be a cost mistake even if it's never a correctness mistake?
 
@@ -68,7 +71,7 @@ Rough public-cloud list prices, worth knowing as orders of magnitude rather than
 | Cross-region transfer | ~$20 per TB |
 | Cross-zone transfer within a region | ~$10–20 per TB (often charged in both directions) |
 
-The ratios matter most: archive storage is roughly 10–20x cheaper than standard, and serving a petabyte a month to the internet costs more per month than storing that petabyte. At scale, egress is often the largest line on the bill.
+The ratios matter most: archive storage is roughly 10–20x cheaper than standard, and serving a petabyte a month to the internet costs more per month than storing that petabyte. For media, downloads and other data-heavy products, egress can become the largest line on the bill.
 
 ## Gotchas
 
@@ -110,17 +113,19 @@ Answer: Compare the new technology's lasting cost with what the existing stack c
 
 The trap: adding a new technology for a single feature. The feature ships quickly, and the operational cost lasts for as long as the system does.
 
-**Q (Low): Why might storing both hot and cold data on the same high-performance storage tier be wasteful, even though it's never incorrect?**
+**Q (Low): A team plans to cut its object storage bill by moving every object older than 30 days to the archive tier. What could make that cost more, not less?**
 
-Answer: High-performance storage (fast SSDs, premium tiers) costs significantly more per unit than cold-storage tiers meant for infrequently accessed data, but cold data by definition is read rarely — paying premium-tier prices for data that's barely ever retrieved spends money on performance nobody is using. Moving cold data to a cheaper tier (accepting a higher retrieval latency that's irrelevant for data accessed rarely) cuts storage cost substantially with no real-world impact, since nothing was depending on that data being fast to access in the first place.
+Answer: Cheaper tiers charge in other ways. Reads cost a retrieval fee per GB, and archive restores take hours, so data that is still read occasionally (a user opening an old photo, an audit export) can cost more in retrievals and break a user-facing path. Colder tiers bill a minimum storage duration (commonly 30 to 180 days), so data deleted soon after the move is charged for the full minimum anyway. Each transition and each request is billed per object, so millions of small objects can cost more to move than they save; some tiers also bill a minimum object size. Before moving anything, look at the real access pattern by age and object size: move large objects that are almost never read and will be kept for a long time, and keep the rest where they are.
 
-The trap: treating storage tier choice as purely a performance decision, when for cold data it's almost entirely a cost decision with no meaningful performance trade-off in practice.
+The trap: answering "old data is cold, so archive everything past 30 days". Age alone doesn't make data cold, and retrieval fees, minimum durations and per-object charges can wipe out the savings.
 
 ## Self-Assessment
 
 - [ ] I can name the three components of maintainability (operability, simplicity, evolvability) and distinguish them from each other.
 - [ ] I can name three concrete cost levers (storage tiers, egress, over-provisioning) and explain how each is reasoned about at design time.
 - [ ] I can distinguish essential complexity (inherent to the problem) from accidental complexity (added by the solution).
+- [ ] I can list where egress hides in a cloud architecture and how to cut it.
+- [ ] I can explain the hidden costs of moving data to a colder storage tier.
 
 ## Links
 

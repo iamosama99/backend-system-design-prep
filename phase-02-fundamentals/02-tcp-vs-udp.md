@@ -59,7 +59,7 @@ TCP's flow control stops a fast sender from overwhelming a slow receiver (the re
 
 ### Connection costs at scale
 
-TCP connections aren't free to hold open: each one consumes a file descriptor and kernel memory on both ends. A server handling many short-lived connections can exhaust ephemeral ports (each closed connection lingers in `TIME_WAIT` for a couple of minutes to handle duplicate/delayed packets) or hit file-descriptor limits. This is one reason connection pooling and keep-alive matter (2.7) — reusing TCP connections avoids repeatedly paying the handshake cost and avoids `TIME_WAIT` exhaustion from opening and closing connections rapidly.
+TCP connections aren't free to hold open: each one consumes a file descriptor and kernel memory on both ends, so a server holding many connections can hit file-descriptor or memory limits. Opening and closing them quickly has a second cost, on the side that *opens* them. Each outgoing connection takes a local ephemeral port, and whichever side closes first keeps the connection in `TIME_WAIT` (60 seconds on Linux) so delayed packets from it can't be mistaken for a new connection. A client, or a proxy or service calling an upstream, that churns short-lived connections to the same destination IP and port can run out of ports. A server accepting connections on one listening port doesn't use up ephemeral ports this way. This is one reason connection pooling and keep-alive matter (2.7) — reusing TCP connections avoids repeatedly paying the handshake cost and avoids `TIME_WAIT` exhaustion from opening and closing connections rapidly.
 
 **Check yourself:** Why doesn't a lost UDP packet stall delivery of the packets after it, the way a lost TCP packet does?
 
@@ -77,12 +77,12 @@ Choosing UDP doesn't mean giving up reliability — it means building exactly th
 ## Numbers to Know
 
 - TCP handshake: 1 round trip before data flows.
-- `TIME_WAIT` duration: typically ~1–2 minutes (OS-dependent) per closed connection.
-- A single host has roughly 28k–64k usable ephemeral ports — a relevant ceiling when many short-lived TCP connections churn quickly.
+- `TIME_WAIT` duration: 60 seconds on Linux (fixed); other operating systems differ.
+- Ephemeral ports: about 28,000 by default on Linux (32768–60999), and the limit applies per destination IP and port. Spreading calls over more destination IPs, or more source IPs, raises it.
 
 ## Gotchas
 
-- "UDP is always faster" — true for setup latency, not necessarily for actual data delivery once an application rebuilds reliability on top of it; the comparison depends on what guarantees are actually needed.
+- "UDP is always faster" — true for setup latency, not necessarily for actual data delivery once an application rebuilds reliability on top of it. QUIC runs in user space and costs more CPU per byte than kernel TCP with hardware offloads, and some networks throttle or block UDP, so clients need a TCP fallback.
 - Forgetting that QUIC runs over UDP — "HTTP/3 doesn't use UDP" is a common and wrong assumption.
 - Ignoring connection costs at scale: treating TCP connections as free, then hitting port exhaustion or `TIME_WAIT` buildup under high connection churn.
 
@@ -100,13 +100,13 @@ The trap: answering "UDP is faster" without explaining what guarantee is being t
 
 Answer: TCP must deliver bytes to the application in order, so a lost packet stalls delivery of every packet after it in that connection, even ones that already arrived, until the lost one is retransmitted. UDP has no in-order delivery guarantee at all, so there's nothing to block on — each datagram is handed to the application independently, in whatever order it arrives.
 
-The trap: claiming HTTP/2 (which multiplexes streams over a single TCP connection) solved head-of-line blocking — it solved *application-level* HOL blocking between requests, but a single TCP packet loss still blocks every multiplexed stream on that connection, which is one reason HTTP/3 moved to QUIC over UDP.
+The trap: concluding that an app built on UDP gets ordered delivery without head-of-line blocking for free. UDP avoids the blocking only because it orders nothing. An app that needs ordering must rebuild it, and if it puts everything on one sequence it brings back the same blocking. QUIC avoids it by ordering each stream separately.
 
-**Q (Medium): Why might a service run out of TCP connections even though it isn't CPU- or memory-bound?**
+**Q (Medium): You expose a public UDP endpoint. What abuse does that open up that a TCP endpoint is mostly protected against?**
 
-Answer: TCP connections consume finite OS resources independent of CPU/memory pressure — file descriptors, ephemeral port numbers, and kernel buffers. A service that opens and closes connections rapidly without pooling can exhaust ephemeral ports or pile up connections in `TIME_WAIT`, hitting a hard ceiling well before CPU or memory become the bottleneck.
+Answer: Source-address spoofing, used for reflection and amplification attacks. With TCP, the server's SYN-ACK goes to the claimed source address, and no application data flows until that address answers with the final ACK, so a forged source gets nowhere. UDP has no handshake: an attacker sends small requests with the victim's IP forged as the source, and your server sends larger replies to the victim. Open DNS resolvers and NTP servers have been used this way to flood targets. Defences: don't send much more than you received until the client has proved its address (QUIC caps a server at three times the bytes received before the address is validated, and can demand a retry token), rate-limit per source, and turn off UDP services you don't need.
 
-The trap: diagnosing a connection-exhaustion failure as a capacity problem and adding more servers, when the fix is connection reuse (keep-alive, pooling) — see 2.7.
+The trap: saying UDP is safe because there's no connection state to exhaust, so no SYN flood. The risk is not your server being overloaded but your server being used to flood someone else.
 
 **Q (Medium): What's the difference between TCP's flow control and its congestion control?**
 
@@ -116,7 +116,7 @@ The trap: using the two terms interchangeably. One is about the other end's buff
 
 **Q (Medium): A service that calls a downstream API opens a new TCP connection per request. At 5,000 requests per second it starts failing with "cannot assign requested address". Why?**
 
-Answer: Ephemeral port exhaustion caused by TIME_WAIT. The side that closes a TCP connection first keeps it in TIME_WAIT for a while (commonly 60 seconds on Linux) so stray packets from the old connection can't be mistaken for a new one. Each of those sockets holds a local port toward the same destination. With roughly 28,000 ephemeral ports by default and 5,000 new connections per second, the client runs out in seconds. The fix is to stop churning connections: HTTP keep-alive and a connection pool, so a handful of long-lived connections carry all the requests. Widening the port range or tuning TIME_WAIT reuse only buys time.
+Answer: Ephemeral port exhaustion caused by TIME_WAIT. The side that closes a TCP connection first keeps it in TIME_WAIT (60 seconds on Linux) so stray packets from the old connection can't be mistaken for a new one. Each of those sockets holds a local port toward the same destination. With roughly 28,000 ephemeral ports by default and 5,000 new connections per second, the client runs out in seconds. The fix is to stop churning connections: HTTP keep-alive and a connection pool, so a handful of long-lived connections carry all the requests. Widening the port range or tuning TIME_WAIT reuse only buys time.
 
 The trap: ignoring connection setup cost at scale. Each new connection costs a handshake round trip and a port held for a minute afterwards, so "one connection per request" works in testing and falls over under real load.
 
@@ -130,7 +130,9 @@ The trap: assuming "runs over UDP" means "best-effort, unreliable" — QUIC is r
 
 - [ ] I can explain head-of-line blocking and say precisely why UDP doesn't have it.
 - [ ] I can name three real protocols/use cases that pick UDP and say what each is trading away.
-- [ ] I can explain why TCP connections can run out even on an otherwise idle server.
+- [ ] I can explain why a client churning connections runs out of ephemeral ports even when CPU and memory are idle.
+- [ ] I can explain the difference between flow control and congestion control and why a new connection starts slow.
+- [ ] I can explain why a UDP service can be abused for amplification and how QUIC limits it.
 
 ## Links
 

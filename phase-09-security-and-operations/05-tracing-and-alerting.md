@@ -4,8 +4,7 @@
 
 | | |
 |---|---|
-| Distributed trace | One request's path across services: a tree of timed **spans** sharing a **trace ID**, each with its own span ID and a parent span ID |
-| Context propagation | Every hop passes the trace context on (W3C `traceparent` header over HTTP and gRPC, message headers over queues); one service that drops it breaks the trace |
+| Distributed trace | One request's path across services: a tree of timed **spans** sharing a **trace ID**, each with its own span ID and parent span ID. Every hop propagates the context (W3C `traceparent` over HTTP and gRPC, message headers over queues); one service that drops it breaks the trace |
 | Sampling | Head sampling decides at the start (cheap, blind to outcome); tail sampling decides after the trace finishes (keeps errors and slow requests, costs buffering) |
 | Alert on symptoms | Page on what users feel (error rate, latency, SLO burn), not on causes like CPU; causes go on dashboards and low-urgency tickets |
 | Burn-rate alerts | Page when the error budget is being spent fast (for example 14.4× over 1 hour), ticket when it's spent slowly; use a long and a short window together |
@@ -72,6 +71,8 @@ traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 tracestate:  vendor-specific extras
 baggage:     tenant=acme,priority=critical   (application key-values carried along)
 ```
+
+Baggage is forwarded to every downstream hop, including third-party APIs your services call, so it must never carry personal data, tokens or secrets, and services shouldn't trust it as input from outside your edge.
 
 - **Inbound:** a service extracts the context from incoming headers and creates its server span as a child.
 - **In-process:** the current span is held in context (async-local storage in Node.js), so code deeper in the call stack creates children without passing IDs by hand.
@@ -149,7 +150,7 @@ Tracing every request is expensive at scale. At 100,000 requests per second with
 
 - **Cheap:** unsampled requests create no exported spans anywhere.
 - **Consistent:** using the trace ID itself (a ratio-based sampler hashes it) gives the same decision everywhere, even without the flag.
-- **Blind:** the decision is made before anyone knows if the request will fail or be slow. With a 1% sample rate, an error affecting 0.01% of requests appears in about one trace in a million, so it's effectively invisible.
+- **Blind:** the decision is made before anyone knows if the request will fail or be slow. On a busy endpoint a 1% sample still catches plenty of a common error, but it loses exactly the cases you need: an error on a low-traffic endpoint or for one tenant (a 0.01% error on an endpoint doing 10 requests a second yields about one kept trace a day), a one-in-a-million failure, or the specific failed request a customer is asking about, which is 99% likely to have been dropped.
 
 **Tail sampling** decides after the trace is complete, so it can keep **all errors, all slow traces, everything from a flagged tenant or endpoint, and a small percentage of the rest**:
 
@@ -227,6 +228,8 @@ A naive alert ("error rate > 0.1% for 5 minutes") pages on brief blips that bare
 
 For latency SLOs, the same approach applies to "the fraction of requests slower than the threshold".
 
+Low-traffic services break the arithmetic: at 50 requests an hour, three failures are a 6% error rate and a 60× burn, so the alert pages on noise. Add a minimum request count to the alert, generate synthetic traffic so there's always a signal, or group several small endpoints into one SLO.
+
 ### Alert fatigue
 
 Every page that isn't actionable makes the next one less likely to get attention. Keep the page count low and meaningful:
@@ -299,7 +302,7 @@ Public postmortems from large outages (phase 12) are good practice material for 
 ## Gotchas
 
 - **Alerting on CPU instead of what users feel.** High CPU can be healthy, and real outages (a dependency timing out, a bad response returned quickly) can show none. Page on error rate, latency, SLO burn and queue age measured close to users; keep resource metrics on dashboards, and alert on them only as predicted time to exhaustion.
-- **Tracing every request at scale, or sampling up front and missing the rare errors.** Full tracing costs terabytes per day; a 1% head sample almost never captures an error affecting one request in ten thousand. Tail-sample to keep all errors and slow traces plus a baseline, and rely on unsampled metrics with exemplars for rates.
+- **Tracing every request at scale, or sampling up front and missing the rare errors.** Full tracing costs terabytes per day; a 1% head sample keeps common errors on busy paths but drops most rare ones, those on low-traffic endpoints or tenants, and the specific failed request a customer reports. Tail-sample to keep all errors and slow traces plus a baseline, and rely on unsampled metrics with exemplars for rates.
 - **Pages with no runbook.** The responder starts from zero at 3 a.m., mitigation is slow, and knowledge stays in one person's head. Every paging alert links a runbook with meaning, impact, dashboards, mitigations and escalation, and the runbook is updated after incidents.
 - **A service that doesn't propagate trace context** (a custom client, a queue, a proxy that strips headers), splitting every trace through it.
 - **High-cardinality values as metric labels** instead of span attributes (5.9).
@@ -321,13 +324,13 @@ The trap: forgetting propagation across asynchronous boundaries and uninstrument
 
 Answer: Not at scale: tens of thousands of requests per second with dozens of spans each means terabytes per day, mostly identical successes. Head sampling (decide at the first service, propagate the decision) is cheap but blind, so rare errors are almost never kept. Tail sampling buffers all spans of a trace in a Collector tier, routed by trace ID, and decides after completion: keep every error and slow trace, specific tenants or endpoints, and a small percentage of the rest. Metrics stay unsampled for accurate rates, and exemplars link them to kept traces.
 
-The trap: tracing every request at scale, or a small head sample that misses exactly the rare failures you need.
+The trap: "trace everything" (tracing every request at scale costs terabytes a day), or "sample 1% at the edge", which samples up front and misses the rare errors and the specific failed requests you need.
 
 **Q (High): What should you alert on?**
 
 Answer: Symptoms users feel, measured close to them: error rate, latency against target, availability from synthetic checks, freshness or queue age for asynchronous work, ideally expressed as SLO burn rates. A page should be urgent, actionable and about user impact. Causes such as CPU, memory and pod restarts belong on dashboards for diagnosis. The exception is imminent exhaustion that will cause an outage, like a disk filling or a certificate expiring, alerted as time remaining. Each paging alert has an owner and a runbook.
 
-The trap: alerting on CPU instead of what users feel. It pages for harmless load and stays silent during many real outages.
+The trap: "page when CPU, memory or disk crosses 80%". Alerting on CPU instead of what users feel pages for harmless load and stays silent during many real outages, such as a dependency timing out while the service sits idle.
 
 **Q (Medium): Explain SLO burn-rate alerting and why it uses two windows.**
 
@@ -345,7 +348,7 @@ The trap: tuning thresholds upward one by one, which keeps the same noisy alerts
 
 Answer: A runbook, linked from the alert, explains what the alert means and the user impact, how to confirm it (dashboards, queries), likely causes and how to distinguish them, safe mitigations in order (roll back, disable a flag, fail over, shed load), and when to escalate, with an owner and review date. A postmortem is blameless; covers impact, a timeline with detection and mitigation times, root cause and contributing factors, what went well and where the team was lucky; and ends with owned, dated action items for prevention, detection and mitigation, which are tracked to completion.
 
-The trap: pages with no runbook, and postmortems that name a person as the root cause or produce action items that never get done.
+The trap: "the on-call engineer knows the system", so pages go out with no runbook; and postmortems that conclude "engineer X ran the wrong command", or whose action items never get done.
 
 **Q (Low): How do you trace work that goes through a message queue or a batch consumer?**
 

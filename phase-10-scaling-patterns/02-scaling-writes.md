@@ -7,8 +7,7 @@
 | Why writes are harder | Every write goes to a leader, is logged and synced to disk, updates every index, takes locks and is copied to every replica. Replicas and caches don't help |
 | Do less per write | Batch many writes into one commit, drop unused indexes, aggregate events in memory and write totals, keep fast-changing state (locations, scores) in memory |
 | Absorb spikes | Accept writes into a durable queue or log and apply them at a sustainable rate, with backpressure when the backlog grows |
-| Spread writes | Write-optimized storage (LSM trees, logs) and sharding by a key that spreads writes evenly, never a monotonically increasing one |
-| Hot write key | One key on one shard; no amount of sharding splits it. Split the key, aggregate before writing, or use a single in-memory writer |
+| Spread writes | Write-optimized storage (LSM trees, logs) and sharding by a key that spreads writes evenly, never a monotonically increasing one. A single hot key stays on one shard however many you add: split it, aggregate first, or use one in-memory writer |
 | Biggest traps | A single hot write key no sharding can fix; async writes without telling users their change isn't visible yet; a write-behind cache that loses data on a crash |
 
 ## What Is This?
@@ -115,13 +114,21 @@ export function recordView(postId: string) {
 setInterval(async () => {
   if (!pending.size) return;
   const snapshot = [...pending]; pending.clear();
-  await db.query(
-    `UPDATE posts AS p SET views = p.views + v.n
-       FROM UNNEST($1::text[], $2::int[]) AS v(id, n) WHERE p.id = v.id`,
-    [snapshot.map(([id]) => id), snapshot.map(([, n]) => n)],
-  );
+  try {
+    await db.query(
+      `UPDATE posts AS p SET views = p.views + v.n
+         FROM UNNEST($1::text[], $2::int[]) AS v(id, n) WHERE p.id = v.id`,
+      [snapshot.map(([id]) => id), snapshot.map(([, n]) => n)],
+    );
+  } catch (err) {
+    // The database is slow or down: put the counts back so the next flush retries them.
+    // (Cap the map in production so a long outage can't grow it without bound.)
+    for (const [id, n] of snapshot) pending.set(id, (pending.get(id) ?? 0) + n);
+    log.warn("view flush failed; will retry", err);
+  }
 }, 1_000);
-// A crash loses at most one second of views: fine for view counts, not for payments.
+// A process crash still loses the counts held in memory (about a second, more during a database
+// outage): fine for view counts, not for payments.
 ```
 
 The cost is a small window of data that exists only in memory. That's acceptable for views and approximate counts, and unacceptable for orders or money. For data that must not be lost, aggregate from a durable log (Kafka) rather than from process memory: if the aggregator crashes, it re-reads the log from its last checkpoint.
@@ -295,7 +302,7 @@ The trap: sharding time-series data by timestamp range, so all current writes hi
 
 **Q (Low): When would you choose an LSM-based store over Postgres for write throughput?**
 
-Answer: For high-volume, append-mostly data accessed by key or key range: messages by conversation, telemetry by device and time, event logs, activity feeds. LSM trees turn writes into sequential appends and spread naturally across nodes, sustaining much higher write rates per node. The costs are slower and less predictable reads (several files per lookup until compaction), compaction I/O and latency spikes, limited secondary indexes, and weaker transactions and joins. Keep relational data with complex queries and transactions in Postgres, and move only the write-heavy datasets.
+Answer: For high-volume, append-mostly data accessed by key or key range: messages by conversation, telemetry by device and time, event logs, activity feeds. LSM trees turn writes into sequential appends, sustaining much higher write rates per node, and the stores built on them (Cassandra, ScyllaDB) partition by key across nodes, so adding nodes adds write capacity. The costs are slower and less predictable reads (several files per lookup until compaction), compaction I/O and latency spikes, limited secondary indexes, and weaker transactions and joins. Keep relational data with complex queries and transactions in Postgres, and move only the write-heavy datasets.
 
 The trap: "LSM is faster", without mentioning read amplification and compaction.
 

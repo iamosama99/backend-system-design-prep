@@ -5,10 +5,10 @@
 | | |
 |---|---|
 | Core problem | Return the top 10 completions for whatever prefix the user has typed so far, in a few milliseconds, hundreds of thousands of times a second |
-| Data structure | A trie with the top-K completions precomputed and stored at every node, so a lookup is one walk down the prefix with no subtree search; flattened for serving into a prefix → top-K table |
+| Data structure | A trie with the top-K completions precomputed and stored at every node, so a lookup is one walk down the prefix with no subtree search. Served as a compact radix trie (≈20 GB per large locale); flattened into a prefix → top-K table (≈100+ GB) only when sharded |
 | Freshness | Rebuilt offline from query logs (hourly or daily batch, with time decay and filtering), plus a small streaming "trending" layer merged in at query time. Never updated live per search |
 | Serving | In memory, read-only, immutable snapshots. Full replicas if the index fits in one machine; otherwise shard by a hash of the prefix (or balanced ranges), never by first letter |
-| Latency budget | ≈100 ms from keystroke to suggestions on screen: debounce ≈50–100 ms, network ≈20–40 ms to a nearby edge, server < 10 ms, render ≈10 ms |
+| Latency budget | ≈100 ms from the request leaving the client to suggestions on screen: network ≈20–40 ms to a nearby edge, edge-to-server ≤30 ms on a miss, server < 10 ms, render ≈10 ms. The 50–100 ms debounce happens while the user is still typing, before this clock starts |
 | Client | Debounce, cancel stale requests, ignore out-of-order responses, cache results by prefix, HTTP-cacheable responses for popular prefixes |
 | Biggest traps | A database query on every keystroke; updating the trie live on every search; sharding by first letter |
 
@@ -38,7 +38,7 @@ Attempt this in 45 minutes before reading on: design the search-box autocomplete
 ### Non-functional
 
 - 3 billion searches a day; each search triggers several suggestion requests as the user types.
-- Suggestions on screen within about 100 ms of the keystroke; server-side p99 under 10 ms.
+- Suggestions on screen within about 100 ms of the request being sent (the debounce wait comes before that, while the user is still typing); server-side p99 under 10 ms.
 - Highly available: if suggestions fail, the search box must still work (suggestions are an enhancement).
 - Eventual consistency is fine: a suggestion that's an hour behind is acceptable.
 
@@ -59,9 +59,9 @@ Attempt this in 45 minutes before reading on: design the search-box autocomplete
 
 - Distinct queries seen in the last 30 days: billions, mostly unique one-offs (typos, long specific queries). Keep only queries seen at least, say, 20 times by at least 5 distinct users. That filter removes the long tail and most personal information, leaving about 100–200 million candidate queries per large locale.
 - A trie over 150 million queries averaging 25 characters: a compressed (radix) trie has on the order of a few hundred million nodes. Storing the top 10 completions at each node as 4-byte references to a query table is about 40 bytes, plus about 20 bytes of node structure: roughly 300M × 60 bytes ≈ 18 GB, plus about 4 GB for the query strings.
-- Flattened into a prefix → top-10 table, limited to prefixes up to about 30 characters, the size is similar: tens of GB per large locale.
+- Flattened into a prefix → top-10 table, the size is **not** similar. A flat table needs every prefix, including each character of the chains the radix trie collapses. For 150 million queries of about 25 characters, that's on the order of 1–2 billion distinct prefixes up to 30 characters. At about 70 bytes each (the prefix string as the key, 40 bytes of IDs, hash-table overhead), that's roughly **100–150 GB**.
 
-The serving index is **tens of gigabytes**. That fits in the memory of a single modern server, which shapes the sharding decision below.
+As a radix trie, the serving index is **about 20–25 GB**. That fits in one server's memory, even twice over during a snapshot swap, so the default is full replicas of the trie. The flattened table is several times larger. It's the right shape only once the index is sharded anyway, where each shard holds a slice of it. That choice shapes the sharding decision below.
 
 **Query logs.** 3B searches × about 200 bytes per log record ≈ 600 GB/day into the data lake, aggregated by a batch job into a few GB of counts.
 
@@ -91,7 +91,7 @@ The serving index is **tens of gigabytes**. That fits in the memory of a single 
 
 **Trending overlay** (in memory on serving nodes, refreshed every minute): a small map of prefix → trending queries with scores, for queries surging in the last hour.
 
-**Blocklist** (a small versioned list): terms and patterns that must never be suggested, applied at build time and again at serve time so a removal takes effect immediately.
+**Blocklist** (a small versioned list): terms and patterns that must never be suggested, applied at build time and again at serve time. A new entry also triggers a CDN purge of the affected prefixes, so the removal takes effect within seconds at the edge, and within the short browser max-age everywhere else.
 
 ## High-Level Design
 
@@ -127,7 +127,7 @@ The only connection between them is the snapshot file (and the small trending ov
 ```
 GET /v1/suggest?q=fac&locale=en-US&limit=10
   200
-  Cache-Control: public, max-age=600
+  Cache-Control: public, max-age=60, s-maxage=600
   {
     "q": "fac",
     "suggestions": [
@@ -140,7 +140,7 @@ GET /v1/suggest?q=fac&locale=en-US&limit=10
   }
 ```
 
-- **GET with the prefix in the query string**, so responses are cacheable by browsers and CDNs. Non-personalized responses for popular prefixes can be cached at the edge for minutes.
+- **GET with the prefix in the query string**, so responses are cacheable by browsers and CDNs. Non-personalized responses for popular prefixes are cached at the edge for minutes (`s-maxage`), where they can be purged. Browsers get only a minute (`max-age`), because a browser cache can't be purged when a suggestion must be removed urgently.
 - **The response echoes `q`**, so the client can discard a response that doesn't match what's currently in the box.
 - **No scores in the response**: they're internal, and exposing them invites gaming.
 - **Personalized suggestions** (the user's own recent searches) come from a separate call or from the client's local history, so the shared, cacheable response stays shared.
@@ -204,9 +204,10 @@ export function lookup(root: Node, prefix: string): number[] {
 
 The build is a batch computation over the whole trie, a few minutes for hundreds of millions of queries on one large machine, or distributed by first few characters. The cost is memory: K references at every node. Storing K = 10 (or 15–20, to leave room for serve-time filtering) is the usual compromise.
 
-**Flattening for serving.** For serving, the trie can be turned into a plain table: `prefix → [top K query IDs]` for every prefix up to a maximum length (queries longer than about 30 characters rarely need suggestions). A lookup is a hash map get, and the table serializes into a compact, memory-mappable file. Practical refinements:
+**Compact serving form.** The structure served from memory is a **compressed (radix) trie**, which merges chains of single-child nodes ("facebo" → "ok"). Every prefix along such a chain has the same completions, so one top-K list serves the whole chain, and that is what keeps the index around 20 GB. It serializes into a compact, memory-mappable file.
 
-- **Compressed (radix) tries** merge chains of single-child nodes ("facebo" → "ok"), cutting node count.
+**Flattening, when sharded.** The trie can also be turned into a plain table, `prefix → [top K query IDs]`, for every prefix up to a maximum length (queries longer than about 30 characters rarely need suggestions). A lookup is then a hash map get, and each key lives on exactly one shard. The cost is size: every chain character becomes its own entry, several times the trie's memory. So flatten only when the index is sharded and each shard holds a slice. Practical refinements:
+
 - **Minimum prefix length:** many products don't suggest for an empty box or a single character, or serve those few prefixes from a precomputed list on the CDN.
 - **Score quantization:** scores are needed only to build the lists, not at serve time, so serving stores only IDs in order.
 
@@ -221,7 +222,7 @@ Suggestions are derived from what people search for, and they're rebuilt from lo
    - **Thresholds:** at least 20 searches by at least 5 distinct users. This removes one-off queries, including most that contain personal information (names with addresses, phone numbers, order IDs), and makes it expensive to plant a suggestion.
    - **Blocklist and classifiers:** offensive, hateful, sexual, violent and dangerous suggestions, plus suggestions that associate real people with crimes. These are removed before the trie is built.
    - **Spam detection:** queries with suspiciously concentrated sources (one IP range, one user agent) are dropped.
-5. **Build:** construct the trie, compute top-K per node, flatten and serialize per locale.
+5. **Build:** construct the trie, compute top-K per node, and serialize per locale (as a radix trie, or flattened and split per shard if sharded).
 6. **Validate:** compare with the previous snapshot (size, top suggestions for a fixed set of probe prefixes, blocklist checks). Refuse to publish a snapshot that looks broken.
 7. **Publish:** write the snapshot and its manifest to the blob store; servers pick it up.
 
@@ -252,7 +253,7 @@ Suggest servers are simple: load a snapshot into memory (or memory-map the file)
 
 **Replicate or shard?** It depends on size:
 
-- **If one locale's index fits comfortably in one server's memory** (tens of GB fits; leave room for two copies during a swap), **replicate it in full** on every server for that locale. Any server answers any prefix, load balancing is trivial, and there's no fan-out or routing. Throughput scales by adding replicas. At about 50,000 lookups per second per server, 500,000 per second at peak needs about 10 servers per region plus headroom.
+- **If one locale's index fits comfortably in one server's memory** (the ≈20 GB radix trie fits; leave room for two copies during a swap), **replicate it in full** on every server for that locale. Any server answers any prefix, load balancing is trivial, and there's no fan-out or routing. Throughput scales by adding replicas. At about 50,000 lookups per second per server, 500,000 per second at peak needs about 10 servers per region plus headroom.
 - **If it doesn't fit** (many locales on one fleet, much larger query sets, or per-segment indexes), **shard it**, and route each request to the shard that owns its prefix.
 
 **How to shard prefixes:**
@@ -269,7 +270,7 @@ With the flattened prefix table, hashing the prefix is the simplest balanced sch
 
 ### The latency budget
 
-Suggestions feel instant when they appear within about 100 ms of the keystroke. The budget:
+Suggestions feel instant when they appear within about 100 ms of the user pausing. The debounce wait comes first, during typing; the 100 ms is counted from the moment the request is sent. The budget:
 
 | Step | Time | How |
 |---|---|---|
@@ -328,7 +329,7 @@ export function createSuggestClient(fetchFn: typeof fetch, debounceMs = 80) {
 }
 ```
 
-### Personalization, lightly
+### Personalization, lightly (if asked)
 
 Users expect their own recent searches to appear. Keeping this separate preserves cacheability:
 
@@ -388,19 +389,19 @@ Availability is easy here because the read path has no dependencies beyond memor
 
 Answer: Even with an index that supports the prefix match, the database has to find every query starting with "fa" (millions for short prefixes) and sort them by count to get the top 10. That's far too slow for a 10 ms budget at 500,000 requests per second. Popularity also changes, so the counts would need constant updates on the same table. Instead, precompute the top 10 for every prefix offline, store it in an in-memory trie or prefix table, and make each request a single lookup.
 
-The trap: A database query on every keystroke, perhaps with a cache in front that misses on the long tail.
+The trap: "An index on the query column makes `LIKE 'fa%'` fast, and a cache covers the rest." The index finds millions of rows for a short prefix that still have to be sorted, and the cache misses on the long tail.
 
 **Q (High): How do suggestions get updated as people search?**
 
 Answer: Through a pipeline, not live writes. Searches are logged to Kafka and the data lake. An hourly or daily batch job aggregates counts per locale, applies time decay, filters (minimum searches and distinct users, blocklists, spam detection), builds a new trie with top-K at each node, validates it and publishes an immutable snapshot. Servers load it in the background and swap atomically. For breaking news, a streaming job detects queries surging over the last 15–60 minutes and publishes a small overlay every minute, merged at query time.
 
-The trap: Updating the trie live on every search, which adds locking to the hot read path, skips filtering and lets anyone plant a suggestion.
+The trap: "Increment the count in the trie on every search so suggestions are always fresh." That puts locking on the hot read path, skips filtering, and lets anyone plant a suggestion by searching for it.
 
 **Q (High): How would you shard the trie?**
 
-Answer: First check whether sharding is needed. An index of a few tens of GB per locale fits in memory, so full replicas on every server are simplest, and they spread hot prefixes across the fleet automatically. If it doesn't fit, flatten the trie into a prefix → top-K table and shard by a hash of the prefix, so each lookup is one key on one shard, or shard by prefix ranges whose boundaries are computed from the data and traffic at build time. Hot short prefixes are handled by edge and browser caching, not sharding.
+Answer: First check whether sharding is needed. The radix trie, about 20 GB per locale, fits in memory, so full replicas on every server are simplest, and they spread hot prefixes across the fleet automatically. If it doesn't fit, flatten the trie into a prefix → top-K table and shard by a hash of the prefix, so each lookup is one key on one shard, or shard by prefix ranges whose boundaries are computed from the data and traffic at build time. Hot short prefixes are handled by edge and browser caching, not sharding.
 
-The trap: Sharding by first letter, which overloads the "s" and "c" shards while the "x" shard sits idle.
+The trap: "26 shards, one per letter." The "s" and "c" shards overload while the "x" shard sits idle.
 
 **Q (High): What do you store at each trie node, and why?**
 
@@ -408,7 +409,7 @@ Answer: The top K completions for that prefix (say 10–20 query IDs, best first
 
 The trap: Storing only counts at terminal nodes, so every lookup searches the subtree.
 
-**Q (High): How do you meet a 100 ms keystroke-to-suggestion budget?**
+**Q (High): How do you get suggestions on screen within 100 ms of the request?**
 
 Answer: Make the server negligible and the network short. The server does an in-memory lookup and overlay merge in under 5 ms. Requests go to a nearby edge over an already-open HTTP/2 or HTTP/3 connection, and popular prefixes are served from the edge cache. The client debounces by 50–100 ms while typing, cancels stale requests, ignores out-of-order responses, caches results per prefix and shows a filtered subset from a shorter prefix immediately while waiting.
 

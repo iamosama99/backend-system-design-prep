@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| Cache sizing | Size for the hot set (the frequently-accessed fraction), not the whole dataset |
+| Cache sizing | Size for the hot set (the most-read part of what's read in a day), not the whole dataset |
 | 80/20 rule | A common rough split: ~20% of data accounts for ~80% of access |
 | Server count | Peak RPS ÷ per-server capacity, then add headroom |
 | Headroom | Extra capacity so losing a server or a zone doesn't cause an outage |
@@ -24,19 +24,30 @@ A cache sized for the entire dataset is usually hugely wasteful, because most da
 
 ### Cache sizing from the hot set
 
-The **hot set** is the subset of data actually being accessed frequently enough to benefit from caching — caching data nobody re-reads wastes memory with no hit-rate benefit. The **80/20 rule** (a rough heuristic, not an exact law) suggests roughly 20% of data typically accounts for roughly 80% of access in many real workloads (recent posts, trending items, active user sessions) — so sizing a cache around that ~20% slice, rather than the full dataset, captures most of the benefit at a fraction of the memory cost.
+The **hot set** is the subset of data actually being accessed frequently enough to benefit from caching — caching data nobody re-reads wastes memory with no hit-rate benefit. Measure it over a time window, usually a day: most stored data isn't read at all on a given day, and of the data that is, a small share takes most of the reads. The **80/20 rule** (a rough heuristic, not an exact law) says roughly 20% of the data read accounts for roughly 80% of reads in many real workloads (recent posts, trending items, active user sessions) — so size the cache around that ~20% slice of the daily read set, not the full dataset.
 
 ```
-Cache size ≈ hot-set fraction × total data size
+Cache size ≈ hot-set fraction × (distinct items read per day × item size)
 ```
 
-Example: 500 GB total dataset, estimated hot-set fraction of 20% → cache sized around 100 GB, not 500 GB — a 5x reduction in required (expensive, memory-tier) capacity for most of the cache-hit benefit.
+Example: 1 billion distinct items read per day at about 500 bytes each is 500 GB read daily, out of a stored dataset that may be tens of terabytes. A 20% hot set is about 100 GB — a small fraction of the data, for most of the cache-hit benefit. This is the same method 11.1 uses for TinyURL's redirect cache.
 
 ```mermaid
 graph LR
-  D["Total data: 500 GB"] --> H["Hot set (~20%): 100 GB → cache this"]
-  D --> C["Cold (~80%): 400 GB → leave on cheaper storage, cache misses OK"]
+  T["Stored: tens of TB"] --> D["Read in a day: 500 GB"]
+  D --> H["Hot set, ~20%: 100 GB, cache this"]
+  D --> C["Rest, ~80%: 400 GB, served by the database on a miss"]
 ```
+
+### From cache size to cache nodes
+
+A cache size only becomes a design once it's a node count. Three corrections get you there:
+
+1. **Overhead.** Each key carries metadata and the allocator fragments memory, which matters most for small values. Budget about 25% on top: 100 GB becomes about 125 GB.
+2. **Usable memory per node.** Don't plan to fill a node's RAM; leave room for fragmentation, replication buffers and snapshots. With 64 GB nodes, plan on about 48 GB each, so 125 ÷ 48 ≈ 3 shards.
+3. **Replicas.** One replica per shard means a node failure doesn't empty a third of the cache onto the database: 3 shards × 2 = 6 nodes.
+
+Then check throughput: at roughly 100,000 operations a second per node (4.1), 3 shards carry about 300,000 reads a second, so the peak cache read rate, not memory, sometimes sets the shard count.
 
 ### Servers from peak load and per-server capacity
 
@@ -54,7 +65,13 @@ The bare-minimum server count above assumes every server is up and running at ex
 Actual server count ≈ bare-minimum count × (1 + headroom fraction)
 ```
 
-Continuing the example: 10 bare-minimum servers with 30% headroom → 13 servers — the extra 3 are what keeps the system from degrading the moment anything goes wrong, and are also what keeps latency stable under 3.4's queueing-near-full-utilization effect, since running at exactly 100% of bare-minimum capacity means running at the point where latency climbs steeply.
+Continuing the example: 10 bare-minimum servers with 30% headroom → 13 servers. That covers losing a server or two, and keeps each server at about 77% utilization at peak, below the point in 3.4 where queueing makes latency climb steeply. It does not cover losing a zone: spread across three zones, 13 servers is about 4 per zone, and losing one leaves 8 or 9 for a load that needs 10. To survive a zone, size so the remaining zones carry the peak:
+
+```
+Zone-tolerant count ≈ bare-minimum count ÷ ((zones − 1) ÷ zones)
+```
+
+With three zones: 10 ÷ (2/3) = 15 servers, 5 per zone.
 
 ### Rough cost
 
@@ -64,7 +81,7 @@ Multiplying server count by a rough per-server cost (compute instance pricing) g
 
 Server capacity isn't only bounded by CPU. A server can run out of:
 
-- **Connections**: a fixed limit on concurrent open connections (OS file descriptor limits, application connection pool size — 2.7) that can be exhausted well before CPU is the constraint.
+- **Connections**: a fixed limit on concurrent open connections (OS file descriptor limits, application connection pool size — 2.7) that can be exhausted well before CPU is the constraint. Little's law (3.4) gives the count: requests in flight = throughput × latency, so 20,000 RPS at 100 ms is about 2,000 requests in flight across the fleet. The database is usually the tighter limit. Postgres runs one process per connection and ships with `max_connections = 100`; 50 app servers with a pool of 20 each want 1,000 connections, which needs a connection pooler in front of the database or much smaller pools.
 - **Memory**: especially for stateful or caching workloads, memory can be the binding constraint rather than compute.
 - **Disk I/O**: for any workload reading/writing disk heavily, I/O throughput (even on fast SSDs) can cap effective capacity before CPU saturates.
 
@@ -80,6 +97,8 @@ More headroom costs more (idle capacity most of the time) but protects against b
 
 - Hot-set heuristic: often ~20% of data for ~80% of access (workload-dependent, not a law).
 - Headroom: commonly N+1 or N+2, or a 20-30%+ capacity buffer above bare-minimum peak need.
+- Surviving one of three zones: run 1.5x the bare minimum (two zones must carry the peak).
+- Postgres default `max_connections`: 100.
 - Per-server capacity figures from 4.1 as the divisor in the server-count formula.
 
 ## Gotchas
@@ -94,15 +113,15 @@ More headroom costs more (idle capacity most of the time) but protects against b
 
 **Q (High): How would you size a cache for a dataset of 1 TB, and why wouldn't you just cache all of it?**
 
-Answer: Estimate the hot set — the fraction of data actually accessed frequently — often using a heuristic like 20% of data accounting for 80% of access, though the real split should ideally come from actual access pattern data if available. Size the cache around that hot-set fraction (e.g. ~200 GB for a 1 TB dataset at a 20% hot-set estimate) rather than the full 1 TB, since caching the cold 80% would consume expensive memory-tier capacity for data that's rarely re-read and wouldn't meaningfully improve the cache hit rate relative to its cost.
+Answer: Start from what's read on a typical day, not what's stored, then take the hot fraction of that — often 20% of the data read accounting for 80% of reads, though measured access data beats the heuristic when it exists. If 300 GB of the 1 TB is read on a typical day, the hot set is about 60 GB, or about 75 GB with overhead, rather than the full 1 TB, since caching the cold 80% would consume expensive memory-tier capacity for data that's rarely re-read and wouldn't meaningfully improve the cache hit rate relative to its cost.
 
 The trap: sizing the cache to the full dataset "to maximize hit rate," which ignores that most of that capacity would go to data accessed rarely enough that a cache miss there is cheap and infrequent anyway.
 
-**Q (High): Why should a server count estimate include headroom rather than just the bare-minimum number needed for peak load?**
+**Q (High): Your hot set is 100 GB and the cache must serve 350,000 reads a second at peak. How many cache nodes?**
 
-Answer: A bare-minimum count assumes every provisioned server is healthy and running at exactly peak load with zero spare capacity — meaning the loss of even a single server (a crash, a routine deploy, a zone-level outage) immediately pushes the remaining servers past their capacity, causing exactly the kind of overload and latency degradation (3.4's near-full-utilization effect) the estimate was meant to avoid. Headroom — commonly N+1/N+2 or a percentage buffer — ensures normal, expected failures don't themselves cause an outage.
+Answer: Check both memory and throughput, and take the larger answer. Memory: 100 GB plus about 25% for per-key overhead and fragmentation is 125 GB; at about 48 GB usable on a 64 GB node, that's 3 shards. Throughput: at roughly 100,000 operations a second per node, 350,000 reads need 4 shards. So 4 shards, each with a replica so a node failure doesn't drop a quarter of the keys onto the database: 8 nodes.
 
-The trap: treating the computed bare-minimum server count as the actual target to provision, rather than as a floor that headroom still needs to be added on top of.
+The trap: Dividing 100 GB by the node's RAM ("two 64 GB nodes"), with no allowance for overhead, no replicas, and no check of the read rate.
 
 **Q (High): You need 30 app servers to handle peak load, spread across three availability zones. How many do you actually run?**
 
@@ -110,11 +129,11 @@ Answer: Enough that losing a zone still leaves 30. With three zones, each runnin
 
 The trap: no headroom for losing a server or a zone. A fleet sized exactly for peak turns any single failure during peak into overload of everything that's left.
 
-**Q (Medium): Why might CPU not be the right resource to base a server-count estimate on?**
+**Q (Medium): A load test shows app servers at 40% CPU, but requests start timing out at 15,000 requests a second. What do you check, and what don't you do?**
 
-Answer: A server's effective capacity can be capped by other resources before CPU saturates — concurrent connection limits (OS or application-level pool size), available memory (especially for caching or stateful workloads), or disk I/O throughput (for I/O-heavy workloads like a database doing heavy random reads). Estimating server count purely from CPU-bound assumptions can significantly overstate real capacity if the actual workload is bound by one of these other resources instead, leading to under-provisioning even though the CPU-based math looked sound.
+Answer: Find the resource that ran out, because it isn't CPU. Check database connections first: 50 servers with a pool of 20 each want 1,000, against Postgres's default of 100, so requests queue for a connection and time out while CPU sits idle. Then check the others: file descriptors and open sockets on each server, memory (garbage collection pauses or swapping), and disk I/O on the database (random reads saturating the volume's IOPS). Fix the binding limit — a connection pooler, smaller pools, or more IOPS — then re-run the test.
 
-The trap: defaulting to CPU as the binding constraint without checking which resource the specific workload actually saturates first.
+The trap: "CPU is only at 40%, so add more app servers," which adds more connection pools and makes the database's connection limit worse.
 
 **Q (Medium): How would you put a rough monthly cost on a design during an interview?**
 
@@ -132,7 +151,9 @@ The trap: treating 80/20 as a precise, universal constant rather than a reasonab
 
 - [ ] I can size a cache from an estimated hot-set fraction rather than the full dataset size.
 - [ ] I can compute a bare-minimum server count from peak RPS and per-server capacity, then apply headroom.
-- [ ] I can name at least two resources other than CPU that can cap server capacity.
+- [ ] I can name at least two resources other than CPU that can cap server capacity, with a number for one of them.
+- [ ] I can turn a cache size into a node count, allowing for overhead, usable memory, replicas and read throughput.
+- [ ] I can size a fleet to survive losing one zone, not just one server.
 
 ## Links
 

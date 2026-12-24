@@ -39,7 +39,7 @@ The same RESHADED structure (1.2) underlies the first two formats; the deep-dive
 
 These five show up across almost every company's rubric in some form, even when the exact words differ.
 
-**Check yourself:** Of these five, which one does silence hurt the most? (Communication — an interviewer scoring you can only see what you say out loud, so a correct design reasoned through silently scores worse than a mediocre one narrated well.)
+**Check yourself:** Of these five, which one does silence hurt the most? (Communication — an interviewer scoring you can only see what you say out loud, so a correct design reasoned through silently loses much of its credit: the interviewer can't score reasoning they never heard.)
 
 ### Driving the conversation
 
@@ -90,17 +90,17 @@ Answer: Not necessarily — it's commonly a deliberate probe for technical depth
 
 The trap: Scrapping the whole design and starting over instead of extending the existing one to handle the new constraint.
 
-**Q (High): How much time should go to requirements and estimation versus the rest of the design, in a 45-minute session?**
+**Q (High): Two minutes in, you already have an architecture in mind for "design a URL shortener." Should you start drawing it?**
 
-Answer: Enough to agree on 3-5 core features, the key non-functional numbers, and an explicit out-of-scope list — typically 5-10 minutes — and no more, because the design, API, and deep dives are where most of the scoring signal lives. Spending twenty minutes refining estimates that don't change a single design decision is time that should have gone to trade-offs and failure modes instead (see 1.3 for a fuller time breakdown).
+Answer: Not yet. Say the idea in one sentence if it helps ("I'm thinking a key-value store behind a cache, but let me pin down scope first"), then agree on the core features, the scale, and what's out of scope. Custom aliases, expiry, analytics and a 100:1 read ratio each change the design; a diagram drawn before they're settled is a design for a problem nobody confirmed, and redrawing it later costs more time than the questions would have.
 
-The trap: Treating estimation as a box to check thoroughly rather than a tool to use only as far as it changes a decision.
+The trap: Drawing boxes and arrows straight away because it looks decisive, then discovering at minute 15 that the interviewer wanted analytics and expiring links, and redrawing.
 
-**Q (Medium): What's the actual difference between a product design prompt and an infrastructure design prompt, in terms of how you should budget your time?**
+**Q (Medium): Halfway through, the interviewer says "assume this now has to work across two regions." You had planned to go deep on the cache next. What do you do?**
 
-Answer: A product design prompt (TinyURL, Twitter) is broad — you're expected to cover the whole RESHADED flow end to end, so time is spread across requirements, storage, API, and one or two deep dives. An infrastructure design prompt (a rate limiter, a key-value store) is narrower but deeper — there's less surface area to cover, so more time goes into the mechanism itself: the algorithm, the data structure, the edge cases.
+Answer: Treat it as the new priority, because it is a signal about what they want to see. Acknowledge it, say what it changes (where the data's primary copy lives, how writes replicate, what a region failure does), adjust the diagram, and only then return to the cache if time allows. If you think the cache matters more, say so and ask, rather than quietly carrying on.
 
-The trap: Spending as much time on a narrow infrastructure prompt's requirements and estimation as you would on a full product design, leaving no time for the depth that prompt is actually testing.
+The trap: "Sure, I'll come back to that," then finishing the cache deep dive and never returning to regions, treating the constraint as an interruption instead of the interviewer telling you where the points are.
 
 **Q (Medium): Your interviewer says nothing for a while and then asks a pointed question you don't have a great answer to. How do you respond?**
 
@@ -116,7 +116,7 @@ The trap: Picking a tool and then abandoning it to explain later changes only in
 
 ## Self-Assessment
 
-- [ ] Name the three common interview formats and how time allocation differs between them.
+- [ ] Name the three common interview formats and how time allocation differs between them (1.2 covers the product vs infrastructure split).
 - [ ] List the five things interviewers typically score, without looking.
 - [ ] Explain, in one sentence, what a hint usually means and how to respond to it.
 - [ ] Describe what "driving the conversation" looks like in the first five minutes of a session.

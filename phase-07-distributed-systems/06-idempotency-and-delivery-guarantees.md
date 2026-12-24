@@ -113,7 +113,7 @@ async function createOrder(req: Request, res: Response) {
   const key = req.header("Idempotency-Key");
   if (!key) return res.status(400).json({ error: "Idempotency-Key header required" });
   const clientId = req.user.id;
-  const requestHash = sha256(JSON.stringify(req.body));
+  const requestHash = sha256(canonicalJson(req.body)); // stable key order, so an identical retry hashes the same
 
   const result = await db.transaction(async (tx) => {
     const ins = await tx.query(
@@ -159,11 +159,11 @@ The two tempting orderings are both wrong:
 
 Only "both in one atomic step" is correct when the work is in the same database. When it isn't (charging a card through a payment provider, sending an email), there's no shared transaction, so break the operation into recoverable steps:
 
-1. **Transaction 1:** insert the key with status `started`, and create a local `payment` row in state `pending`.
+1. **Transaction 1:** insert the key with status `started` and a lease expiry (say 60 seconds), and create a local `payment` row in state `pending`.
 2. **External call:** call the provider, passing an idempotency key derived from our key or the payment ID. The provider deduplicates on its side.
 3. **Transaction 2:** record the provider's result on the payment row, store the response, mark the key `done`.
 
-If the process crashes after step 2 and before step 3, the retry (or a background recovery job that looks for stale `started` keys) finds the key in `started`, repeats step 2 with the **same** provider key, gets the original result back instead of a second charge, and completes step 3. Every step is either atomic or safe to repeat. This depends on the downstream service supporting idempotency keys; when it doesn't, record intent before the call and reconcile against the provider's records afterwards.
+If the process crashes after step 2 and before step 3, the key stays `started`. A retry within the lease gets 409; once the lease has expired, the retry (or a background recovery job that looks for expired `started` keys) takes the key over with a conditional update on the lease, so two retries can't both resume it, repeats step 2 with the **same** provider key, gets the original result back instead of a second charge, and completes step 3. Every step is either atomic or safe to repeat. This depends on the downstream service supporting idempotency keys; when it doesn't, record intent before the call and reconcile against the provider's records afterwards.
 
 ### Storing the response, not just the key
 
@@ -232,9 +232,9 @@ The trap: promising exactly-once delivery.
 
 **Q (High): Design idempotency for a `POST /payments` endpoint.**
 
-Answer: The client generates an idempotency key once per payment attempt (when the user confirms), sends it in a header, and reuses it on every retry. The server scopes keys per account and stores, with each key, a hash of the request and the response. On a request: if the key is new, insert it as `started` together with a pending payment row in one transaction; call the payment provider passing a key derived from ours, so the provider deduplicates too; then in a second transaction record the result, store the response and mark the key `done`. A retry with a `done` key gets the stored response; an in-progress key gets 409; a key with a different request hash gets 422. A recovery job completes stale `started` keys by repeating the provider call with the same key. Keys are kept at least 24 hours, and a unique constraint on the payment's business ID backs it permanently.
+Answer: The client generates an idempotency key once per payment attempt (when the user confirms), sends it in a header, and reuses it on every retry. The server scopes keys per account and stores, with each key, a hash of the request and the response. On a request: if the key is new, insert it as `started`, with a short lease, together with a pending payment row in one transaction; call the payment provider passing a key derived from ours, so the provider deduplicates too; then in a second transaction record the result, store the response and mark the key `done`. A retry with a `done` key gets the stored response; a `started` key whose lease hasn't expired gets 409, and an expired one is taken over (by a conditional update, so only one retry wins) and resumed; a key with a different request hash gets 422. A recovery job completes expired `started` keys by repeating the provider call with the same key. Keys are kept at least 24 hours, and a unique constraint on the payment's business ID backs it permanently.
 
-The trap: relying on the client not to double-submit, or on a lock instead of idempotency (7.5).
+The trap: having the server generate the key when each request arrives (or the client generate a new one per retry). Every retry then looks like a new payment, and the dedup table never matches.
 
 **Q (High): In what order should the server record the idempotency key and do the work?**
 
@@ -250,7 +250,7 @@ The trap: storing the key but not the original response.
 
 **Q (Medium): How would you make "add 100 points to the user's balance" safe to retry?**
 
-Answer: Make it absolute and keyed rather than relative. Model points as a ledger: each award is a row with a unique ID derived from what caused it (`award:order-123`), and the balance is the sum (or a cached total updated in the same transaction). Inserting the same award twice violates the unique constraint and is ignored, so retries and redelivered events are harmless, with no time window. Alternatively, guard with the source: `UPDATE ... WHERE NOT EXISTS (SELECT 1 FROM awards WHERE source = 'order-123')` in one transaction. Plain `balance = balance + 100` with a retry policy will eventually double-award.
+Answer: Make it absolute and keyed rather than relative. Model points as a ledger: each award is a row with a unique ID derived from what caused it (`award:order-123`), and the balance is the sum (or a cached total updated in the same transaction). Inserting the same award twice violates the unique constraint and is ignored, so retries and redelivered events are harmless, with no time window. Checking first (`... WHERE NOT EXISTS (SELECT 1 FROM awards WHERE source = 'order-123')`) isn't enough on its own: under the default READ COMMITTED isolation, two concurrent deliveries can both pass the check and both award, so the unique constraint on the source is what makes it safe. Plain `balance = balance + 100` with a retry policy will eventually double-award.
 
 The trap: retrying a relative update and hoping duplicates are rare.
 

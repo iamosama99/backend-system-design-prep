@@ -58,9 +58,11 @@ Every record has a **TTL** (time to live) in seconds, set by the domain owner. R
 - **Long TTL (hours to a day):** fewer lookups, lower latency, less load on the authoritative servers, and the site keeps resolving even if the authoritative servers have a brief outage. But changes take that long to reach everyone.
 - **Short TTL (30–60 seconds):** changes propagate quickly, which is what failover and traffic shifting need. But more lookups hit the authoritative servers, and more requests pay the lookup latency.
 
-TTLs are advisory in practice. Some resolvers enforce a minimum TTL; some clients cache longer than told (older Java runtimes cached successful lookups forever by default); browsers keep their own cache; and long-lived connections don't re-resolve at all, because the lookup only happens when a connection is opened. So after a DNS change, a tail of clients keeps using the old address well past the TTL.
+TTLs are advisory in practice. Some resolvers enforce a minimum TTL; some clients cache longer than told (a JVM running with a security manager caches successful lookups forever unless configured otherwise); browsers keep their own cache; and long-lived connections don't re-resolve at all, because the lookup only happens when a connection is opened. So after a DNS change, a tail of clients keeps using the old address well past the TTL.
 
 A common practice is to lower the TTL a day or two before a planned migration, make the change, and raise it again once traffic has moved.
+
+Failures are cached too. A lookup for a name that doesn't exist returns NXDOMAIN, and resolvers cache that negative answer for a time set in the zone's SOA record, so a record deleted by mistake stays "missing" for some users even after it's restored. In the other direction, many resolvers support serve-stale: if the authoritative servers can't be reached when a cached record expires, they keep answering with the expired record for a while rather than failing, which softens a provider outage.
 
 ### Record types
 
@@ -90,8 +92,8 @@ graph TB
   U2[User in Asia] --> R2[Resolver]
   R1 --> AUTH[Authoritative DNS with geo + health checks]
   R2 --> AUTH
-  AUTH -->|eu.example.com| EU[Frankfurt load balancer]
-  AUTH -->|ap.example.com| AP[Singapore load balancer]
+  AUTH -->|Frankfurt IP| EU[Frankfurt load balancer]
+  AUTH -->|Singapore IP| AP[Singapore load balancer]
   HC[Health checker] -.-> EU
   HC -.-> AP
 ```

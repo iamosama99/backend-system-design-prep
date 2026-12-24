@@ -8,7 +8,7 @@
 | Upload | Resumable, chunked upload straight to a blob store (8–16 MB chunks, resume from the last acknowledged byte); the API only creates the session and the metadata |
 | Transcoding | An asynchronous job DAG: probe → split into segments → transcode every (segment, rendition) pair in parallel → assemble and package into HLS/DASH → thumbnails, captions, checks → publish. Low resolutions publish first |
 | Streaming | Adaptive bitrate: a manifest lists renditions; the player fetches 2–6 second segments and switches quality based on throughput and buffer. Everything is served from CDN and ISP-embedded caches, never the origin |
-| View counts | Playback events → Kafka → a stream job that validates, deduplicates and aggregates per video per minute → sharded counters, with the displayed count cached and slightly behind |
+| View counts | Playback events → Kafka → a stream job that validates, deduplicates and aggregates per video per minute → one batched increment per video per minute, with the displayed count cached and slightly behind |
 | Biggest traps | Transcoding inside the upload request; streaming from the origin instead of the CDN; view counts as one row updated by everyone |
 
 ## What's Being Tested
@@ -59,9 +59,9 @@ These numbers are why the design looks the way it does.
 - 500 hours/minute × 60 × 24 = 720,000 hours of video a day.
 - A 1080p upload is roughly 5–10 Mbps, about 2–4.5 GB per hour. Call it 3 GB per hour: 720,000 × 3 GB ≈ **2 PB of originals a day**.
 
-**Processed output.** A rendition ladder (240p up to 1080p, plus 1440p and 4K for videos uploaded at that resolution) adds up to roughly 10 Mbps across all renditions for a 1080p source. With two codec families (H.264 for compatibility and VP9 or AV1 for efficiency), that's about 20 Mbps ≈ 9 GB per hour: **about 6.5 PB of new renditions a day** before replication. Over a year, originals plus renditions are several exabytes.
+**Processed output.** For a 1080p source, the H.264 ladder (240p to 1080p) adds up to about 9 Mbps across all renditions, about 4 GB per hour. Every video gets it: 720,000 × 4 GB ≈ **3 PB a day**. A VP9 ladder adds about 5 Mbps (≈2 GB per hour). If it goes only to the share of videos that get meaningful views, say a third, that's about 0.5 PB more. AV1 goes to fewer still. So renditions are roughly **3.5 PB a day** before replication, against about 6.5 PB if every video got two full ladders. That gap is what choosing codecs by popularity (below) buys. Over a year, originals plus renditions are several exabytes.
 
-**Transcoding compute.** Encoding is very CPU-intensive: a single 1080p rendition might run at around real time on a few CPU cores with a quality-focused encoder; AV1 is many times slower. With 720,000 hours a day × about 10 renditions, that's millions of rendition-hours to encode daily, needing hundreds of thousands of cores, or dedicated encoding hardware (GPUs or custom video chips). Compute is the main cost of the write side, which is why codec choices are made per video by popularity (below).
+**Transcoding compute.** Encoding is very CPU-intensive: a single 1080p rendition might run at around real time on a few CPU cores with a quality-focused encoder; AV1 is many times slower. With 720,000 hours a day × 5 H.264 renditions, plus VP9 and AV1 ladders for the popular share, that's millions of rendition-hours to encode daily, needing hundreds of thousands of cores, or dedicated encoding hardware (GPUs or custom video chips). Compute is the main cost of the write side, which is why codec choices are made per video by popularity (below).
 
 **Playback bandwidth.**
 
@@ -104,23 +104,23 @@ No data center serves that. It's served from CDN edges and, for the largest plat
 - `segments/{video_id}/{codec}_{height}p/{n}.m4s`: immutable media segments, 2–6 seconds each, in fragmented MP4 (CMAF), shared by HLS and DASH.
 - `manifests/{video_id}/master.m3u8` and `.mpd`: the manifests.
 
-**View counts**: a sharded counter per video (5.18), plus per-minute aggregates in an analytics store for creator dashboards.
+**View counts**: a counter per video, written once a minute by the stream job, plus per-minute aggregates in an analytics store for creator dashboards. Batching is what removes the contention that sharded counters (5.18) would otherwise solve.
 
 ## High-Level Design
 
 ```mermaid
 graph LR
-  subgraph Write side
-    CR[Creator] -->|1. create upload| API[Upload API]
+  subgraph WS["Write side"]
+    CR[Creator] -->|Step 1: create upload| API[Upload API]
     API --> MDB[(Video metadata)]
-    CR -->|2. resumable chunks| BS[(Blob store:<br/>originals)]
-    BS -->|3. upload complete| WF[Workflow engine]
+    CR -->|Step 2: resumable chunks| BS[(Blob store:<br/>originals)]
+    BS -->|Step 3: upload complete| WF[Workflow engine]
     WF --> Q[[Task queues<br/>by type and priority]]
     Q --> TW[Transcode workers<br/>CPU / GPU / video chips]
     TW --> SEG[(Blob store:<br/>segments + manifests)]
     WF --> MDB
   end
-  subgraph Read side
+  subgraph RS["Read side"]
     V[Viewer] -->|watch page| WEB[Watch API] --> MC[(Metadata cache)]
     V -->|manifest + segments| EDGE[ISP / CDN edge caches]
     EDGE --> MID[Regional caches]
@@ -128,7 +128,7 @@ graph LR
     V -->|playback events| COL[Event collectors]
     COL --> K[[Kafka]]
     K --> VS[View counting<br/>stream job]
-    VS --> VC[(Sharded view counters)]
+    VS --> VC[(View counters)]
   end
 ```
 
@@ -172,7 +172,7 @@ The upload protocol follows the resumable pattern (10.7): the session URL identi
 ### Uploading
 
 - **Direct to storage.** The upload API authenticates, validates the declared size against the creator's limits, creates the `videos` row (`uploading`) and an upload session, and returns a session URL served by an upload front end that writes straight to the blob store (or presigned multipart URLs, 5.14). App servers never buffer video bytes.
-- **Chunked and resumable.** Chunks of 8–16 MB are written as multipart parts; the session records which parts are durable. A dropped connection resumes with a range query. Chunks can be uploaded in parallel on fast connections.
+- **Chunked and resumable.** Chunks of 8–16 MB are written as multipart parts; the session records which parts are durable. A dropped connection resumes with a range query. That session protocol is sequential. On fast connections, the client can instead upload parts in parallel through presigned multipart URLs (10.7), and resume by asking which parts the store already has.
 - **Integrity.** Each chunk carries a checksum, verified on receipt; the whole-file hash is checked at completion.
 - **Completion** is decided by the server, when every byte up to `total_bytes` is durable. The upload service assembles the multipart object, marks the video `uploaded` and emits an event that starts processing. Incomplete sessions expire after a few days and their parts are cleaned up by lifecycle rules.
 
@@ -211,7 +211,7 @@ graph LR
 
 **Reliability of the pipeline:**
 
-- **Idempotent tasks:** a task's output keys are determined by its inputs (`segments/{video}/{rendition}/chunk_{n}`), so a retried task overwrites identical output.
+- **Idempotent tasks:** a task's output keys are determined by its inputs (`work/{video}/{codec}_{height}/chunk_{n}`), so a retried task overwrites identical output.
 - **Leases and heartbeats:** a worker holds a lease on its task and heartbeats; if it dies, the lease expires and another worker retries that one task, not the whole video.
 - **Bounded retries and a dead-letter state:** a chunk that crashes the encoder three times fails the video with a useful error rather than looping forever.
 - **Priority queues:** separate queues by task type (CPU encode, GPU encode, captions) and priority (a channel with millions of subscribers, whose viewers are waiting, ahead of a backlog of re-encodes).
@@ -221,18 +221,23 @@ graph LR
 type Rendition = { codec: "h264" | "vp9" | "av1"; height: number; kbps: number; priority: number };
 
 export function planLadder(src: Probe, expectedPopularity: "low" | "normal" | "high"): Rendition[] {
-  const base: Rendition[] = [
+  // Illustrative bitrates. Every video gets the H.264 ladder; efficient codecs only where views repay them.
+  const h264: Rendition[] = [
     { codec: "h264", height: 360, kbps: 700, priority: 0 },     // watchable first
     { codec: "h264", height: 720, kbps: 2_500, priority: 0 },
     { codec: "h264", height: 240, kbps: 300, priority: 1 },
     { codec: "h264", height: 480, kbps: 1_200, priority: 1 },
     { codec: "h264", height: 1080, kbps: 4_500, priority: 1 },
-    { codec: "vp9", height: 1080, kbps: 3_000, priority: 2 },
-    { codec: "vp9", height: 2160, kbps: 14_000, priority: 2 },
   ];
-  const ladder = base.filter((r) => r.height <= src.height);    // never upscale
-  if (expectedPopularity === "high") ladder.push({ codec: "av1", height: Math.min(src.height, 2160), kbps: 9_000, priority: 3 });
-  return ladder;
+  const vp9: Rendition[] = [480, 720, 1080, 2160].map((height, i) =>
+    ({ codec: "vp9" as const, height, kbps: [750, 1_500, 2_500, 12_000][i], priority: 2 }));
+  const av1: Rendition[] = [480, 720, 1080, 2160].map((height, i) =>
+    ({ codec: "av1" as const, height, kbps: [500, 1_100, 1_800, 8_000][i], priority: 3 })); // a full ladder, so ABR can switch
+
+  let ladder = h264;
+  if (expectedPopularity !== "low") ladder = ladder.concat(vp9);  // "meaningful views"
+  if (expectedPopularity === "high") ladder = ladder.concat(av1);
+  return ladder.filter((r) => r.height <= src.height);           // never upscale
 }
 
 export async function startProcessing(videoId: string): Promise<void> {
@@ -265,9 +270,11 @@ export async function startProcessing(videoId: string): Promise<void> {
 h264_360/index.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
 h264_720/index.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=3300000,RESOLUTION=1920x1080,CODECS="vp09.00.40.08,opus"
-vp9_1080/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4700000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+h264_1080/index.m3u8
 ```
+
+The HLS master for Apple devices lists H.264 renditions (and HEVC, if it's produced) with AAC audio, the codecs Apple's HLS authoring specification describes. VP9 and AV1 renditions go in the DASH manifest (`.mpd`), which browsers and Android play through their own players. The CMAF segments are shared; only the manifests differ.
 
 Each rendition's playlist lists its segments (`seg_0001.m4s`, `seg_0002.m4s`, ...), each 2–6 seconds. The player:
 
@@ -299,7 +306,7 @@ What makes video so cacheable:
 
 **Private and unlisted videos** use unguessable IDs, and private ones use signed URLs or tokens checked at the edge, as with private photos in 11.5.
 
-### Storage and codec cost
+### Storage and codec cost (if asked)
 
 Storing and encoding every video in every format is wasteful when most videos are rarely watched:
 
@@ -326,7 +333,7 @@ The pipeline:
    - **deduplicates** by `event_id` (retried batches),
    - **validates**: a view counts only after a minimum watch time (say 30 seconds), limits views per viewer per video per time window, and drops traffic flagged by bot and fraud signals,
    - **aggregates** per video per minute.
-4. **Counters are updated in batches:** once a minute, add the minute's validated count to the video's counter, a single increment per video per minute instead of one per view. For the hottest videos, the counter is sharded (5.18).
+4. **Counters are updated in batches:** once a minute, add the minute's validated count to the video's counter, a single increment per video per minute instead of one per view. The stream job is partitioned by `video_id`, so each counter has exactly one writer applying one increment a minute. There's nothing left to contend over, so the counter doesn't need sharding. Sharded counters (5.18) are the fix when raw views are written directly; batching makes them unnecessary here.
 5. **The displayed count** is read from a cache, refreshed every minute or so. It lags by a minute or two, which nobody notices. A slower, more thorough fraud review can later subtract invalid views, which is why counts are sometimes visibly corrected.
 
 ```typescript
@@ -335,7 +342,6 @@ export async function onWindowClose(window: { start: number; end: number }, view
   const ops = [...views].map(([videoId, n]) =>
     counters.increment(`views:${videoId}`, n, {
       idempotencyKey: `${videoId}:${window.start}`,   // replays of this window don't double count
-      shards: hotVideos.has(videoId) ? 64 : 1,       // sharded only where contention exists
     }),
   );
   await Promise.all(ops);
@@ -355,7 +361,7 @@ Exactly-once matters here: if the stream job restarts and replays a window, the 
 | Viral video | Massive segment demand | Every cache tier holds it; request coalescing; proactive push for predicted hits |
 | Long tail cache misses | Slow starts for rarely watched videos | Regional tier keeps first segments; fast origin path |
 | CDN or ISP cache outage | Region loses capacity | Multi-CDN, failover to other tiers, players retry other hosts from the manifest |
-| Hot view counter | Lock contention | Aggregate per minute in the stream job; sharded counters for the hottest videos |
+| Hot view counter | Lock contention | Aggregate per minute in the stream job, one writer per video: one increment a minute, however viral |
 | View fraud | Inflated counts and payouts | Validation in the stream job, plus slower offline fraud review that can correct counts |
 
 The read side depends on caches and the player; the write side on queues and workers. A total processing outage delays new videos but doesn't affect anyone watching existing ones.
@@ -387,7 +393,7 @@ The read side depends on caches and the player; the write side on queues and wor
 
 - **Transcoding inside the upload request.** Encoding takes CPU-hours; no request can last that long, and a failure would lose all the work. Upload to storage, then run an asynchronous, chunk-parallel job DAG with retries and checkpoints.
 - **Streaming from the origin instead of the CDN.** Playback is about 100 Tbps on average; only edge and ISP caches can serve it. Make segments immutable and cacheable, and let the origin serve only the long tail through a regional shield.
-- **View counts as one row updated by everyone.** A viral video's viewers contend on one lock, and unvalidated counts invite fraud. Send events through a stream job that validates, deduplicates and aggregates, then increments sharded counters in batches.
+- **View counts as one row updated by everyone.** A viral video's viewers contend on one lock, and unvalidated counts invite fraud. Send events through a stream job that validates, deduplicates and aggregates, then applies one batched increment per video per minute.
 - **Non-resumable uploads,** so a dropped connection restarts a 20 GB upload.
 - **Waiting for every rendition before publishing.**
 - **Encoding every video in every codec,** spending compute on videos nobody watches.
@@ -400,23 +406,23 @@ The read side depends on caches and the player; the write side on queues and wor
 
 Answer: Because encoding is hours of CPU for long videos: a 2-hour upload encoded into a full ladder is thousands of tasks. No HTTP request should stay open that long, the creator's connection would have to stay up throughout, and any timeout or deploy would discard all the work. Instead, the upload ends when the bytes are durable in the blob store; an event starts an asynchronous job that probes, splits at keyframes and transcodes every chunk and rendition in parallel on a worker fleet, with leases, retries and checkpoints. Low renditions publish first.
 
-The trap: Transcoding inside the upload request, or as one monolithic task that restarts from zero on failure.
+The trap: "The upload endpoint runs ffmpeg and returns when the renditions are ready." That's an HTTP request open for hours, and one timeout or deploy throws away all the work.
 
 **Q (High): How does video get from storage to a viewer's screen?**
 
 Answer: The player fetches a master manifest listing renditions, then rendition playlists listing 2–6 second segments. It downloads segments ahead of the playhead and picks a rendition per segment based on measured throughput and buffer level, switching at keyframe-aligned boundaries. Segments are immutable, so they're cached with year-long lifetimes in ISP-embedded caches, CDN edges and regional shields. Popular videos are served almost entirely from the nearest cache, and the origin sees only long-tail misses.
 
-The trap: Streaming from the origin instead of the CDN, or serving one big file at a single bitrate.
+The trap: "The video servers stream the file from storage." At about 100 Tbps no origin can, and a single-bitrate file stalls on slow networks.
 
 **Q (High): How do you count views on a video getting 50,000 views a second?**
 
-Answer: Not with a row update per view. Players send playback events with unique IDs; collectors append them to Kafka. A stream job keyed by video deduplicates by event ID, validates views (minimum watch time, per-viewer limits, bot signals), and aggregates per video per minute. Once a minute it applies one idempotent increment per video, sharded for the hottest videos. The displayed count comes from a cache and lags by a minute or two. A slower fraud review can correct it later.
+Answer: Not with a row update per view. Players send playback events with unique IDs; collectors append them to Kafka. A stream job keyed by video deduplicates by event ID, validates views (minimum watch time, per-viewer limits, bot signals), and aggregates per video per minute. Once a minute it applies one idempotent increment per video. With a single writer per video, even a viral one, nothing contends, so no counter sharding is needed. The displayed count comes from a cache and lags by a minute or two. A slower fraud review can correct it later.
 
-The trap: View counts as one row updated by everyone, which serializes on a lock exactly when the video is most popular and counts every bot.
+The trap: "`UPDATE videos SET views = views + 1` on each play." Every viewer of a viral video serializes on one row lock, and every bot is counted.
 
 **Q (High): A creator uploads a 20 GB file over an unreliable connection. How do you make that work?**
 
-Answer: A resumable, chunked upload straight to the blob store. The API creates a session and returns its URL; the client sends 8–16 MB chunks with `Content-Range`, each checksummed and stored durably as a multipart part. After a drop, the client asks the session how many bytes it has and continues from there, losing at most one chunk. Chunks can go in parallel on fast links. The server declares completion when every byte is durable and verified, and incomplete sessions expire and are cleaned up.
+Answer: A resumable, chunked upload straight to the blob store. The API creates a session and returns its URL; the client sends 8–16 MB chunks with `Content-Range`, each checksummed and stored durably as a multipart part. After a drop, the client asks the session how many bytes it has and continues from there, losing at most one chunk. On fast links, presigned multipart parts can go in parallel instead. The server declares completion when every byte is durable and verified, and incomplete sessions expire and are cleaned up.
 
 The trap: A single-request upload through the app servers, where any drop restarts 20 GB from zero.
 

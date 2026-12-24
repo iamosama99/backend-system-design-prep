@@ -6,8 +6,7 @@
 |---|---|
 | Why go multi-region | Latency for users far from one region, surviving a region-wide outage, and data residency laws. Each reason leads to a different design |
 | Active-passive | One region serves; another holds an asynchronously replicated copy and takes over on failover. Simple, no write conflicts, but failover loses recent writes and is rarely exercised |
-| Active-active | Several regions serve traffic. Reads are easy; writes need either conflict resolution, a home region per record, or synchronous consensus that pays a cross-region round trip |
-| Home region | Each user or tenant is assigned to one region that owns their writes; the edge routes their requests there. Local latency for most users, no write conflicts, residency for free |
+| Active-active | Several regions serve traffic. Reads are easy; writes need a home region per user or tenant (one region owns their writes: no conflicts, residency for free), conflict resolution, or synchronous consensus that pays a cross-region round trip |
 | Cells | Independent full copies of the stack, each serving a slice of customers, so a bad deploy or overload hits one cell instead of everyone |
 | Biggest traps | Active-active writes with no conflict strategy; a "global" service that actually lives in one region; synchronous cross-region replication without counting the round trip on every write |
 
@@ -39,13 +38,14 @@ One region (primary) serves all traffic. A second region (secondary or standby) 
 
 ```mermaid
 graph LR
-  U[All users] --> R1
-  subgraph R1[Region A: primary]
+  U[All users]
+  subgraph R1["Region A: primary"]
     S1[Services] --> D1[(DB leader)]
   end
-  subgraph R2[Region B: standby]
+  subgraph R2["Region B: standby"]
     S2[Services, scaled down] -.-> D2[(DB replica)]
   end
+  U --> R1
   D1 -->|async replication, lag = RPO| D2
   U -.->|after failover| R2
 ```
@@ -77,7 +77,7 @@ Several regions serve live traffic at the same time, typically each serving near
 - **Application resolution:** keep both versions and let the app or user decide (shopping carts merged, documents flagged).
 - **Avoid conflicts entirely** for data that can't be merged: uniqueness (usernames, email addresses), inventory, balances, seat assignments. Two regions each checking "is this username free?" locally will both say yes. Such data needs a single writer (one region or a consensus-backed store), even if everything else is multi-leader.
 
-**Synchronous replication across regions** gives strong consistency and no data loss on failover, but every write pays the round trip to the other regions, and usually more than one: a write may need consensus messages plus a read of current state. With regions 70–150 ms apart, a write that took 5 ms in one region takes 100–300 ms, and a request with several sequential writes multiplies that. Spanner-style systems also tie availability to a quorum of regions. Use it where correctness justifies the latency (financial ledgers, global uniqueness, inventory), placing regions close together (several US regions rather than US and Asia) when you can, and keep everything else asynchronous.
+**Synchronous replication across regions** gives strong consistency and no data loss on failover, but every write waits for a round trip to a quorum of regions (the nearest majority, so where replicas are placed matters), and often more than one: a write may need consensus messages plus a read of current state. With regions 60–250 ms apart, a write that took 5 ms in one region takes from about 70 ms to half a second, and a request with several sequential writes multiplies that. Spanner-style systems also tie availability to a quorum of regions. Use it where correctness justifies the latency (financial ledgers, global uniqueness, inventory), placing regions close together (several US regions rather than US and Asia) when you can, and keep everything else asynchronous.
 
 ### A home region per user or tenant
 
@@ -113,6 +113,7 @@ async function routeToHomeRegion(req: Request, res: Response, next: () => void) 
   if (readOnly && replicaHasFreshEnough(req)) return next(); // serve from a local read replica when slight staleness is fine
 
   // Writes and fresh reads go to the owner region; one cross-region hop, but no conflicts.
+  // The hop is authenticated (mTLS or a signed internal token, 9.1), and the target never re-forwards.
   return proxy(req, res, `https://api.${home}.internal.example.com`);
 }
 ```
@@ -160,18 +161,19 @@ A **cell** is a complete, independent copy of the service stack (load balancers,
 
 ```mermaid
 graph TB
-  R[Cell router:<br/>tenant → cell lookup, cached] --> C1
-  R --> C2
-  R --> C3
-  subgraph C1[Cell 1: tenants A–F]
+  R["Cell router:<br/>tenant → cell lookup, cached"]
+  subgraph C1["Cell 1: tenants A–F"]
     s1[Services] --> d1[(Data)]
   end
-  subgraph C2[Cell 2: tenants G–M]
+  subgraph C2["Cell 2: tenants G–M"]
     s2[Services] --> d2[(Data)]
   end
-  subgraph C3[Cell 3: tenants N–Z]
+  subgraph C3["Cell 3: tenants N–Z"]
     s3[Services] --> d3[(Data)]
   end
+  R --> C1
+  R --> C2
+  R --> C3
 ```
 
 What cells give:
@@ -212,7 +214,7 @@ Further trade-offs:
 ## Numbers to Know
 
 - Light in fiber: about 200 km per millisecond, so about 1 ms of round trip per 100 km of path.
-- Round trips: between zones in a region, about 1–2 ms; US East to US West about 60–70 ms; US East to Western Europe about 70–90 ms; US to Asia-Pacific about 150–250 ms.
+- Round trips: between zones in a region, about 1–2 ms. Between regions, about 60–250 ms: US East to US West about 60–70 ms, US East to Western Europe about 70–90 ms, US to Asia-Pacific about 150–250 ms.
 - Synchronous cross-region write: at least one round trip, so tens to hundreds of milliseconds per write, multiplied by the number of sequential writes per request.
 - Asynchronous cross-region replication lag: typically under a second when healthy (managed global databases often quote around 1 second), but it can grow to minutes under load or during network trouble; that lag is the RPO.
 - Headroom for static stability: with N regions sharing load equally, each must be able to run at N/(N−1) of its normal load. Three regions: each at most about 66% utilized normally.
@@ -222,7 +224,7 @@ Further trade-offs:
 
 - **Active-active writes with no conflict strategy.** Two regions accept concurrent writes to the same record and replication silently resolves them, usually by last-writer-wins, losing data; uniqueness and inventory checks pass in both regions. Decide per data type: home-region ownership, merge semantics (CRDTs), or a single writer or consensus store for data that can't be merged.
 - **A "global" service that actually lives in one region.** Auth, config, flags, discovery, secrets or a cloud control plane running in one region makes that region a single point of failure for all of them. Map dependencies, run critical shared services per region, keep data planes serving from cached state when the control plane is gone, and test by cutting a region off.
-- **Synchronous cross-region replication without counting the round trip on every write.** 80–150 ms per commit, multiplied by sequential writes per request, breaks latency budgets and throughput. Use synchronous replication only for data that needs it, keep those regions close, and keep everything else asynchronous or home-region based.
+- **Synchronous cross-region replication without counting the round trip on every write.** 60–250 ms per round trip, often more than one per commit, multiplied by sequential writes per request, breaks latency budgets and throughput. Use synchronous replication only for data that needs it, keep those regions close, and keep everything else asynchronous or home-region based.
 - **A standby that has never taken full production load,** whose capacity, config or secrets have drifted.
 - **Failover tooling that depends on the failed region.**
 - **No headroom,** so surviving regions collapse under the failed region's traffic.
@@ -237,19 +239,19 @@ Further trade-offs:
 
 Answer: Start from RTO and RPO. If minutes of downtime and seconds of data loss are acceptable, use active-passive: asynchronous replication to a second region, a warm standby with tested capacity, failover through a global load balancer or DNS, fencing of the old primary, and regular drills. If the target is near-zero downtime, run active-active with each region carrying live traffic and enough headroom to absorb a lost region without launching new resources. Either way, remove single-region dependencies (auth, config, secrets, deploy tooling), and make sure failover itself doesn't depend on the failed region.
 
-The trap: a "global" service that actually lives in one region, which fails everything when that region goes.
+The trap: "deploy the services in two regions behind a global load balancer". That misses the "global" service that actually lives in one region (auth, config, secrets, the deploy pipeline), which fails everything when that region goes.
 
 **Q (High): How do you handle writes in an active-active multi-region system?**
 
 Answer: Pick per data type. The simplest is a home region per user or tenant: each record has one owning region that takes its writes, the edge routes requests there, and other regions serve reads from replicas, so there are no conflicts. Where records truly must be written in several regions, use multi-leader replication with an explicit merge rule (CRDTs, commutative counters, application-level merging). For data that can't be merged, such as uniqueness, balances and inventory, use a single writer or a consensus store across regions and accept the round-trip latency.
 
-The trap: active-active writes with no conflict strategy, relying on last-writer-wins that silently drops updates.
+The trap: "every region writes locally and the database replicates". That is active-active writes with no conflict strategy: the default last-writer-wins silently drops updates, and uniqueness checks pass in both regions.
 
 **Q (High): What does synchronous cross-region replication cost, and when is it worth it?**
 
 Answer: Every write waits for at least one cross-region round trip, tens to hundreds of milliseconds depending on distance, and often more than one for consensus. A request doing several sequential writes multiplies that, and throughput per key drops because each commit is slower. Availability also depends on a quorum of regions being reachable. It's worth it for data where losing an acknowledged write or a conflict is unacceptable, such as ledgers, global uniqueness or inventory, ideally with regions close together. Everything else should replicate asynchronously.
 
-The trap: synchronous cross-region replication everywhere, without counting the round trip on every write.
+The trap: "use synchronous replication everywhere so we never lose data", without counting the round trip on every write or the sequential writes per request.
 
 **Q (Medium): What is a home region, and how do requests get routed to it?**
 

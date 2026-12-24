@@ -53,15 +53,17 @@ Attempt this in 45 minutes before reading on: design an online judge with 3,000 
 
 **Normal load.**
 
-- 5M submissions/day ≈ 60/s on average, peaks around **200/s**. "Run" requests against sample tests are perhaps as frequent again, but cheaper.
+- 5M submissions/day ≈ 60/s on average, peaks around **200/s**. "Run" requests against sample or custom input are about as frequent again (another 200/s at peak), but run only a few cases: about 0.5 CPU-seconds each, including compilation.
 - A submission runs about 50–100 test cases. Typical total CPU time: about **1–2 seconds** (compiled languages faster, interpreted slower), plus compilation (up to a few seconds for C++, Java and Rust).
-- At 200/s × 2 CPU-seconds ≈ **400 cores busy** at normal peaks.
+- **The tail matters more than the average.** A judge stops at the first failing test, but a slow solution that *passes* (or fails only on the last case) can run close to the limit on every test: 100 tests × 2 s ≈ **200 CPU-seconds**, a hundred times the typical job. If 1% of submissions are like that, they add about 2 CPU-seconds to the average on their own. Plan with about **4 CPU-seconds per submission** and cap each submission's total CPU time (say 60–120 s across all tests) so one job can't hold a core for minutes.
+- At normal peaks: 200/s × 4 + 200/s × 0.5 ≈ **900 cores busy**.
 
 **Contest load.**
 
 - 50,000 participants × about 10 runs and submissions each over 90 minutes ≈ 500,000 jobs; 90/s on average.
 - Bursts: in the first minutes, everyone submits the easy problem; in the last minutes, everyone submits final attempts: 5–10× the average, about **1,000 jobs/s**.
-- 1,000/s × 2 CPU-seconds ≈ **2,000 cores** for the peak minutes, about 5× normal.
+- Contest jobs skew towards slow attempts (brute force that times out late), so use the same 4 CPU-seconds: 1,000/s × 4 ≈ **4,000 cores** for the peak minutes, plus normal traffic throttled to about half: roughly **4,500 cores**, 5× the normal peak.
+- With one dedicated core and a 256 MB limit plus about 100 MB of overhead per sandbox, 4,500 sandboxes need about 1.6 TB of RAM: about **70 hosts with 64 cores**. That's the number to pre-scale to before a contest.
 
 **Sandbox overhead.**
 
@@ -122,8 +124,9 @@ graph LR
   W --> SB[Sandboxes<br/>gVisor or Firecracker<br/>no network, limits]
   W --> TC[(Test data cache<br/>by version)]
   TC --> BLOB[(Blob store:<br/>test sets, code)]
-  W -->|verdict| DB
-  W -->|event| K[[Results topic]]
+  W -->|verdict| RAPI[Results API<br/>narrow, authenticated]
+  RAPI --> DB
+  RAPI -->|event| K[[Results topic]]
   K --> PUSH[Result push<br/>SSE / WebSocket]
   PUSH --> U
   K --> SCORE[Contest scorer]
@@ -135,7 +138,7 @@ graph LR
 
 - **API servers** handle pages, accounts and submissions, but never execute code. A submission is stored and enqueued, and the API returns immediately.
 - **Judge workers** run on a separate fleet in an isolated network segment with no access to databases or internal services except a narrow results API and the test data cache. Each submission runs in a fresh sandbox.
-- **Results** are written back through a narrow interface and published as events: to the user's browser and, for contest submissions, to the scorer, which updates durable scores and the leaderboard.
+- **Results** are written back through a narrow results API (the only internal endpoint workers can reach), which updates the database and publishes events: to the user's browser and, for contest submissions, to the scorer, which updates durable scores and the leaderboard.
 - **An autoscaler** grows the judge fleet ahead of scheduled contests.
 
 ## API Design
@@ -257,11 +260,14 @@ export async function judge(job: Job): Promise<Verdict> {
     const compiled = await compile(sb, job);                        // compile also has time and memory limits
     if (!compiled.ok) return { verdict: "CE", message: compiled.stderr.slice(0, 4096) };
     const tests = await testCache.get(job.problemId, job.testSetVersion);
-    let maxCpu = 0, maxMem = 0;
+    let maxCpu = 0, maxMem = 0, totalCpu = 0;
     for (const [i, t] of tests.entries()) {
       const r = await runTest(sb, compiled.binary, t, job.limits);
       if (r.verdict !== "PASS") return { verdict: r.verdict, failedCase: i, cpuMs: r.cpuMs };
       maxCpu = Math.max(maxCpu, r.cpuMs ?? 0); maxMem = Math.max(maxMem, r.memoryKb ?? 0);
+      totalCpu += r.cpuMs ?? 0;
+      if (totalCpu > job.limits.totalCpuMs) return { verdict: "TLE", failedCase: i, cpuMs: totalCpu };   // cap per submission
+      await sb.resetWorkDir();                                       // nothing written by one test survives to the next
       await job.reportProgress(i + 1, tests.length);
     }
     return { verdict: "AC", runtimeMs: maxCpu, memoryKb: maxMem };
@@ -313,6 +319,7 @@ Users compare runtimes, and Time Limit Exceeded verdicts must be consistent:
 - **Measure CPU time,** not wall-clock time: CPU time doesn't count time spent waiting because a neighbour was busy.
 - **Dedicated cores:** each sandbox gets a pinned core, and hosts aren't overcommitted. Noisy neighbours on the same core make timings vary.
 - **Uniform hardware** per judge pool, so a submission's verdict doesn't depend on which machine it landed on.
+- **Same sandbox type for the same problem:** gVisor adds overhead to system calls and I/O, so an I/O-heavy solution runs slower there than in a microVM. Time limits and runtime percentiles are calibrated per sandbox type, or every pool uses the same one.
 - **Margins and reruns:** a submission that exceeds the limit by a small margin is rerun before the verdict is final, to rule out noise.
 - **Percentiles** ("faster than 91%") compare against accepted submissions in the same language, computed in batch from recent results.
 

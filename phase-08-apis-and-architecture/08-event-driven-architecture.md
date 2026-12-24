@@ -7,8 +7,7 @@
 | Event vs command | An event states a fact that already happened (`OrderPlaced`), for anyone to react to. A command asks one specific receiver to do something (`ChargeCard`), and can be refused |
 | Choreography vs orchestration | Services react to each other's events with no coordinator, or one orchestrator sends commands and tracks the process. Choreography for short flows; orchestration for long or branching ones |
 | Event sourcing | Store the sequence of events as the source of truth; current state is computed by replaying them. Full history and audit, at a large cost in complexity |
-| CQRS | Separate models for writes (commands) and reads (queries); read models are built from events and shaped for each query |
-| Read models | Eventually consistent: they lag behind writes, so the product must handle a user not yet seeing their own change |
+| CQRS and read models | Separate models for writes (commands) and reads (queries). Read models are built from events, shaped per query, and eventually consistent, so the product must handle a user not yet seeing their own change |
 | Biggest traps | Event sourcing for simple CRUD; no plan for changing event schemas; users seeing stale read models with no handling in the product |
 
 ## What Is This?
@@ -126,9 +125,10 @@ async function withdraw(accountId: string, amount: number) {
   const state = events.reduce((s, e) => apply(s, e.data), snap?.state ?? ({} as Account));
   const version = events.at(-1)?.version ?? snap?.version ?? 0;
 
+  if (version === 0) throw new AccountNotFound(accountId);
   if (state.balance < amount) throw new InsufficientFunds(accountId);
 
-  // Fails if anyone appended after `version`: reload and retry rather than overwrite.
+  // Throws if anyone appended after `version`; the caller reloads and retries rather than overwrite.
   await eventStore.append(accountId, [{ type: "MoneyWithdrawn", amount }], { expectedVersion: version });
 
   if ((version + 1) % 100 === 0) {
@@ -144,6 +144,8 @@ async function withdraw(accountId: string, amount: number) {
 - rebuild any read model from scratch by replaying all events into it, for example after fixing a bug in how it was computed;
 - build an entirely new view later ("average time from order to shipment, for the last three years") that nobody thought of when the events were written;
 - answer temporal questions: what was the state at any past moment.
+
+Projectors that build views across many aggregates don't read stream by stream. They read the store's global order, a position that increases across every stream, and save the last position they've applied as a checkpoint. A rebuild is then "start from position 0".
 
 **What it costs:**
 
@@ -179,24 +181,33 @@ graph LR
 Projectors must be **idempotent and ordered per entity**: store the last applied event position or version with the read model, in the same transaction as the update, and ignore anything at or below it.
 
 ```typescript
-async function project(e: { orderId: string; version: number; type: string; data: any }) {
-  await db.transaction(async (tx) => {
-    // Applying an event at or below the stored version is a duplicate or a replay: skip it.
-    const { rowCount } = await tx.query(
-      `UPDATE order_summaries SET status = $2, total = $3, version = $4
-       WHERE order_id = $1 AND version < $4`,
-      [e.orderId, statusFor(e), e.data.total, e.version],
+type OrderEvent =
+  | { type: "OrderPlaced"; orderId: string; version: number; total: number }
+  | { type: "OrderShipped"; orderId: string; version: number }
+  | { type: "OrderCancelled"; orderId: string; version: number };
+
+async function project(e: OrderEvent) {
+  if (e.type === "OrderPlaced") {
+    // A replay of the first event finds the row already there and does nothing.
+    await db.query(
+      `INSERT INTO order_summaries (order_id, status, total, version) VALUES ($1, 'placed', $2, $3)
+       ON CONFLICT (order_id) DO NOTHING`,
+      [e.orderId, e.total, e.version],
     );
-    if (rowCount === 0 && e.type === "OrderPlaced") {
-      await tx.query(
-        `INSERT INTO order_summaries (order_id, status, total, version) VALUES ($1, 'placed', $2, $3)
-         ON CONFLICT (order_id) DO NOTHING`,
-        [e.orderId, e.data.total, e.version],
-      );
-    }
-  });
+    return;
+  }
+  // Later events change only the fields they carry. An event at or below the stored version
+  // is a duplicate or a replay, and the WHERE clause skips it.
+  const status = e.type === "OrderShipped" ? "shipped" : "cancelled";
+  await db.query(
+    `UPDATE order_summaries SET status = $2, version = $3
+     WHERE order_id = $1 AND version < $3`,
+    [e.orderId, status, e.version],
+  );
 }
 ```
+
+The version check catches duplicates, not gaps: if version 3 arrives before version 2, version 2 is then skipped for good. That's why events for one entity must share a partition key so they arrive in order, or the projector must hold back an event until the one before it has been applied.
 
 CQRS doesn't require event sourcing: a regular database with change data capture (8.9) can feed the read models just as well. And many systems don't need CQRS at all: if one database with a few indexes serves the reads, separate models only add moving parts.
 
@@ -298,12 +309,11 @@ Answer: Separating the model that handles writes (commands with validation and i
 The trap: assuming CQRS and event sourcing always come together, or adopting CQRS where one database with indexes would do.
 
 
-**Q (Low): How do you make a projector safe to rerun?**
+**Q (Low): A projector skips any event whose version is at or below the one stored. Events for an order sometimes arrive out of order. What goes wrong?**
 
-Answer: Make it idempotent and order-aware per entity. Store the last applied event version (or log position) with each read-model row, and apply an event only if its version is higher, in the same transaction as the update. Duplicates and replays are then skipped. Make projection logic deterministic (no current time or random values; take time from the event). To rebuild, project into a new table from the beginning of the history while the old one keeps serving, then switch reads over.
+Answer: The version check handles duplicates and replays, not gaps. If version 3 (`OrderShipped`) is applied before version 2 (`ItemAdded`), the stored version becomes 3 and version 2 is skipped forever, so the read model silently misses a change. Fixes: publish with the aggregate ID as the partition key so one entity's events stay in order; or apply an event only if its version is exactly stored + 1, holding back or re-fetching when there's a gap; or use events that carry the full state, where keeping the newest really is correct.
 
-The trap: projectors that increment counters without a version check, double-counting on redelivery.
-
+The trap: "the version check takes care of ordering", when it only removes duplicates and turns reordering into lost updates.
 
 **Q (Low): How do you delete a user's personal data from an immutable event store?**
 

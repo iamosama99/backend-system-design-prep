@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Core problem | "Find good coffee shops within 1 km of me": a two-dimensional nearby search over hundreds of millions of places, ranked by distance, rating and relevance |
-| Index choice | Places rarely move, so a read-optimized index built ahead of time: geohash or S2 cells (simple, storable in any database) or an in-memory quadtree (adapts to density). The index for 200M places is a few GB and fits in memory |
+| Index choice | Places rarely move, so a read-optimized index built ahead of time: geohash or S2 cells (simple, storable in any database) or an in-memory quadtree (adapts to density). The index for 200M places is about 5 GB of raw entries, 10–20 GB as in-memory structures, and fits on one server |
 | Radius search | Pick a cell size at least as big as the radius, search the user's cell **and its 8 neighbors**, then filter by exact distance. Never only the user's cell |
 | Caching | Read-heavy and slow-changing: cache place details for hours, and search results keyed by a **rounded** location (a cell), category and filters, never raw coordinates |
 | Ratings | Store `review_count` and `rating_sum` on the business and update them when a review is written; read the average in O(1). Rank with a Bayesian average so one 5-star review doesn't beat a thousand 4.6s |
@@ -66,11 +66,11 @@ The read-to-write ratio is in the thousands.
 | Data | Calculation | Size |
 |---|---|---|
 | Business records | 200M × ≈1 KB | ≈200 GB |
-| Geo index entries | 200M × (8-byte cell ID + 8-byte business ID + 8 bytes coordinates) | ≈5 GB |
+| Geo index entries | 200M × (8-byte cell ID + 8-byte business ID + 8 bytes coordinates) | ≈5 GB raw; 10–20 GB with in-memory structure overhead |
 | Reviews | 2B reviews × ≈1 KB | ≈2 TB |
 | Photos | billions of images | blob store and CDN |
 
-The key number is the geo index: **about 5 GB**. That fits in the memory of a single server, so the spatial search itself doesn't need sharding. It can be fully replicated on every search server, and throughput scales by adding replicas.
+The key number is the geo index: **about 5 GB of raw entries**, perhaps 10–20 GB once held in hash maps and sorted arrays with per-object overhead. That still fits in the memory of a single server, so the spatial search itself doesn't need sharding. It can be fully replicated on every search server, and throughput scales by adding replicas.
 
 ## Storage Schema
 
@@ -92,7 +92,7 @@ CREATE INDEX businesses_geohash ON businesses (geohash);     -- prefix range sca
 CREATE INDEX businesses_geo ON businesses USING GIST (location);
 ```
 
-**Reviews** (relational, sharded by `business_id` so a business's reviews are together):
+**Reviews** (relational, in the same database as businesses and sharded by `business_id`, so a business's reviews live on the same shard as its row and a review write can update the aggregates in one local transaction):
 
 | Column | Notes |
 |---|---|
@@ -101,7 +101,7 @@ CREATE INDEX businesses_geo ON businesses USING GIST (location);
 | `rating` | 1–5 |
 | `text`, `photos`, `created_at`, `updated_at`, `status` | status covers moderation (visible, filtered, removed) |
 
-A second table, `user_reviews(user_id, created_at, review_id)`, serves a user's profile.
+A second table, `user_reviews(user_id, created_at, review_id)`, sharded by user, serves a user's profile. It lives on other shards, so it's filled asynchronously from review events.
 
 **Search index** (derived): an in-memory geo index on each search server, or a search engine such as Elasticsearch or OpenSearch with a geo-point field (BKD trees) plus text and filter fields. Built from the businesses table and kept current through change data capture (8.9).
 
@@ -118,9 +118,8 @@ graph LR
   SS --> RC[(Search result cache)]
   SS --> BC[(Business cache)]
   BS --> BC
-  BC -. miss .-> DB[(Businesses DB<br/>primary + replicas)]
-  RS --> RDB[(Reviews DB)]
-  RS -->|same transaction:<br/>update count and sum| DB
+  BC -. miss .-> DB[(Businesses + reviews DB<br/>sharded by business_id,<br/>primary + replicas)]
+  RS -->|one local transaction:<br/>insert review,<br/>update count and sum| DB
   DB -->|CDC| K[[Change stream]]
   K --> IDX[Index updater]
   IDX --> SS
@@ -129,7 +128,7 @@ graph LR
 ```
 
 - **Search path:** the search service picks cells for the location and radius, looks up candidate businesses in its in-memory index, filters by exact distance and attributes, ranks them, and hydrates the top results from the business cache.
-- **Write path:** business changes go to the primary database; a change stream updates every search server's index within seconds to minutes. Review writes insert the review and update the business's aggregates.
+- **Write path:** business changes go to the primary database; a change stream updates every search server's index within seconds to minutes. Review writes insert the review and update the business's aggregates in one transaction on the business's shard.
 - Photos are served from a CDN (5.7).
 
 ## API Design
@@ -196,7 +195,7 @@ The options from 6.9:
 **A reasonable answer:**
 
 - **At moderate scale,** PostGIS with a GiST index and read replicas, or a search engine with geo-point fields, is perfectly good and the least custom code.
-- **At this scale (20,000 searches a second, 200M places),** a dedicated search service holding a geohash- or S2-based index (or a quadtree) **in memory on every server**. The index is about 5 GB, so each server holds all of it. It's built at startup from a snapshot and kept current from the change stream. No network hop for the spatial part of a query.
+- **At this scale (20,000 searches a second, 200M places),** a dedicated search service holding a geohash- or S2-based index (or a quadtree) **in memory on every server**. The index is 10–20 GB in memory, so each server holds all of it. It's built at startup from a snapshot and kept current from the change stream. No network hop for the spatial part of a query.
 
 Geohash is the easiest to explain on a whiteboard, so the rest of this page uses it. The same ideas apply to S2 cells.
 
@@ -216,7 +215,7 @@ The trap: compute the user's geohash at some precision and return businesses in 
 
 The algorithm:
 
-1. **Choose a precision whose cell is at least as large as the radius.** For a 1 km radius, length 6 cells (about 1.2 km × 0.6 km) are too narrow in one direction; length 5 (about 4.9 km) is safe. Pick the finest precision where a cell's smaller side is at least the radius.
+1. **Choose a precision whose cell is at least as large as the radius.** For a 1 km radius, length 6 cells (about 1.2 km × 0.6 km) are too narrow in one direction; length 5 (about 4.9 km) is safe. Pick the finest precision where a cell's smaller side is at least the radius **at the user's latitude**: cells narrow east to west by cos(latitude), so a length-5 cell is about 4.9 km wide at the equator, 3.5 km at 45° and 2.4 km at 60°. Using equator widths in Oslo lets a 4 km circle spill out of the 3 × 3 block.
 2. **Take the user's cell and its 8 neighbors.** A circle of radius *r* centered anywhere in a cell whose sides are at least *r* fits inside that 3 × 3 block of cells.
 3. **Fetch candidates from all 9 cells.** Each is a prefix lookup in the index.
 4. **Filter by exact distance** (haversine), because the 3 × 3 block is much larger than the circle. Drop anything farther than the radius.
@@ -224,19 +223,22 @@ The algorithm:
 
 ```mermaid
 graph TB
-  subgraph 3 x 3 block of geohash cells
-    NW[9q8yy] --- N[9q8yz] --- NE[9q9pb]
-    W[9q8yv] --- C["9q8yy... user's cell"] --- E[9q9p8]
-    SW[9q8yt] --- S[9q8yu] --- SE[9q9nx]
+  subgraph grid["3 x 3 block of length-5 geohash cells"]
+    NW[9q8zj] --- N[9q8zn] --- NE[9q8zp]
+    W[9q8yv] --- C["9q8yy (user's cell)"] --- E[9q8yz]
+    SW[9q8yt] --- S[9q8yw] --- SE[9q8yx]
   end
   C -. "radius crosses into neighbors" .-> E
 ```
 
-Neighbors must be **computed**, not guessed from prefixes. Cells that touch can have completely different prefixes: at the prime meridian and the equator, and at every boundary between larger parent cells, two adjacent cells may share no prefix at all. A geohash library's neighbor function computes them from the cell's bounds.
+Here all nine happen to share the prefix `9q8`, but the last characters don't follow any visible pattern (the cell north of `9q8yy` is `9q8zn`). Neighbors must be **computed**, not guessed from prefixes. Cells that touch can have completely different prefixes: at the prime meridian and the equator, and at every boundary between larger parent cells, two adjacent cells may share no prefix at all. A geohash library's neighbor function computes them from the cell's bounds.
 
 ```typescript
 const BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz";
-const CELL_MIN_SIDE_M = [0, 5_000_000, 625_000, 156_000, 19_500, 4_890, 610, 153, 19]; // index = length
+// Cell width and height in meters at the equator, indexed by geohash length.
+// Height is the same everywhere; width shrinks with cos(latitude).
+const CELL_W_M = [0, 5_009_000, 1_252_000, 156_500, 39_100, 4_890, 1_220, 153, 38];
+const CELL_H_M = [0, 4_992_000, 624_000, 156_000, 19_500, 4_890, 610, 153, 19];
 
 export function encode(lat: number, lng: number, length: number): string {
   let latLo = -90, latHi = 90, lngLo = -180, lngHi = 180, bits = 0, ch = 0, even = true, out = "";
@@ -249,13 +251,16 @@ export function encode(lat: number, lng: number, length: number): string {
   return out;
 }
 
-export function precisionFor(radiusM: number): number {
-  for (let len = 8; len >= 1; len--) if (CELL_MIN_SIDE_M[len] >= radiusM) return len; // finest cell >= radius
+export function precisionFor(radiusM: number, lat: number): number {
+  const shrink = Math.cos((lat * Math.PI) / 180);
+  for (let len = 8; len >= 1; len--) {
+    if (Math.min(CELL_W_M[len] * shrink, CELL_H_M[len]) >= radiusM) return len; // finest cell whose smaller side >= radius
+  }
   return 1;
 }
 
 export function nearby(index: GeoIndex, lat: number, lng: number, radiusM: number, filter: (b: Biz) => boolean): Hit[] {
-  const len = precisionFor(radiusM);
+  const len = precisionFor(radiusM, lat);
   const center = encode(lat, lng, len);
   const cells = [center, ...neighbors(center)];          // 9 cells, computed from cell bounds
   const hits: Hit[] = [];
@@ -287,6 +292,8 @@ Results are ranked by a score combining:
 - **Filters** like "open now" are applied before ranking, using the business's hours in its own time zone.
 
 The search service ranks candidates in memory, then hydrates the top 20 from the business cache.
+
+**Keywords and categories.** The geo index alone can't answer `q=coffee`. Each search server also keeps, per cell, an inverted index from tokens (name words, categories, frequent review keywords) to business IDs. A query takes the posting lists for its terms in the 9 cells, intersects them, and only then filters by distance and ranks. That's enough for "coffee" or "thai". If the product needs full-text relevance (stemming, synonyms, typo tolerance), the same design runs on OpenSearch or Elasticsearch instead: a `geo_point` filter plus text scoring, with indexes split by region. That's a common production choice, and it trades the custom in-memory service for an operated cluster.
 
 **Pagination:** the result list for a query is ranked once; the cursor encodes the query and an offset into that ranked list, cached for a few minutes, so page 2 doesn't re-rank and reorder.
 
@@ -325,7 +332,7 @@ export async function createReview(userId: string, businessId: string, rating: n
       `UPDATE businesses SET review_count = review_count + 1, rating_sum = rating_sum + $2
         WHERE business_id = $1`, [businessId, rating]);
   });
-  await events.publish("business.updated", { businessId }); // refresh cache and search index
+  // No separate publish: CDC on the businesses row refreshes the cache and the search index.
 }
 
 export async function editReview(reviewId: string, newRating: number): Promise<void> {
@@ -374,7 +381,7 @@ When a business is created, moves, changes hours or closes, the change is commit
 
 ## Distinctive Component
 
-**The read-optimized spatial index with neighbor-aware radius search.** Because places rarely move, the whole geo index (about 5 GB for 200 million businesses) is built ahead of time and held in memory on every search server. A query picks a cell size at least as large as the radius, scans the user's cell and its eight computed neighbors, filters by exact distance and ranks. That turns a two-dimensional search into nine one-dimensional lookups with no misses at cell edges. Combined with aggregates maintained on write and caches keyed by rounded location, almost every request is served from memory.
+**The read-optimized spatial index with neighbor-aware radius search.** Because places rarely move, the whole geo index (about 5 GB of raw entries, 10–20 GB in memory, for 200 million businesses) is built ahead of time and held in memory on every search server. A query picks a cell size at least as large as the radius at the user's latitude, scans the user's cell and its eight computed neighbors, filters by exact distance and ranks. That turns a two-dimensional search into nine one-dimensional lookups with no misses at cell edges. Combined with aggregates maintained on write and caches keyed by rounded location, almost every request is served from memory.
 
 ## With More Time
 
@@ -400,6 +407,7 @@ When a business is created, moves, changes hours or closes, the change is commit
 - **Searching a single geohash cell.** Users near a cell edge miss places just across it. Choose a cell at least as large as the radius, search it and its 8 computed neighbors, and filter by exact distance.
 - **Recomputing average ratings on every read.** Hundreds of thousands of aggregate queries a second for numbers that change a few times a day. Maintain `review_count` and `rating_sum` on write with atomic increments, and reconcile periodically.
 - **Assuming adjacent cells share a geohash prefix.**
+- **Choosing precision from equator cell widths,** so at high latitudes the circle spills outside the 3 × 3 block.
 - **Caching search results by raw coordinates,** giving a near-zero hit rate.
 - **Ranking by raw average rating,** letting one 5-star review beat thousands of good ones.
 - **Updating the average by read-modify-write,** losing concurrent reviews.
@@ -410,25 +418,25 @@ When a business is created, moves, changes hours or closes, the change is commit
 
 Answer: Each index can narrow only one dimension, and each dimension alone matches a huge set: a 2 km latitude range is a band around the entire Earth, and a 2 km longitude range runs from pole to pole. The database scans one band and filters by the other, or intersects two huge bitmaps, so the work grows with the size of the bands, not with the handful of nearby results. A composite index sorted by latitude can't use the longitude condition within the range either. A spatial index (geohash or S2 cells, a quadtree, or an R-tree) keeps nearby points near each other in the index, so a query touches only the area around the user.
 
-The trap: Range queries on separate latitude and longitude indexes.
+The trap: "Index `lat` and `lng` and let the query planner combine them": range queries on separate latitude and longitude indexes, which touch every business in two planet-sized bands.
 
 **Q (High): A user stands right at the edge of a geohash cell. Do you miss nearby places?**
 
-Answer: You do if you search only their cell, because the closest places may be just across the boundary. Pick a cell size at least as large as the radius, search the user's cell plus its 8 neighbors, which always contain the whole circle, then filter by exact haversine distance and rank. Neighbors are computed from cell bounds, because adjacent cells don't always share a prefix.
+Answer: You do if you search only their cell, because the closest places may be just across the boundary. Pick a cell size at least as large as the radius (measured at the user's latitude, since cells narrow toward the poles), search the user's cell plus its 8 neighbors, which always contain the whole circle, then filter by exact haversine distance and rank. Neighbors are computed from cell bounds, because adjacent cells don't always share a prefix.
 
-The trap: Searching a single geohash cell, or finding neighbors by matching prefixes.
+The trap: "Encode the user's location to a geohash and `WHERE geohash LIKE '9q8yy%'`": searching a single geohash cell misses the café across the edge; finding neighbors by matching prefixes misses cells that share none.
 
 **Q (High): Which geospatial index would you use, and why?**
 
-Answer: Places rarely move, so I want a read-optimized index built ahead of time. At this scale, 200 million businesses at about 24 bytes per index entry is about 5 GB, so I'd keep a geohash- or S2-based index in memory on every search server, built from a snapshot and updated from a change stream. Each query is a handful of in-memory lookups, and throughput scales with replicas. A quadtree is a good alternative because it adapts to density. At smaller scale, PostGIS with a GiST index and replicas is simpler.
+Answer: Places rarely move, so I want a read-optimized index built ahead of time. At this scale, 200 million businesses at about 24 bytes per index entry is about 5 GB raw, 10–20 GB in memory, so I'd keep a geohash- or S2-based index in memory on every search server, built from a snapshot and updated from a change stream. Each query is a handful of in-memory lookups, and throughput scales with replicas. A quadtree is a good alternative because it adapts to density. At smaller scale, PostGIS with a GiST index and replicas is simpler.
 
-The trap: Choosing an index designed for constantly moving points, or sharding a 5 GB index that fits in memory.
+The trap: "Shard the geo index across 50 nodes by geohash prefix": sharding an index that fits in one server's memory, or choosing a structure designed for constantly moving points.
 
 **Q (High): How do you show average ratings on every search result?**
 
 Answer: Store `review_count` and `rating_sum` on the business row and update them in the same transaction that inserts, edits or deletes a review, using atomic increments. The average is `rating_sum / review_count`, read with the business from cache in O(1). A nightly job recomputes them from the reviews table to correct drift. Ranking uses a Bayesian average so businesses with very few reviews don't outrank well-established ones.
 
-The trap: Recomputing average ratings on every read with `AVG()` over the reviews table.
+The trap: "`SELECT AVG(rating)` with an index on `business_id` is fast enough": recomputing average ratings on every read, 400,000 aggregate queries a second for numbers that change a few times a day.
 
 **Q (High): How would you cache search results?**
 
@@ -462,7 +470,7 @@ The trap: Rebuilding the whole index on every change, or writing synchronously t
 
 **Q (Low): Would you shard the geo index?**
 
-Answer: Not for size or throughput at this scale: about 5 GB fits in memory on one server, so full replicas are simpler, and throughput scales by adding them. Sharding would make sense for much larger datasets or very large indexes per region, and then by geography (S2 cell ranges), with dense areas split further so one city isn't one hot shard. Searches near shard boundaries would query two shards.
+Answer: Not for size or throughput at this scale: 10–20 GB fits in memory on one server, so full replicas are simpler, and throughput scales by adding them. Sharding would make sense for much larger datasets or very large indexes per region, and then by geography (S2 cell ranges), with dense areas split further so one city isn't one hot shard. Searches near shard boundaries would query two shards.
 
 The trap: Sharding by habit, adding scatter-gather and boundary cases to an index that fits on one machine.
 

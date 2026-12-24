@@ -83,7 +83,7 @@ Updates and deletes are just new writes. An update writes the new value; a delet
 2. Check SSTables from newest to oldest; the first one containing the key has the current value (or a tombstone).
 3. For each SSTable, first ask its **Bloom filter**, a compact probabilistic structure that answers "definitely not here" or "maybe here" (7.8). With about 10 bits per key, false positives are around 1%, so most SSTables that don't hold the key are skipped without a disk read.
 
-Range scans must merge results from the memtable and every SSTable whose key range overlaps, which Bloom filters don't help with.
+Range scans must merge results from the memtable and every SSTable whose key range overlaps. A whole-key Bloom filter can't help with that; RocksDB's prefix Bloom filters can, for scans bounded to one key prefix (all keys of one user, say).
 
 ```mermaid
 graph TD
@@ -157,7 +157,7 @@ declare function writeSortedImmutableFile(m: Map<string, Value>): SSTable;
 | | B-tree | LSM tree |
 |---|---|---|
 | Write cost | Random page writes; a small change rewrites a whole page | Sequential appends and flushes; cheap per write, but compaction rewrites data many times |
-| Write amplification | Moderate (page writes + WAL + full-page images) | Low for size-tiered, 10–30× for leveled |
+| Write amplification | Depends on batching: a whole page written per checkpoint, plus WAL and full-page images. Small random updates over a large table can cost tens of × or more | Low for size-tiered, 10–30× for leveled |
 | Read cost | One tree descent, predictable | Memtable + possibly several SSTables; Bloom filters help point reads, not range scans |
 | Space | Partly empty pages after splits | Old versions and tombstones until compaction; size-tiered may need 2× headroom |
 | Latency profile | Steady | Good on average, with spikes when compaction falls behind |
@@ -182,11 +182,11 @@ The cost is writes: inserting one row touches every column file, and updating on
 
 ```mermaid
 graph LR
-  subgraph Row store: pages hold whole rows
+  subgraph ROW["Row store: pages hold whole rows"]
     P1["id=1, cust=7, total=30, status=paid, ..."]
     P2["id=2, cust=9, total=12, status=new, ..."]
   end
-  subgraph Column store: files hold one column
+  subgraph COL["Column store: files hold one column"]
     C1["id: 1, 2, 3, ..."]
     C2["total: 30, 12, 55, ..."]
     C3["status: paid, new, paid, ... (dictionary encoded)"]
@@ -207,7 +207,7 @@ graph LR
 
 - Page sizes: 8 KB (Postgres), 16 KB (InnoDB).
 - Memtable: typically 64 MB to a few hundred MB; SSTables in leveled compaction often 64–256 MB each; each level about 10× the one above.
-- Write amplification: leveled LSM 10–30×; size-tiered lower; B-tree often several × because of page-sized writes and full-page images.
+- Write amplification: leveled LSM 10–30×; size-tiered lower; B-tree anywhere from a few × (many changes per page between checkpoints) to well above LSM (one small change per page on a table much larger than memory).
 - Bloom filter: about 10 bits per key for a 1% false positive rate.
 - `fsync` latency: tens of microseconds on enterprise NVMe with power-loss protection; milliseconds on many cloud and consumer disks. Group commit amortizes it across transactions.
 - Column store compression: commonly 5–10× over raw row data, more for low-cardinality columns.
@@ -221,7 +221,7 @@ graph LR
 - **Read-before-write on LSM stores** (check a value, then update it): the read is the expensive part, which removes the write advantage.
 - **Running OLTP on a column store**, or analytics on a row store; each is an order of magnitude off for the other workload (6.10).
 
-**Check yourself:** A Cassandra cluster's p99 read latency jumps every afternoon, though traffic is flat. What would you check first?
+**Check yourself:** A team models a work queue in Cassandra: insert a row per job, delete it when done. After a week, reads of the queue partition slow to seconds. Why, and what would you use instead?
 
 ## Interview Questions
 
@@ -245,9 +245,9 @@ The trap: ignoring compaction stalls and latency spikes, and scaling the cluster
 
 **Q (Medium): Compare B-trees and LSM trees in terms of read, write and space amplification.**
 
-Answer: B-trees have low read amplification (one root-to-leaf path, mostly cached), moderate write amplification (a small change rewrites a whole page, plus the WAL), and some space waste from partly empty pages. LSM trees have low write cost per operation but write amplification from compaction (10–30× with leveled compaction, less with size-tiered), higher read amplification (a key may be in several files; Bloom filters help point reads but not ranges), and space amplification from obsolete versions and tombstones waiting for compaction. Choosing between them is choosing which cost to pay.
+Answer: B-trees have low read amplification (one root-to-leaf path, mostly cached), write amplification that depends on how many changes hit a page before it's written back (a single 100-byte change to an 8 KB page is about 80×, plus the WAL), and some space waste from partly empty pages. LSM trees have low write cost per operation but write amplification from compaction (10–30× with leveled compaction, less with size-tiered), higher read amplification (a key may be in several files; Bloom filters help point reads but not ranges), and space amplification from obsolete versions and tombstones waiting for compaction. Choosing between them is choosing which cost to pay.
 
-The trap: comparing only raw write speed, without compaction and read costs.
+The trap: saying B-trees have low write amplification because they update in place. Writing whole pages for small random changes can cost more than LSM compaction.
 
 **Q (Medium): Why are column stores much faster for analytics, and why don't we use them for everything?**
 
@@ -259,7 +259,7 @@ The trap: assuming a fast analytics database can also serve the application's wr
 
 Answer: Each SSTable has a Bloom filter over its keys. Before reading an SSTable for a point lookup, the engine asks the filter, which answers "definitely not here" or "possibly here". With about 10 bits per key, false positives are around 1%, so nearly every SSTable that doesn't contain the key is skipped without disk I/O. That keeps point-read amplification low despite many files. It doesn't help range scans, which must check every SSTable whose key range overlaps.
 
-The trap: claiming Bloom filters make LSM range scans cheap; they only filter exact keys.
+The trap: claiming Bloom filters make LSM range scans cheap. A whole-key filter only answers exact-key lookups; at most, a prefix filter helps scans within one prefix.
 
 ## Self-Assessment
 

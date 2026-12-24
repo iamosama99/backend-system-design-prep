@@ -73,7 +73,7 @@ Attempt this in 45 minutes before reading on: design a service that shows the to
 - With w = 2^21 (about 2 million columns) and d = 5: ε ≈ 1.3 × 10^−6, so the error is about 2,600 views at peak, with 99.3% confidence per query. Memory: 2^21 × 5 × 4 bytes = **40 MB**.
 - The 100th most-viewed video in an hour has hundreds of thousands of views, so an error of 2,600 matters only for items within a few thousand views of the cut-off. Those are reordered near position 100, not wrongly put in the top 10.
 
-**Heap.** K = 100 entries, plus a candidate buffer of a few thousand: kilobytes.
+**Candidate heaps.** One heap is small: K′ = 1,000 candidates for a board of K = 100, at about 50 bytes each, is 50 KB. The multiplier is the board count. With 4,000 country × category boards and 60 minute buckets, a full heap per board per minute would be 4,000 × 60 × 1,000 = 240 million entries, about **12 GB per worker**, and re-ranking every board's 60-minute candidate union each minute would mean hundreds of millions of sketch lookups a minute. So per-minute heaps are kept only for the few hundred boards with real traffic (global, large countries, top categories). The long tail of small boards gets exact maps, which are cheap because their distinct items are few (see "Many boards" below).
 
 **Pre-aggregation.** If ingest workers sum counts per item for one second before forwarding, the stream of (item, count) pairs is much smaller than the event stream: popular items collapse from thousands of events a second to one message per worker. Expect a 5–20× reduction, so about 100,000 messages/s into the counting stage at peak.
 
@@ -85,7 +85,7 @@ Attempt this in 45 minutes before reading on: design a service that shows the to
 
 | Topic | Key | Contents | Notes |
 |---|---|---|---|
-| `events.raw` | user ID (or none) | full event: `event_id`, `item_id`, `item_type`, `user_id`, `country`, `event_time` | high volume; retained 3–7 days for replay |
+| `events.raw` | user ID | full event: `event_id`, `item_id`, `item_type`, `user_id`, `country`, `event_time` | high volume; retained 3–7 days for replay |
 | `counts.preagg` | `item_id` | `(item_id, country, category, minute, count)` | after per-second pre-aggregation; partitioned by item so each item has one owner |
 
 **Object storage (data lake):** `events/date=2026-12-22/hour=14/*.parquet`, written from `events.raw` by a sink connector. Partitioned by **event time**, the input to the batch path.
@@ -249,7 +249,7 @@ export function onCount(b: MinuteBucket, itemId: string, n: number): void {
 
 - If the 100th item in an hour has around 200,000 views and the error is about 2,600, the list is right except possibly for items within 1% of the cut-off.
 - Workers each see only their share of the items (1/50th, with 50 workers), so N per worker is smaller, and so is each worker's error at the same width.
-- Keep the heap larger than K (say 10K candidates for a board of K = 100). That gives the window logic below room to re-rank, and keeps sketch noise from pushing out items near the cut-off.
+- Keep the heap larger than K (say K′ = 1,000 candidates for a board of K = 100). That gives the window logic below room to re-rank, and keeps sketch noise from pushing out items near the cut-off.
 
 **Alternatives worth naming.** Space-Saving and Misra-Gries keep a fixed number of counters with keys. They find heavy hitters deterministically and give per-item error bounds, and they're a good fit when one node sees the whole stream. Count-Min wins here because it's linear: minute sketches add up to hour sketches, and they subtract out as minutes expire.
 
@@ -269,7 +269,7 @@ This is the design above: `counts.preagg` is keyed by `item_id`.
 2. takes the union of all candidate lists;
 3. estimates each candidate's **global** count from the merged sketch and picks the top K.
 
-The candidate step is still a heuristic: an item that's below K′ everywhere but large in total can be missed. With random partitioning, a globally popular item is popular on every partition in proportion, so with K′ = 10K this is rare, and the batch path catches what slips through. Shipping 40 MB sketches from every worker every few seconds also costs bandwidth, which is why option 1 is the default.
+The candidate step is still a heuristic: an item that's below K′ everywhere but large in total can be missed. With random partitioning, a globally popular item is popular on every partition in proportion, so with K′ = 10 × K this is rare, and the batch path catches what slips through. Shipping 40 MB sketches from every worker every few seconds also costs bandwidth, which is why option 1 is the default.
 
 ```mermaid
 graph TB
@@ -290,7 +290,7 @@ Option 1 routes every count for an item to one partition. The item everyone is w
 
 The fix is **pre-aggregation before the shuffle**:
 
-- Raw events go to `events.raw` keyed by user (or round-robin), which spreads evenly.
+- Raw events go to `events.raw` keyed by user, which spreads evenly. Keying by user (not round-robin) matters: a retried event and all of one user's views land on the same pre-aggregator, so its local dedup and per-user caps actually see them.
 - Each pre-aggregator keeps a small in-memory map of `(item, country, category, minute) → count` for about one second, then emits one message per entry to `counts.preagg`, keyed by item.
 - A viral video with 100,000 views a second across 100 pre-aggregators becomes 100 messages a second to its owner, each carrying a count of about 1,000.
 
@@ -308,14 +308,17 @@ export function onRawEvent(ev: RawEvent): void {
 }
 
 setInterval(async () => {
+  // Snapshot the counts and the input positions together, synchronously, before any await.
+  // Events consumed during the send go into the new `pending` map and are NOT covered by `offsets`.
   const batch = [...pending.entries()];
+  const offsets = consumer.currentPositions();    // positions just after the last event in `batch`
   pending.clear();
   await producer.send("counts.preagg", batch.map(([k, n]) => ({ key: k.split("|")[0], value: { k, n } })));
-  await consumer.commitOffsets();                 // commit only after the counts are sent
+  await consumer.commit(offsets);                 // commit exactly what this batch contains
 }, 1_000);
 ```
 
-Committing input offsets only after sending makes the pipeline at-least-once: a crash between send and commit can count a second's worth of events twice. For approximate trending boards that's acceptable. For exactly-once state, run this stage in a stream processor (Flink, Kafka Streams) that checkpoints state and offsets together, with transactional output (8.10).
+The offsets committed are the ones captured with the snapshot, not the consumer's position after the `await`. By then the consumer has read more events into the next batch, and committing that later position would lose them on a crash. Committing the snapshot's offsets only after sending makes the pipeline at-least-once: a crash between send and commit can count a second's worth of events twice. For approximate trending boards that's acceptable. For exactly-once state, run this stage in a stream processor (Flink, Kafka Streams) that checkpoints state and offsets together, with transactional output (8.10).
 
 ### Time windows and late events
 
@@ -339,7 +342,7 @@ emit("1h", top.items());
 ```
 
 - Subtraction is valid because the sketch is linear and built with plain increments. (Conservative-update variants of Count-Min improve accuracy but can't be subtracted.)
-- The heap can't be maintained incrementally for a sliding window, because counts go down as minutes expire, and a heap doesn't support decreases from outside well. So the hour's ranking is recomputed from a candidate set each time a minute closes: the union of each minute's top K′. That's tens of thousands of estimates, each a few hash lookups, about a millisecond.
+- The heap can't be maintained incrementally for a sliding window, because counts go down as minutes expire, and a heap doesn't support decreases from outside well. So the hour's ranking is recomputed from a candidate set each time a minute closes: the union of each minute's top K′. For one board that's tens of thousands of estimates, each a few hash lookups, about a millisecond; across the few hundred heap-tracked boards a worker owns, it's a fraction of a second per minute.
 - An item that never reaches any single minute's top K′ but is steady all hour can be missed. K′ much larger than K makes this unlikely. The candidate set can also include the previous hour's top K′, and the batch path catches the rest.
 - The **5-minute** window works the same way over 5 buckets. The **day** window is built from hourly sketches (24 of them) to keep memory bounded: about 60 minute sketches plus 24 hour sketches per worker.
 
@@ -362,7 +365,7 @@ Each counting worker sends its local top K′ per (window, board) to a merger, w
 
 The trending API then does a single key read, cached for 10 seconds at the CDN. A board is computed once per emit interval for the whole world, rather than once per request. Recomputing from raw counts on every query (scanning a table of counts with `GROUP BY ... ORDER BY count DESC LIMIT 100`) would rerun a huge aggregation tens of thousands of times a second for an answer that changes every few seconds.
 
-**Many boards.** With 200 countries × 20 categories × 3 windows, there are about 12,000 boards. Sketches don't need to be per board: one sketch per window can count composite keys like `DE|music|v_9f2`, because the sketch's error depends on the total count, not on how keys are named. Only the candidate heaps are per board, and they are small. The cost is that small boards (a country with little traffic) share the error of the global sketch. Give low-traffic boards exact maps instead: their distinct items are few.
+**Many boards.** With 200 countries × 20 categories × 3 windows, there are about 12,000 boards. Sketches don't need to be per board: one sketch per window can count composite keys like `DE|music|v_9f2`, because the sketch's error depends on the total count, not on how keys are named. Only the candidate heaps are per board. They're small one at a time, but 4,000 boards × 60 minutes of them is not (see Estimation), so heaps are kept only for high-traffic boards. Small boards (a country with little traffic) would also inherit the absolute error of the shared sketch. Give low-traffic boards exact maps instead: their distinct items are few.
 
 ### Trending, not just popular
 

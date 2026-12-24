@@ -5,10 +5,9 @@
 | | |
 |---|---|
 | Problem | One counter (likes, views, stock left) updated by thousands of writers per second; every update contends on one row or key |
-| Fix | Split the counter into N shards; each write updates a random shard; the total is the sum of shards |
+| Fix | Split the counter into N shards (each write updates a random shard; the total is the sum), batch increments in memory, or both; show approximate counts where exact isn't needed |
 | Reading | Sum on read for low read volume; cache the sum or roll it up periodically for high read volume |
 | Choosing N | Peak writes per second ÷ what one shard handles comfortably, with headroom; grow N for hot counters only |
-| Cheaper still | Batch increments in memory and flush periodically; show approximate counts where exact isn't needed |
 | Biggest trap | One row updated by millions of writers |
 
 ## What Is This?
@@ -34,7 +33,7 @@ graph LR
   W1[Writer] -->|+1| S3
   W2[Writer] -->|+1| S0
   W3[Writer] -->|+1| S7
-  subgraph Counter: likes for post 42
+  subgraph post42["Counter: likes for post 42"]
     S0[shard 0: 1,204]
     S1[shard 1: 1,187]
     S3[shard 3: 1,231]
@@ -96,10 +95,12 @@ N ≈ peak writes per second for this counter ÷ comfortable writes per second p
 
 Often cheaper than more shards: aggregate increments in memory and write them in bulk.
 
-- Each app server keeps a local map `counterId → pending delta` and flushes every second (or every 100 increments): one `UPDATE ... + 347` instead of 347 updates. Across 200 servers, a viral post sees at most 200 writes per second instead of 50,000.
+- Each app server keeps a local map `counterId → pending delta` and flushes every second: one `UPDATE ... + 347` instead of 347 updates. Across 200 servers, a viral post sees at most 200 writes per second instead of 50,000.
 - Or send increment events to a stream (Kafka, 5.12) and have a consumer aggregate per counter per window before writing.
 
 The cost: pending increments in a server's memory are lost if it crashes before flushing (unless they're first written to a durable log), and counts lag by the flush interval. For likes and views, both are usually acceptable. For stock levels or anything that must never be lost or exceeded, they aren't.
+
+Increments are also not idempotent: a flush or `+1` that times out and is retried may have been applied already, and a stream consumer that crashes after writing a batch but before committing its offsets will apply it again on restart. Display counts can tolerate a rare double count. Where they can't, give each flush or batch an ID and record it in the same transaction as the update (skip IDs already applied), or store the consumer's offsets in the same transaction as the counts. Built-in counters such as Cassandra counter columns and DynamoDB's atomic `ADD` have the same problem on retry.
 
 ### Approximate counts
 
@@ -143,6 +144,7 @@ In multi-leader or multi-region systems, each replica can accept increments inde
 - Reading every shard on every request at high read volume: sharding writes into 64 rows turns each read into 64 reads. Cache the sum briefly or keep a periodically rolled-up total for readers.
 - Sharding every counter by default, multiplying storage and read cost for the vast majority that are never hot.
 - Resetting shards during a rollup without accounting for increments that arrived after the read, which silently loses counts.
+- Retrying increments (or replaying a stream of them) without deduplication, which double-counts; counts that matter need a batch ID or offsets committed with the update.
 
 **Check yourself:** Your rollup job reads all shards, writes the sum to the total, then sets every shard to zero. What can go wrong between the read and the reset?
 

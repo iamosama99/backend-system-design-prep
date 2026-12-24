@@ -191,10 +191,10 @@ Eventually shards fill up, or one gets hot, and data must move. With a fixed num
 
 ```mermaid
 graph LR
-  A[1. Snapshot logical shard to new cluster] --> B[2. Stream changes from the log until caught up]
-  B --> C[3. Briefly pause writes for the shard, or verify it's fully caught up]
-  C --> D[4. Update shard map: route to new cluster]
-  D --> E[5. Verify, then delete the old copy]
+  A["Step 1: snapshot logical shard to new cluster"] --> B["Step 2: stream changes from the log until caught up"]
+  B --> C["Step 3: briefly pause writes for the shard, or verify it's fully caught up"]
+  C --> D["Step 4: update shard map, route to new cluster"]
+  D --> E["Step 5: verify, then delete the old copy"]
 ```
 
 Pausing writes for one logical shard (a fraction of a percent of users) for a second or two is usually acceptable. Vitess, Citus and MongoDB's balancer automate variants of this; DynamoDB, Bigtable and CockroachDB split and move partitions automatically.
@@ -273,7 +273,7 @@ The trap: resharding or adding shards, which doesn't help: the hot key still liv
 
 **Q (Medium): Why is `hash(key) % N` a bad way to assign shards?**
 
-Answer: Changing N, by adding or removing a node, changes the result for almost every key: going from 10 to 11 nodes moves about 91% of the data. Instead, hash into a fixed, large number of logical partitions (say 1,024) and keep a map from logical partition to physical node; adding a node moves only a few whole logical partitions. Or use consistent hashing with virtual nodes, which moves only about 1/N of keys when a node joins (7.1).
+Answer: Changing N, by adding or removing a node, changes the result for almost every key: going from 10 to 11 nodes moves about 91% of the data. Instead, hash into a fixed, large number of logical partitions (say 1,024) and keep a map from logical partition to physical node; adding a node moves only a few whole logical partitions. Or use consistent hashing with virtual nodes, which moves only about 1/(N + 1) of keys when an (N + 1)th node joins (7.1).
 
 The trap: ignoring resharding in the initial design; the cost shows up as a full migration the first time capacity changes.
 
@@ -282,6 +282,12 @@ The trap: ignoring resharding in the initial design; the cost shows up as a full
 Answer: Scatter-gather: send it to every shard in parallel, have each return its partial result (top N, partial aggregate), and merge. That's fine for rare or internal queries, but its latency is the slowest shard's and its cost grows with the number of shards. For frequent queries, avoid it: maintain a second copy of the data sharded by the query's key (from the change stream), a global index, or a search or analytics store built for that query.
 
 The trap: putting scatter-gather on a hot user-facing path, where p99 latency grows with every shard added.
+
+**Q (Medium): Users are sharded by `user_id`. How do you guarantee usernames are unique across all shards?**
+
+Answer: A unique index on each shard only checks that shard's rows, so two users on different shards can take the same name. Make the username itself the key of a separate lookup table, `usernames(username PRIMARY KEY, user_id)`, sharded by username, so all claims on one name land on one shard and its unique index decides. Sign-up first inserts the claim (an `INSERT ... ON CONFLICT DO NOTHING`, or a conditional put), then creates the user on the user's shard. The two writes aren't one transaction, so handle the gap: create the user only after the claim succeeds, and have a cleanup job release claims whose user was never created. Renames claim the new name before releasing the old one.
+
+The trap: "add a unique index on username", which on a sharded table only enforces uniqueness within each shard, or checking every shard before inserting, which is slow and still races.
 
 **Q (Medium): How do you move data when resharding, without downtime?**
 

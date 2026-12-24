@@ -99,7 +99,8 @@ async function quorumRead(replicas: Replica[], key: string, r: number): Promise<
   const replies = await firstN(replicas.map((rep) => rep.get(key).then((v) => ({ rep, v }))), r);
   const newest = replies.reduce<Versioned | null>(
     (best, { v }) => (v && (!best || v.ts > best.ts) ? v : best), null);
-  // Read repair: push the newest version to any replica that replied with something older.
+  // Read repair, background form: push the newest version to stale replicas without waiting.
+  // Blocking read repair would await these puts before returning.
   if (newest) {
     for (const { rep, v } of replies) {
       if (!v || v.ts < newest.ts) void rep.put(key, newest);
@@ -159,7 +160,7 @@ Linearizability (2.8) means the system behaves like a single copy: once any read
 5. **Replica replacement.** A failed replica is rebuilt from a replica that missed some writes, so the count of replicas holding a value drops below W without anyone noticing.
 6. **No compare-and-set.** Even with blocking read repair, quorum reads and writes act like registers that only support read and overwrite. "Set to X only if currently Y" needs all replicas to agree on an order of operations, which requires consensus (7.4). Cassandra's lightweight transactions (`IF NOT EXISTS`, `IF balance = ...`) run a Paxos round for exactly this reason, at several times the cost of a normal write.
 
-So: quorums give a high probability of reading recent data and good availability. For uniqueness checks, counters that must not go wrong, or anything that must read its own writes across clients, use a consensus-based store or the system's linearizable mode (conditional writes or lightweight transactions).
+So: quorums give a high probability of reading recent data and good availability. For uniqueness checks, counters that must not go wrong, or anything where one client must see another client's acknowledged write, use a consensus-based store or the system's linearizable mode (conditional writes or lightweight transactions).
 
 ### Multiple data centers
 
@@ -173,7 +174,7 @@ Most systems use `LOCAL_QUORUM` and design around cross-region staleness, for ex
 
 ### Quorums in consensus
 
-Raft and Paxos (7.4) also use majorities: a leader commits an entry once a majority of nodes have stored it, and a candidate becomes leader only with votes from a majority. Any two majorities overlap, so a new leader is guaranteed to have every committed entry. The difference from Dynamo-style quorums is that consensus also fixes a single order of writes (through the leader and the log) and fences old leaders by term number. That's what makes it linearizable, and it's why it costs more.
+Raft and Paxos (7.4) also use majorities: a leader commits an entry once a majority of nodes have stored it, and a candidate becomes leader only with votes from a majority. Any two majorities overlap, and voters refuse a candidate whose log is less up to date than their own, so a new leader is guaranteed to have every committed entry. The difference from Dynamo-style quorums is that consensus also fixes a single order of writes (through the leader and the log) and fences old leaders by term number. That's what makes it linearizable, and it's why it costs more.
 
 **Check yourself:** N = 3, W = 2, R = 2. A write reaches replica A, then times out on B and C, and the client gets an error. What can later reads return, and does the client's retry make it better or worse?
 
@@ -210,7 +211,7 @@ Raft and Paxos (7.4) also use majorities: a leader commits an entry once a major
 
 Answer: N is the number of replicas holding each key. A write is sent to all N and succeeds once W acknowledge; a read asks the replicas and returns once R reply, taking the newest version among them. If R + W > N, any set of R replicas and any set of W replicas must share at least one, so every read reaches at least one replica that has the latest acknowledged write. With N = 3, W = 2 and R = 2, both reads and writes survive one node failure and reads normally see the latest write. The values are tunable per request: lower W for fast writes, lower R for fast reads, trading freshness and durability.
 
-The trap: forgetting that each value needs a version (timestamp or vector clock), or the coordinator can't tell which reply is newest.
+The trap: saying the overlap means every read returns the latest value. It only guarantees a read reaches one replica that has an acknowledged write; the coordinator still needs a version on each value to pick it, and writes that reached fewer than W replicas aren't covered at all.
 
 **Q (High): Does R + W > N make the system strongly consistent?**
 

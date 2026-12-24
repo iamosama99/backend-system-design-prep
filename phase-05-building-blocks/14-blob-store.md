@@ -4,13 +4,11 @@
 
 | | |
 |---|---|
-| What it stores | Large, unstructured, immutable objects (images, video, backups, logs, build artifacts), addressed by bucket and key |
-| Examples | Amazon S3, Google Cloud Storage, Azure Blob Storage, MinIO, Ceph |
+| What it stores | Large, unstructured, immutable objects (images, video, backups, logs, build artifacts), addressed by bucket and key; for example S3, Google Cloud Storage, Azure Blob Storage, MinIO, Ceph |
 | Core design | Metadata (names, sizes, locations) in a database-like service; bytes in large chunk files on storage nodes |
-| Uploads | Clients upload directly with presigned URLs; large files with multipart upload |
-| Durability | Replication or erasure coding across disks, racks and zones; "eleven nines" designed durability |
+| Uploads | Clients upload directly with presigned URLs, never streamed through app servers; large files with multipart upload |
+| Durability | Replication or erasure coding across disks, racks and zones, with enough redundancy per zone to lose a whole zone; "eleven nines" designed durability |
 | Cost control | Storage tiers and lifecycle rules; garbage collection of orphaned and incomplete uploads |
-| Biggest trap | Streaming every upload and download through your app servers |
 
 ## What Is This?
 
@@ -35,6 +33,7 @@ A blob store is designed for this data: very cheap per GB, practically unlimited
 - **Metadata:** system fields (size, ETag/checksum, content type, storage class, creation time) and user-defined key-value pairs and tags.
 - **Versioning** (optional): overwriting or deleting a key keeps the previous versions, which protects against accidental deletes and overwrites, at the cost of storage.
 - **Consistency:** S3 has provided strong read-after-write consistency for puts and deletes since 2020; some other object stores are eventually consistent for listings or overwrites, which matters for code that writes and then immediately lists.
+- **Conditional writes:** S3 accepts `If-None-Match: *` on a PUT (since 2024), which fails if the key already exists, so two writers racing to create the same key can't silently overwrite each other.
 
 ### Separating metadata from data
 
@@ -60,7 +59,7 @@ Splitting them lets each scale independently: metadata is small but needs fast, 
 App servers shouldn't relay file bytes. A 500 MB video upload streamed through an app server ties up a connection and memory for minutes, competes with normal API requests, and multiplies bandwidth (in to the server, out to storage). Instead, the app server **authorizes** the upload and the client **transfers** directly:
 
 1. The client asks the API for permission to upload a file, with its name, size and type.
-2. The app server checks the user's permission and quota, creates a database record with status `pending`, and generates a **presigned URL**: a URL to the blob store, signed with the server's credentials, that permits exactly one operation (PUT this key, with this content type, maybe this size and checksum) until an expiry time, such as 15 minutes.
+2. The app server checks the user's permission and quota, creates a database record with status `pending`, and generates a **presigned URL**: a URL to the blob store, signed with the server's credentials, that permits exactly one operation (PUT this key, with this content type, optionally this checksum) until an expiry time, such as 15 minutes.
 3. The client uploads directly to the blob store using that URL.
 4. The blob store emits an event when the object is created (or the client calls the API to confirm); the app verifies the object (size, type, checksum, a virus or content scan if needed) and marks the record `available`.
 
@@ -96,7 +95,9 @@ async function createUpload(userId: string, fileName: string, contentType: strin
 
   const url = await getSignedUrl(
     s3,
-    new PutObjectCommand({ Bucket: "user-files", Key: key, ContentType: contentType, ContentLength: size }),
+    // A presigned PUT doesn't reliably cap the upload's size: verify it after upload, or use a
+    // presigned POST with a content-length-range condition to have the store enforce it.
+    new PutObjectCommand({ Bucket: "user-files", Key: key, ContentType: contentType }),
     { expiresIn: 900 },
   );
   return { fileId, url };
@@ -105,7 +106,7 @@ async function createUpload(userId: string, fileName: string, contentType: strin
 
 ### Multipart upload
 
-Large files are uploaded in parts. The client starts a multipart upload and gets an upload ID, uploads parts (say 8–100 MB each) independently, in parallel and in any order, retrying only parts that fail, and then sends a "complete" request listing the parts, at which point the store assembles them into one object. Benefits: parallel uploads use more bandwidth; a dropped connection costs one part, not the whole file; uploads can be paused and resumed; and objects larger than a single PUT allows (5 GB on S3) become possible (up to 5 TB). Each part can have its own presigned URL, so the client uploads parts directly too. 10.7 covers resumable uploads in depth.
+Large files are uploaded in parts. The client starts a multipart upload and gets an upload ID, uploads parts (say 8–100 MB each) independently, in parallel and in any order, retrying only parts that fail, and then sends a "complete" request listing the parts, at which point the store assembles them into one object. Benefits: parallel uploads use more bandwidth; a dropped connection costs one part, not the whole file; uploads can be paused and resumed; and objects larger than a single PUT allows (5 GB on S3) become possible (up to 50 TB since late 2025; 5 TB before). Each part can have its own presigned URL, so the client uploads parts directly too. 10.7 covers resumable uploads in depth.
 
 ### Orphaned data and garbage collection
 
@@ -124,7 +125,7 @@ The store must survive disk, node, rack and whole-zone failures without losing d
 - **Replication:** store 3 full copies in different failure domains. Simple, fast to read and to recover (copy from a surviving replica), but 200% storage overhead.
 - **Erasure coding:** split each chunk into k data fragments, compute m parity fragments, and store the k + m fragments on different nodes; any k of them can reconstruct the data. With 10 + 4 (Reed-Solomon), the overhead is 40% and the data survives any 4 lost fragments. The costs: writes and reconstruction need CPU, a degraded read must fetch k fragments from k nodes, and repairs move more data across the network.
 
-Common practice: replicate new or hot, small data for speed, and erasure-code large or cold data for cost. Fragments are spread across zones so the loss of a zone doesn't lose data. Durability comes from this redundancy plus continuous background checking: storage nodes verify checksums on stored data (scrubbing) and repair damaged or missing fragments before more failures accumulate.
+Common practice: replicate new or hot, small data for speed, and erasure-code large or cold data for cost. To survive the loss of a whole zone, no zone may hold more fragments than there are parity fragments. A 10 + 4 code spread over three zones puts at least 5 fragments in one zone, one more than it can lose, so a zone outage makes the data unreadable. Zone-tolerant layouts pay for that: a 6 + 3 code with 3 fragments per zone (1.5x overhead), a wider code over more zones, or erasure coding within each zone plus a copy in a second zone (2.8x for 10 + 4). Stores that erasure-code within a single zone are cheaper but lose availability when that zone does. Durability comes from this redundancy plus continuous background checking: storage nodes verify checksums on stored data (scrubbing) and repair damaged or missing fragments before more failures accumulate.
 
 ### Storage tiers and lifecycle rules
 
@@ -141,7 +142,7 @@ Most stored bytes are rarely read after their first weeks. Blob stores offer tie
 
 ### Serving through a CDN
 
-Public or widely read blobs (images, video, static assets) are served through a CDN with the blob store as the origin (5.7). The CDN absorbs repeated reads, cuts latency, and reduces egress charges from the blob store. Use content-addressed or versioned keys so objects can be cached for a long time. Keep the bucket private and give the CDN access through an origin access identity or control, so users can't bypass the CDN and its access checks. For private content, use CDN signed URLs or cookies.
+Public or widely read blobs (images, video, static assets) are served through a CDN with the blob store as the origin (5.7). The CDN absorbs repeated reads, cuts latency, and reduces egress charges from the blob store. Use content-addressed or versioned keys so objects can be cached for a long time. Keep the bucket private and give the CDN access through origin access control (OAC; the older origin access identity is legacy), so users can't bypass the CDN and its access checks. For private content, use CDN signed URLs or cookies.
 
 **Check yourself:** A user uploads a 2 GB video over a flaky mobile connection that drops every few minutes. What does the upload flow need for this to ever succeed?
 
@@ -150,12 +151,12 @@ Public or widely read blobs (images, video, static assets) are served through a 
 ### Requirements
 
 - **Functional:** create buckets; put, get, delete and list objects by key prefix; multipart upload; presigned URLs; versioning; lifecycle rules.
-- **Non-functional:** durability of eleven nines (designed); availability of 99.9–99.99%; objects from bytes to 5 TB; strong read-after-write consistency for new objects; scales to exabytes and millions of requests per second; low cost per GB.
+- **Non-functional:** durability of eleven nines (designed); availability of 99.9–99.99%; objects from bytes to 50 TB; strong read-after-write consistency for new objects; scales to exabytes and millions of requests per second; low cost per GB.
 - **Out of scope:** in-place edits; file-system semantics (rename, locking); querying object contents.
 
 ### Estimation
 
-Suppose 100 PB of logical data and 10 billion objects (average 10 MB). With 10 + 4 erasure coding, physical storage is 140 PB; with 20 TB disks that's about 7,000 disks, more with headroom for growth and repairs. Metadata: 10 billion objects × about 1 KB per entry (key, attributes, chunk locations) ≈ 10 TB, replicated, which needs a partitioned metadata store but fits in a modest cluster. Request rates: if 100,000 GETs per second average 10 MB, that's 1 TB/s of read throughput, which is why data is spread across thousands of disks and popular objects are served by a CDN.
+Suppose 100 PB of logical data and 10 billion objects (average 10 MB). With a 6 + 3 erasure code spread over three zones (3 fragments per zone, so a whole zone can be lost), physical storage is 150 PB; with 20 TB disks that's about 7,500 disks, more with headroom for growth and repairs. Metadata: 10 billion objects × about 1 KB per entry (key, attributes, chunk locations) ≈ 10 TB, replicated, which needs a partitioned metadata store but fits in a modest cluster. Request rates: if 100,000 GETs per second average 10 MB, that's 1 TB/s of read throughput, which is why data is spread across thousands of disks and popular objects are served by a CDN.
 
 ### Storage schema
 
@@ -191,12 +192,12 @@ POST   /{bucket}/{key}?uploadId=U              body: list of parts -> completes
 
 ### Detailed design
 
-Writing data before metadata is the key ordering: if a write fails partway, there's at most orphaned chunk data (cleaned up by GC), never a metadata entry pointing at missing data. Erasure-code fragments across at least three zones. Range GETs let clients and CDNs fetch parts of large objects. Scrubbing reads every fragment periodically and repairs those that fail their checksums.
+Writing data before metadata is the key ordering: if a write fails partway, there's at most orphaned chunk data (cleaned up by GC), never a metadata entry pointing at missing data. Erasure-code each chunk 6 + 3 with 3 fragments in each of three zones, so losing any one zone still leaves the 6 needed; within a zone, fragments go on different racks. Range GETs let clients and CDNs fetch parts of large objects. Scrubbing reads every fragment periodically and repairs those that fail their checksums.
 
 ### Evaluation
 
 - **Disk or node failure:** reads reconstruct from remaining fragments; repair recreates lost fragments elsewhere. The time to repair must be short compared with the time for further failures to accumulate, which is what makes eleven nines reachable.
-- **Zone failure:** data remains readable from fragments in the other zones (reads become degraded and slower).
+- **Zone failure:** the other two zones hold 6 of each chunk's 9 fragments, exactly enough to reconstruct it, so data stays readable, with every read degraded and slower; a second failure before the zone returns would make some chunks unreadable, so repair priority rises.
 - **Hot object:** a viral object's reads are served by the CDN; without one, its chunks' nodes become hot.
 - **Metadata hot spots:** sequential key names (timestamps as prefixes) can concentrate writes on one metadata partition; stores either split partitions automatically or recommend spreading key prefixes.
 
@@ -214,9 +215,9 @@ The split between metadata and data, with data written durably first and metadat
 ## Numbers to Know
 
 - S3 designed durability: 99.999999999% (eleven nines) per object per year; availability SLA for Standard: 99.9%.
-- Single PUT up to 5 GB; multipart up to 10,000 parts, objects up to 5 TB; parts 5 MB to 5 GB (except the last).
+- Single PUT up to 5 GB; multipart up to 10,000 parts of 5 MB to 5 GB (except the last); objects up to 50 TB (raised from 5 TB in December 2025).
 - Request rates: at least 3,500 writes and 5,500 reads per second per key prefix on S3, scaling with more prefixes.
-- Erasure coding example: 10 data + 4 parity fragments, 1.4x overhead, tolerates 4 lost fragments; triple replication: 3x overhead, tolerates 2 lost copies.
+- Erasure coding examples: 10 data + 4 parity, 1.4x overhead, tolerates any 4 lost fragments but not a zone loss when spread over three zones; 6 + 3 over three zones, 1.5x, tolerates a zone loss. Triple replication: 3x overhead, tolerates 2 lost copies.
 - Rough tier prices: Standard ~$23 per TB-month; Deep Archive ~$1 per TB-month.
 
 ## Gotchas
@@ -252,13 +253,13 @@ The trap: leaving orphaned data when uploads fail halfway. Nobody notices until 
 
 **Q (Medium): How do presigned URLs work, and how do you keep them safe?**
 
-Answer: The server signs a request description (method, bucket, key, expiry, optionally headers like content type and length) with its credentials, and puts the signature in the URL's query string. The blob store verifies the signature and expiry, so whoever holds the URL can perform exactly that operation until it expires, without having credentials themselves. Keep them safe by generating keys on the server (never trusting client-supplied paths), using short expiries (minutes), restricting content type and size where the store supports it, issuing one URL per object, and verifying the uploaded object afterwards before using it. Treat presigned GET URLs like temporary passwords: anyone with the link can download until it expires.
+Answer: The server signs a request description (method, bucket, key, expiry, optionally headers like content type and length) with its credentials, and puts the signature in the URL's query string. The blob store verifies the signature and expiry, so whoever holds the URL can perform exactly that operation until it expires, without having credentials themselves. Keep them safe by generating keys on the server (never trusting client-supplied paths), using short expiries (minutes), restricting content type (and size, with a presigned POST policy's `content-length-range`), issuing one URL per object, and verifying the uploaded object afterwards before using it. Treat presigned GET URLs like temporary passwords: anyone with the link can download until it expires.
 
 The trap: long-lived presigned URLs for private content, which turn into shareable public links once they leak into logs, chat or browser history.
 
 **Q (Medium): What's the difference between replication and erasure coding, and when would a blob store use each?**
 
-Answer: Replication stores full copies (usually 3) on different nodes or zones: simple, fast reads, fast repairs, but 3x storage. Erasure coding splits data into k fragments plus m parity fragments, any k of which rebuild the data: 10 + 4 gives 1.4x storage while surviving 4 lost fragments. The costs are CPU for encoding and rebuilding, reads that need fragments from many nodes when degraded, and more network traffic for repairs. Blob stores commonly use replication for small or recently written objects and erasure coding for large and colder data, where storage cost dominates.
+Answer: Replication stores full copies (usually 3) on different nodes or zones: simple, fast reads, fast repairs, but 3x storage. Erasure coding splits data into k fragments plus m parity fragments, any k of which rebuild the data: 10 + 4 gives 1.4x storage while surviving 4 lost fragments, though surviving a whole zone needs a layout where no zone holds more fragments than the parity count (6 + 3 over three zones, 1.5x). The costs are CPU for encoding and rebuilding, reads that need fragments from many nodes when degraded, and more network traffic for repairs. Blob stores commonly use replication for small or recently written objects and erasure coding for large and colder data, where storage cost dominates.
 
 The trap: assuming erasure coding is strictly better because it saves space. It shifts cost to CPU, latency on degraded reads and repair traffic, which matters for hot, small objects.
 

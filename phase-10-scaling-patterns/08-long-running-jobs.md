@@ -6,8 +6,7 @@
 |---|---|
 | API shape | Accept the request, store a job, return `202 Accepted` with a job ID and a status URL; the client polls (with `Retry-After`) or receives a webhook or push when it's done |
 | Workers | A queue feeds a pool of workers, separated by job type and priority, scaled on queue depth, with per-tenant fairness |
-| Job state | An explicit state machine (queued → running → succeeded, failed or cancelled), with attempt counts, progress and errors, changed by conditional updates |
-| Surviving crashes | Workers hold a lease renewed by heartbeats; a missed heartbeat lets another worker take over from the last checkpoint, not from zero |
+| State and crashes | An explicit state machine (queued → running → succeeded, failed or cancelled) changed by conditional updates. Workers hold a lease renewed by heartbeats; a missed heartbeat lets another worker take over from the last checkpoint, not from zero |
 | Multi-step work | Each step is idempotent and retried; an orchestrator (a workflow engine like Temporal or Step Functions, or a hand-built saga table) tracks progress, timeouts and compensations |
 | Biggest traps | Holding an HTTP request open for minutes; restarting a three-hour job from zero after a crash; steps that aren't safe to retry |
 
@@ -52,11 +51,11 @@ sequenceDiagram
   W->>Q: take job j_81
   W->>DB: running, progress 0%
   C->>API: GET /jobs/j_81
-  API-->>C: 200 {state: running, progress: 0.4}
+  API-->>C: 200, state running, progress 0.4
   W->>DB: succeeded, result: s3 key
   W-->>C: webhook / push: job j_81 done
   C->>API: GET /jobs/j_81
-  API-->>C: 200 {state: succeeded, resultUrl: presigned link}
+  API-->>C: 200, state succeeded, resultUrl is a presigned link
 ```
 
 - **`202 Accepted`** with a `Location` header pointing at a job resource (8.1). The response comes back in milliseconds.
@@ -135,9 +134,10 @@ async function runExport(jobId: string, attempt: number) {
   let part: number = job.checkpoint?.part ?? 1;
 
   const abort = new AbortController();
-  const hb = setInterval(async () => {
-    const ok = await jobs.heartbeat(jobId, attempt);        // UPDATE ... SET lease_until = now()+60s WHERE id=? AND attempt=?
-    if (!ok) abort.abort();                                  // lost the lease: another attempt owns the job now
+  const hb = setInterval(() => {
+    jobs.heartbeat(jobId, attempt)                           // UPDATE ... SET lease_until = now()+60s WHERE id=? AND attempt=?
+      .then((ok) => { if (!ok) abort.abort(); })             // lost the lease: another attempt owns the job now
+      .catch((err) => log.warn("heartbeat failed; retrying next tick", err)); // the lease covers a few missed beats
   }, 15_000);
 
   try {
@@ -151,6 +151,7 @@ async function runExport(jobId: string, attempt: number) {
       const saved = await jobs.checkpoint(jobId, attempt, { cursor, part }, { progress: await estimate(cursor) });
       if (!saved) return;                                    // fenced out: a newer attempt exists
     }
+    if (abort.signal.aborted) return;                        // lost the lease mid-run: the new attempt finishes the job
     await jobs.transition(jobId, attempt, "succeeded", { result: `exports/${jobId}/` });
   } finally {
     clearInterval(hb);
@@ -169,7 +170,9 @@ There are two ways to build this.
 **Hand-built orchestration:** a workflow table with the current step and state, a worker that advances it (claiming it with a lease like any job), and code for retries, timers and compensations.
 
 ```typescript
-// Minimal hand-built orchestrator: the current step is stored; each step is idempotent; compensations run in reverse.
+// Minimal hand-built orchestrator. Steps up to the pivot (assignCourier) can be undone; after it the order is
+// committed, so later steps are retried until they succeed, never compensated. Undo progress is stored too.
+const PIVOT = 2;
 const steps: Step[] = [
   { name: "chargeCard",       run: (o) => payments.charge(o.id, o.total, { idempotencyKey: `charge:${o.id}` }),
                               undo: (o) => payments.refund(o.id, { idempotencyKey: `refund:${o.id}` }) },
@@ -179,16 +182,28 @@ const steps: Step[] = [
 ];
 
 async function advance(wf: WorkflowRow, attempt: number) {
+  if (wf.state === "compensating") return compensate(wf, attempt, wf.undoFrom); // resume an interrupted undo
   for (let i = wf.stepIndex; i < steps.length; i++) {
+    const policy = i > PIVOT ? { forever: true } : { attempts: 5, permanent: isPermanentError };
     try {
-      await withRetries(() => steps[i].run(wf.order), { attempts: 5, permanent: isPermanentError });
-      await workflows.saveStep(wf.id, attempt, i + 1); // durable progress after each step, fenced by attempt
+      await withRetries(() => steps[i].run(wf.order), policy);
+      await workflows.saveStep(wf.id, attempt, i + 1);    // durable progress after each step, fenced by attempt
     } catch (err) {
-      for (let j = i - 1; j >= 0; j--) await withRetries(() => steps[j].undo?.(wf.order)); // compensate
-      return workflows.fail(wf.id, attempt, String(err));
+      // Step i failed, but a timed-out call may have succeeded anyway, so undo it too (undos are idempotent
+      // and do nothing if the step never took effect). Record the decision before undoing anything.
+      await workflows.startCompensating(wf.id, attempt, i, String(err));
+      return compensate(wf, attempt, i);
     }
   }
   await workflows.complete(wf.id, attempt);
+}
+
+async function compensate(wf: WorkflowRow, attempt: number, from: number) {
+  for (let j = from; j >= 0; j--) {
+    await withRetries(() => steps[j].undo?.(wf.order), { forever: true }); // a compensation must eventually succeed
+    await workflows.saveUndo(wf.id, attempt, j - 1);                       // a crash resumes from here
+  }
+  await workflows.fail(wf.id, attempt);
 }
 ```
 
@@ -202,26 +217,30 @@ That's manageable for a few short workflows. It grows hard quickly: timers that 
 
 ```typescript
 // The same order flow as a Temporal workflow: plain code, made durable by the engine.
-import { proxyActivities, sleep } from "@temporalio/workflow";
+import { proxyActivities } from "@temporalio/workflow";
 import type * as acts from "./activities";
 
-const { chargeCard, refund, confirmRestaurant, cancelRestaurant, assignCourier, sendReceipt } =
-  proxyActivities<typeof acts>({
-    startToCloseTimeout: "30 seconds",
-    retry: { maximumAttempts: 5, nonRetryableErrorTypes: ["CardDeclined", "RestaurantClosed"] },
-  });
+const { chargeCard, confirmRestaurant, assignCourier } = proxyActivities<typeof acts>({
+  startToCloseTimeout: "30 seconds",
+  retry: { maximumAttempts: 5, nonRetryableErrorTypes: ["CardDeclined", "RestaurantClosed"] },
+});
+// Compensations and steps after the pivot keep retrying until they succeed (no attempt limit).
+const { refund, cancelRestaurant, sendReceipt } = proxyActivities<typeof acts>({
+  startToCloseTimeout: "30 seconds",
+  retry: { maximumInterval: "5 minutes" },
+});
 
 export async function placeOrder(order: Order): Promise<void> {
-  await chargeCard(order);                      // result recorded in history; never re-run after success
   try {
+    await chargeCard(order);                    // result recorded in history; never re-run after success
     await confirmRestaurant(order);
-    await assignCourier(order);                 // could also wait for a signal, or sleep("5 minutes") and retry
+    await assignCourier(order);                 // the pivot: after this, only go forward
   } catch (err) {
-    await cancelRestaurant(order);
-    await refund(order);                        // compensations are ordinary code too
+    await cancelRestaurant(order);              // idempotent, and harmless if the restaurant was never asked
+    await refund(order);                        // likewise if the charge never happened; compensations are plain code
     throw err;
   }
-  await sendReceipt(order);
+  await sendReceipt(order);                     // outside the try: a failing receipt never refunds the order
 }
 ```
 
@@ -237,7 +256,7 @@ Every reliable job system delivers work **at least once**: leases expire on slow
 - **External calls carry idempotency keys** derived from the job and step (`charge:{orderId}`), so a retried charge returns the original result instead of charging again. Payment providers like Stripe support `Idempotency-Key` headers for exactly this.
 - **Writes are upserts or conditional,** keyed by something deterministic (`INSERT ... ON CONFLICT DO NOTHING`, `UPDATE ... WHERE state = 'pending'`).
 - **Outputs have deterministic names** (`exports/{jobId}/part-7.csv`), so re-running overwrites rather than duplicating.
-- **Side effects that can't be made idempotent** (sending an SMS through a provider without deduplication) are recorded in a table with a unique constraint **before** being performed, and checked first; accept that a crash between the send and the record may still occasionally duplicate.
+- **Side effects that can't be made idempotent** (sending an SMS through a provider without deduplication) force a choice about the crash window between recording and sending. Record first (a row with a unique constraint, checked before sending) and a crash after the record skips the send: at most once. Send first and record afterwards, and a crash in between sends it again on retry: at least once. Pick per side effect: a duplicate reminder SMS is usually better than a missing one-time code, and the reverse holds for a "your card was charged" message.
 - **Compensations are idempotent too,** since they're retried just like forward steps.
 
 A step that isn't safe to retry turns every timeout into a dilemma: retry and maybe double-charge, or don't and maybe never charge.
@@ -274,7 +293,7 @@ A step that isn't safe to retry turns every timeout into a dilemma: retry and ma
 - **Non-deterministic code in Temporal workflows** (direct I/O, `Date.now()`, random values), which breaks replay.
 - **No cancellation path,** so users can't stop a job they no longer need.
 
-**Check yourself:** A data migration processes 10 million accounts. It's one job that runs for 9 hours, and workers are preempted about every 4 hours. Redesign it.
+**Check yourself:** A chunk job writes `part-7.csv`, then the worker is killed before it saves the checkpoint. What does the next attempt do, and what makes that safe?
 
 ## Interview Questions
 
@@ -284,11 +303,11 @@ Answer: Make it asynchronous. `POST /reports` with an idempotency key validates 
 
 The trap: holding an HTTP request open for minutes, which times out at the load balancer and triggers duplicate jobs on retry.
 
-**Q (High): A worker processing a three-hour job crashes at the two-hour mark. What should happen?**
+**Q (High): A data migration processes 10 million accounts as one job that runs for 9 hours, and workers are preempted about every 4 hours. Redesign it.**
 
-Answer: The job's lease expires because heartbeats stop, and another worker claims it with a higher attempt number. It reads the last checkpoint (a cursor, completed chunks, partial outputs in durable storage) and continues from there, losing only the work since that checkpoint. Outputs have deterministic names, so the re-done chunk overwrites rather than duplicates, and every write is fenced by the attempt number so the old worker, if it was only paused, can't interfere. Better still, the job is split into chunk jobs processed in parallel, so a crash costs one chunk.
+Answer: As one job that restarts from zero it rarely finishes: if preemptions arrive at random about every 4 hours, a 9-hour run gets through untouched only about one time in ten. Split it into chunk jobs (say 1,000 chunks of 10,000 accounts, a few minutes each) under a parent that completes when all chunks have. Each chunk claims a lease, heartbeats, checkpoints a cursor by account ID, and fences its writes with its attempt number. Migrating an account must be idempotent (conditional on a per-account version or "migrated" flag), because the last batch before a preemption runs again. Cap total concurrency against what the database can take, send accounts that keep failing to a dead-letter list instead of failing the whole run, and report progress as chunks done over total.
 
-The trap: restarting a three-hour job from zero after a crash.
+The trap: "Retry the job if it fails" or "give it a longer lease", which restarts a nine-hour job from zero after every preemption.
 
 **Q (High): How do you make job steps safe to retry?**
 
@@ -308,11 +327,11 @@ Answer: They prevent jobs from being stuck forever when a worker crashes: the le
 
 The trap: assuming a lease means exactly one worker, and letting a zombie worker overwrite the new attempt's results.
 
-**Q (Medium): How do you keep one tenant's bulk jobs from delaying everyone else's?**
+**Q (Medium): An order workflow can wait up to 3 days for a manual fraud review. Meanwhile you need to add a step to it. How do you handle the wait, and the thousands of instances already in flight?**
 
-Answer: Separate queues or priority lanes per job type, so bulk exports never sit in front of urgent jobs; per-tenant concurrency caps and round-robin scheduling between tenants within a queue; quotas on how many jobs a tenant can submit; and autoscaling on queue depth with a ceiling based on what dependencies can handle. Monitor queue age per tenant and per type, not just overall depth.
+Answer: The wait is durable state, not a sleeping worker: in Temporal, wait for a signal with a timeout; in Step Functions, a task-token callback that the review tool completes; hand-built, a row with `waiting_for = 'review'` and a deadline that a timer sweep checks. Define the timeout path too (escalate or cancel and refund). For the change, in-flight instances must keep their old path. Temporal replays each instance's history through the current code, so an unguarded new step breaks replay; wrap it in `patched()` (or route new runs to new worker versions) until old instances drain. Step Functions executions keep the definition they started with. A hand-built engine stores a workflow version per instance and keeps the old step list until those instances finish.
 
-The trap: one FIFO queue for everything, where one customer's 50,000-job batch blocks every other customer for hours.
+The trap: "Deploy the new code and running workflows will pick up the step", which in Temporal fails replay with non-determinism errors for every instance in flight.
 
 **Q (Low): How would you design progress reporting for a long job?**
 

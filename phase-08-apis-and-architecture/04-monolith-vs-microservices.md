@@ -4,8 +4,7 @@
 
 | | |
 |---|---|
-| Monolith | One deployable unit containing the whole application. Simple to build, test, deploy and debug; scales by running more copies |
-| Modular monolith | One deployable, split inside into modules with enforced boundaries and owned data. The right default for most products and teams |
+| Monolith and modular monolith | One deployable unit containing the whole application, scaled by running more copies. A modular monolith splits it inside into modules with enforced boundaries and owned data: the right default for most products and teams |
 | Microservices | Many small services, each deployed independently and owning its own data, talking over the network. Buy team independence at the price of distributed-system problems |
 | Distributed monolith | Services that must be changed and deployed together, share a database, or call each other in long synchronous chains. The costs of both, the benefits of neither |
 | When to split | When many teams are blocked on each other in one codebase, or one part has very different scaling, reliability or release needs. Not because the product is new |
@@ -153,7 +152,7 @@ graph LR
 ```
 
 - **Availability multiplies down:** if the request needs all five and each is up 99.9% of the time independently, the request succeeds 0.999⁵ ≈ 99.5% of the time. That's about 3.6 hours of failure a month instead of 43 minutes. Ten services in series is about 99.0%.
-- **Latency adds up:** five sequential hops at 20 ms each is 100 ms before any real work, and the p99 of the chain is worse than any single service's p99, because the request is slow whenever any hop is slow (3.4).
+- **Latency adds up:** five sequential hops at 20 ms each is 100 ms before any real work, and the p99 of the chain is worse than any single service's p99, because the request is slow whenever any hop is slow: with five hops, about 5% of requests (1 − 0.99⁵) hit at least one hop's p99 (3.4). Adding up the hops' p99s gives a pessimistic upper estimate, not the chain's p99, because all five are rarely slow at once.
 
 Fixes: make calls in parallel where possible; replace synchronous calls with local copies of the data kept up to date by events, so a service can answer from its own store; make non-essential calls optional with fallbacks (8.6); and if two services can't function without each other, merge them.
 
@@ -161,7 +160,7 @@ Fixes: make calls in parallel where possible; replace synchronous calls with loc
 
 "Organizations which design systems are constrained to produce designs which are copies of the communication structures of these organizations" (Melvin Conway, 1968). In practice:
 
-- Service boundaries end up matching team boundaries, whatever the architecture diagram says. Three teams building a compiler produce a three-pass compiler.
+- Service boundaries end up matching team boundaries, whatever the architecture diagram says. Eric Raymond's restatement: if four groups work on a compiler, you get a four-pass compiler.
 - A service owned by two teams becomes a coordination bottleneck. A team that owns pieces of five services is constantly blocked by other teams.
 - The **inverse Conway manoeuvre:** design the team structure to match the architecture you want, and the architecture follows.
 
@@ -221,7 +220,7 @@ The move goes both ways. Amazon Prime Video published in 2023 that it moved an a
 - **Services owned by several teams,** or teams owning slivers of many services, against Conway's law.
 - **A big-bang rewrite** instead of extracting one capability at a time.
 
-**Check yourself:** A request passes through four services in sequence, each with a p99 of 100 ms. Why is the chain's p99 likely to be well above 400 ms?
+**Check yourself:** A request passes through four services in sequence, each with a p99 of 100 ms. What fraction of requests hit at least one hop's p99, and why is the chain's p99 well above 100 ms but usually below the 400 ms you get by adding the p99s?
 
 ## Interview Questions
 

@@ -57,7 +57,7 @@ Now the entities: users, conversations, messages, and the membership relationshi
 
 **Normalization** means each fact is stored in exactly one place. A user's display name lives in the users table; messages store the sender's user ID, not their name. Changing the name is one update, and nothing can disagree with it. The normal forms (1NF, 2NF, 3NF) formalize this, but the working rule is: if a value depends on something other than this row's key, it belongs in another table.
 
-**Denormalization** means deliberately storing a fact in more than one place so a read doesn't need a join or a second lookup. Examples: storing `last_message_at` and a preview on the conversation membership row so the conversation list (pattern 3) is one read; storing the author's name on each post in a feed.
+**Denormalization** means deliberately storing a fact in more than one place so a read doesn't need a join or a second lookup. Examples: storing `last_message_at` and a preview on the conversation row so the conversation list (pattern 3) needs no scan of messages; storing the author's name on each post in a feed.
 
 Denormalization is a trade: faster reads for more expensive, more complicated writes, and the risk of copies disagreeing. Every denormalized field needs an answer to "when the original changes, how does this copy get updated, and how stale may it be?" The options:
 
@@ -89,12 +89,12 @@ An embedded array that grows without limit is a classic failure: documents have 
 
 ```mermaid
 graph LR
-  subgraph Relational
+  subgraph REL["Relational"]
     U[users] --- M[memberships<br/>user_id, conversation_id]
     M --- C[conversations]
     C --- MSG[messages<br/>conversation_id FK]
   end
-  subgraph Wide-column: one table per query
+  subgraph WC["Wide-column: one table per query"]
     T1[messages_by_conversation<br/>PK: conversation_id, bucket<br/>CK: message_id DESC]
     T2[conversations_by_user<br/>PK: user_id<br/>CK: last_activity DESC]
     T3[members_by_conversation<br/>PK: conversation_id<br/>CK: user_id]
@@ -112,7 +112,7 @@ The rules that follow:
 
 1. Every query must specify the full partition key. Anything else scans the cluster.
 2. Rows a query needs together must share a partition key.
-3. Partitions must not grow without limit. A rough ceiling is around 100 MB or a few hundred thousand rows per partition; beyond that, reads, repairs and compaction suffer.
+3. Partitions must not grow without limit. A rough ceiling is around 100 MB or 100,000 rows per partition; beyond that, reads, repairs and compaction suffer.
 4. Partition keys must spread load. One partition gets all its traffic on the same few replicas.
 
 For messages, partitioning by `conversation_id` alone breaks rule 3 for a busy group chat. The fix is a **bucket**: partition by `(conversation_id, month)` or by a bucket number derived from the message ID, and have the reader walk back through buckets until it has 50 messages.
@@ -169,7 +169,7 @@ At scale, a dedicated time-series database (TimescaleDB, InfluxDB, Prometheus fo
 
 ### A worked example in TypeScript
 
-The conversation-list pattern from Step 1, kept in sync when a message is sent. In a relational database, the denormalized `last_message_at` and preview are updated in the same transaction as the insert:
+The conversation-list pattern from Step 1, kept in sync when a message is sent. In a relational database, the denormalized `last_message_at` and preview are updated in the same transaction as the insert. They live on the conversation row, so the list is `memberships` joined to `conversations` on an index, sorted by `last_message_at`. Copying them onto every membership row instead would make each message in a 5,000-member group update 5,000 rows, and concurrent senders would queue on those row locks:
 
 ```typescript
 async function sendMessage(conversationId: string, senderId: string, body: string) {
@@ -180,10 +180,11 @@ async function sendMessage(conversationId: string, senderId: string, body: strin
       [messageId, conversationId, senderId, body],
     );
     // Denormalized copy for the conversation list; same transaction, so never stale.
+    // One row per conversation, not one per member: the list query joins memberships to it.
     await tx.query(
-      `UPDATE memberships
+      `UPDATE conversations
           SET last_message_at = now(), last_message_preview = left($2, 80)
-        WHERE conversation_id = $1`,
+        WHERE id = $1`,
       [conversationId, body],
     );
   });
@@ -255,7 +256,7 @@ The trap: embedding a list that grows without limit, such as all comments or all
 
 Answer: A system-generated, time-ordered unique ID, such as a UUIDv7 or a Snowflake-style 64-bit ID. It can be generated on any server without coordination (which matters once there are shards), it inserts at the end of a B-tree index instead of at random places, it sorts by creation time, and it doesn't reveal order volume the way a sequential integer does. Natural attributes like an external order number get a unique constraint instead. If the table is sharded, the shard key is a separate decision, probably the customer ID, so a customer's orders live together.
 
-The trap: a random UUIDv4 as the clustered key in a large B-tree table. Inserts scatter across the index, causing page splits and a working set that no longer fits in memory.
+The trap: making the order ID the shard key as well, because it's unique. Then a customer's order history is spread across every shard, and the most common query becomes scatter-gather.
 
 **Q (Medium): What is single-table design in DynamoDB, and when would you avoid it?**
 

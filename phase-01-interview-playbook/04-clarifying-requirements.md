@@ -36,13 +36,13 @@ Every non-functional requirement needs a number attached, or it isn't actually u
 | "A lot of users" | 10M daily active users |
 | "Highly available" | 99.9% uptime, or: tolerate losing one availability zone |
 | "Consistent" | Strongly consistent for X, eventually consistent for Y (per-feature, not globally — 2.8) |
-| "Durable" | No acknowledged write is ever lost |
+| "Durable" | Zero acknowledged writes lost (RPO of 0) for messages; tolerate losing one availability zone without data loss |
 
 These numbers feed directly into Estimation (the next RESHADED step) and justify design decisions later — "I'm using a cache here because p99 under 200ms with this traffic needs it" is a complete sentence only because a number was attached earlier.
 
 ### Read/write ratio and access patterns
 
-Beyond raw scale, how the data will actually be queried shapes storage choice more than almost anything else (6.1): is this read-heavy or write-heavy, are queries point lookups or range scans, does the access pattern need joins. Twitter's home timeline is overwhelmingly read-heavy with a specific access pattern (recent posts from people you follow) — that single fact is what later justifies a hybrid fan-out design (10.4) instead of a naive query.
+Beyond raw scale, how the data will actually be queried shapes storage choice more than almost anything else (6.1): is this read-heavy or write-heavy (put a number on it: "about 100 reads per write"), are queries point lookups or range scans, does the access pattern need joins. Twitter's home timeline is overwhelmingly read-heavy (an assumption such as 100:1 timeline reads to posts is reasonable to state) with a specific access pattern (recent posts from people you follow) — that single fact is what later justifies a hybrid fan-out design (10.4) instead of a naive query.
 
 ### An explicit out-of-scope list
 
@@ -62,7 +62,7 @@ graph LR
 
 ### Turning vague goals into numbers
 
-When the interviewer gives you a vague constraint, convert it immediately: ask a clarifying question if the number genuinely matters to a decision ("roughly how many daily active users should I design for?"), or state a reasonable assumption out loud and let them correct it if it's wrong ("I'll assume around 100M daily active users unless you'd like a different number"). Either approach is fine; silently designing around an unstated assumption is not, because the interviewer can't correct a number they never heard.
+When the interviewer gives you a vague constraint, convert it immediately: ask a clarifying question if the number genuinely matters to a decision ("roughly how many daily active users should I design for?"), or state a reasonable assumption out loud and let them correct it if it's wrong ("I'll assume around 10M daily active users unless you'd like a different number"). Either approach is fine; silently designing around an unstated assumption is not, because the interviewer can't correct a number they never heard.
 
 ### Asking questions you then use
 
@@ -107,7 +107,7 @@ The trap: Listing every feature the real product has, out of a feeling that leav
 
 **Q (Medium): Should you always ask the interviewer for scale numbers, or is it OK to assume them?**
 
-Answer: Either is fine as long as it's explicit — ask if the number materially changes your design (sharding decisions often hinge on scale) and you don't have a confident default; state an assumption out loud ("I'll assume 50M DAU unless you'd like a different number") if you have a reasonable one and want to keep momentum. What's not fine is silently picking a number and never surfacing it, since the interviewer then has no chance to correct it.
+Answer: Either is fine as long as it's explicit — ask if the number materially changes your design (sharding decisions often hinge on scale) and you don't have a confident default; state an assumption out loud ("I'll assume 10M DAU unless you'd like a different number") if you have a reasonable one and want to keep momentum. What's not fine is silently picking a number and never surfacing it, since the interviewer then has no chance to correct it.
 
 The trap: Asking for every number instead of reasoning to a sensible default for the ones that don't change the design much.
 

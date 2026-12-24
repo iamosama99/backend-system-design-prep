@@ -8,7 +8,7 @@
 | Idempotency | Every request that moves money carries an **idempotency key**, stored with the result in the same transaction as the work. Calls to the provider reuse our **attempt ID** as the provider's idempotency key, so a timed-out call is retried, never duplicated |
 | State machine | Payments move through explicit states (`created → authorizing → authorized → capturing → captured`, plus `requires_action`, `failed`, `unknown`, `refunded`), changed only by **conditional updates** from the expected state |
 | Provider integration | Synchronous calls return a first answer; the final outcome often arrives by **webhook**. Webhooks are verified, stored, deduplicated and applied through the state machine; payments stuck in a pending state are **polled** |
-| Ledger | **Double-entry and append-only:** every movement is a transaction of entries whose debits equal credits. Balances are sums of entries, never edited in place. Corrections are new reversing entries |
+| Ledger | **Double-entry and append-only:** every movement is a transaction of entries whose debits equal credits. Balances are sums of entries, never edited in place. Corrections are new reversing entries. Ledger tables live **in the same database shard as the payments** they record, so a state change and its entries commit together |
 | Reconciliation | Daily matching of our ledger against the provider's settlement reports and bank statements; every mismatch becomes a tracked break, fixed with new entries |
 | Biggest traps | Retrying a charge without an idempotency key; updating balances in place instead of appending ledger entries; trusting provider callbacks with no reconciliation |
 
@@ -74,7 +74,9 @@ Attempt this in 45 minutes before reading on: design the payment system for an o
 
 ## Storage Schema
 
-A relational database with strong transactional guarantees (Postgres, or a distributed SQL store such as Spanner or CockroachDB when one node isn't enough), sharded by merchant or by time for the ledger.
+A relational database with strong transactional guarantees (Postgres, or a distributed SQL store such as Spanner or CockroachDB when one node isn't enough).
+
+**One shard holds everything one payment touches.** Payments, attempts, refunds, the outbox and the ledger tables are in the same database, sharded by `merchant_id`. A payment, its ledger entries and the merchant's `merchant_payable` account are therefore always on one shard, so a state transition and its ledger transaction commit in one local transaction, with no distributed commit. Platform-side accounts that appear in every transaction (`psp_receivable`, `fee_revenue`, `bank_cash`) are split **per shard** (`fee_revenue@shard_07`); the platform's real balance is the sum over shards, computed in reporting. At 2,000 payments a second, a handful of shards is plenty; one Postgres primary may even do.
 
 **Payments:**
 
@@ -87,11 +89,11 @@ A relational database with strong transactional guarantees (Postgres, or a distr
 | `refunds` | `refund_id` | `payment_id`, `amount_minor`, `state`, `reason` |
 | `outbox` | `event_id` | `type`, `payload`, `created_at`, `published_at` |
 
-**Ledger** (insert-only; the application's database role has no `UPDATE` or `DELETE` on these tables):
+**Ledger** (same database and shard as the payment tables; insert-only: the application's database role has no `UPDATE` or `DELETE` on these tables; entries are partitioned by month inside each shard so old months can move to cheaper storage):
 
 | Table | Key | Columns |
 |---|---|---|
-| `accounts` | `account_id` | `type` (asset, liability, revenue, expense), `owner` (merchant, platform, PSP), `currency` |
+| `accounts` | `account_id` (platform accounts per shard, e.g. `fee_revenue@shard_07`) | `type` (asset, liability, revenue, expense), `owner` (merchant, platform, PSP), `currency` |
 | `ledger_transactions` | `txn_id` (deterministic, e.g. `capture:pay_123`) | `kind`, `source_ref`, `effective_at`, `created_at`, `description` |
 | `ledger_entries` | `entry_id` | `txn_id`, `account_id`, `direction` (debit, credit), `amount_minor` (always positive), `currency`, `created_at` |
 | `account_balances` | `account_id` (or `(account_id, slot)` for hot accounts) | `balance_minor`, `version`, `as_of_entry` |
@@ -112,20 +114,21 @@ A relational database with strong transactional guarantees (Postgres, or a distr
 graph LR
   CO[Checkout / order service] -->|Idempotency-Key| API[Payment API]
   API --> PS[Payment service<br/>state machine]
-  PS --> DB[(Payments DB)]
+  PS --> LED[Ledger module<br/>inside payment service]
+  PS --> DB[(Payments DB, sharded by merchant<br/>payments + ledger + outbox<br/>one local transaction)]
+  LED --> DB
   PS --> RISK[Risk check]
   PS --> EX[PSP adapters<br/>attempt ID as PSP idempotency key]
   EX --> PSP1[PSP A]
   EX --> PSP2[PSP B]
-  PSP1 -->|webhooks| WH[Webhook receiver<br/>verify, store, ack]
-  WH --> Q[[Queue]] --> PS
-  PS --> LED[Ledger service]
-  LED --> LDB[(Ledger DB<br/>append-only)]
+  PSP1 -->|webhooks| WH[Webhook receiver<br/>verify, insert psp_events, ack]
+  WH --> DB
+  EVP[Event processor<br/>psp_events where processed_at is null] --> DB
   DB -->|outbox| K[[Kafka: payment events]]
   K --> CO
   K --> NOTIF[Notifications]
   POLL[Pending-payment poller] --> EX
-  REC[Reconciliation jobs] --> LDB
+  REC[Reconciliation jobs] --> DB
   REC --> SFTP[PSP settlement reports]
   REC --> BANK[Bank statements]
   PAY[Payout service] --> LED
@@ -134,8 +137,8 @@ graph LR
 
 - **The payment API** is called by the checkout and order services (never directly by browsers for anything except the PSP's hosted card fields).
 - **The payment service** owns the payment state machine. It creates attempts and calls PSPs through adapters that translate a common interface into each PSP's API.
-- **Webhooks** from PSPs are verified, stored and acknowledged quickly, then processed from a queue through the same state machine.
-- **The ledger service** records every money movement as balanced, immutable entries.
+- **Webhooks** from PSPs are verified, stored in `psp_events` and acknowledged quickly. An event processor then applies every row not yet marked processed through the same state machine.
+- **The ledger module** (a library in the payment service, not a separate service) records every money movement as balanced, immutable entries in the same database transaction as the state change that caused it.
 - **Events** (payment authorised, captured, failed) go out through the outbox to Kafka for the order service and notifications.
 - **Reconciliation and payouts** run as scheduled jobs against PSP reports, bank statements and the ledger.
 
@@ -177,7 +180,7 @@ POST /webhooks/psp/{psp}          (from the PSP; signature header verified)
 - The caller generates a key per intended operation, typically derived from the business action (`order_8812:pay`), and sends it with every retry.
 - We store the key with a hash of the request and the eventual response, **in the same transaction** that creates the payment. Either both exist or neither does.
 - A retry with a completed key returns the stored response without doing anything.
-- A retry while the first request is still in progress gets `409`, and the caller retries later. The key row was inserted first, and the unique constraint stops two concurrent requests from both proceeding.
+- A retry while the first request is still in progress gets `409`, and the caller retries later. The claim is an `INSERT ... ON CONFLICT DO NOTHING` on the key, so the unique constraint, not a prior read, decides which of two concurrent requests proceeds.
 - A key reused with a different request body is rejected, which catches client bugs.
 - `order_id` is also unique on `payments`: a second safety net at the business level.
 
@@ -187,20 +190,26 @@ export async function createPayment(clientId: string, key: string, req: CreatePa
 
   // Phase 1: claim the key and create the payment in one transaction.
   const claimed = await db.tx(async tx => {
-    const existing = await tx.oneOrNone(
-      `SELECT request_hash, status, response FROM idempotency_keys WHERE client_id = $1 AND key = $2 FOR UPDATE`,
-      [clientId, key]);
-    if (existing) {
+    const paymentId = newId("pay");
+    // The INSERT is the claim. A concurrent request with the same key blocks here until the
+    // first transaction commits, then inserts nothing. (SELECT ... FOR UPDATE can't do this:
+    // there is no row to lock yet, so both requests would see "no key" and both proceed.)
+    const ins = await tx.exec(
+      `INSERT INTO idempotency_keys (client_id, key, request_hash, status, resource_id, expires_at)
+       VALUES ($1, $2, $3, 'in_progress', $4, now() + interval '7 days')
+       ON CONFLICT (client_id, key) DO NOTHING`, [clientId, key, hash, paymentId]);
+    if (ins.rowCount === 0) {
+      const existing = await tx.one(
+        `SELECT request_hash, status, response FROM idempotency_keys WHERE client_id = $1 AND key = $2`, [clientId, key]);
       if (existing.request_hash !== hash) return { reply: { status: 422, body: { error: "idempotency_key_reused_with_different_request" } } };
       if (existing.status === "completed") return { reply: existing.response };       // replay
       return { reply: { status: 409, body: { error: "idempotency_key_in_use" } } };
     }
-    const paymentId = newId("pay");
-    await tx.exec(`INSERT INTO idempotency_keys (client_id, key, request_hash, status, resource_id, expires_at)
-                   VALUES ($1, $2, $3, 'in_progress', $4, now() + interval '7 days')`, [clientId, key, hash, paymentId]);
     await tx.exec(`INSERT INTO payments (payment_id, order_id, amount_minor, currency, merchant_id, state, version)
                    VALUES ($1, $2, $3, $4, $5, 'created', 0)`,
-                  [paymentId, req.orderId, req.amountMinor, req.currency, req.merchantId]);   // order_id is UNIQUE
+                  [paymentId, req.orderId, req.amountMinor, req.currency, req.merchantId]);
+    // order_id is UNIQUE: the same order under a different key fails here, rolls back the key
+    // too, and is mapped to 409 with the existing payment_id.
     return { paymentId };
   });
   if ("reply" in claimed) return claimed.reply;
@@ -235,6 +244,7 @@ stateDiagram-v2
   requires_action --> authorizing: customer completed challenge
   authorizing --> authorized
   authorizing --> failed: declined
+  requires_action --> failed: challenge failed or abandoned
   authorizing --> unknown: timeout
   unknown --> authorized: status check / webhook
   unknown --> failed: status check / webhook
@@ -242,10 +252,13 @@ stateDiagram-v2
   authorized --> canceled: order cancelled (void)
   authorized --> expired: not captured in time
   capturing --> captured
+  capturing --> authorized: capture declined
   capturing --> unknown_capture: timeout
   unknown_capture --> captured
+  unknown_capture --> authorized: PSP has no capture
   captured --> partially_refunded
   captured --> refunded
+  partially_refunded --> partially_refunded: another partial refund
   partially_refunded --> refunded
   failed --> [*]
 ```
@@ -297,17 +310,32 @@ PSPs are external systems with their own timing:
 1. **Verify the signature** with the PSP's shared secret (an HMAC over the body and a timestamp, rejecting old timestamps). An unverified webhook is a way for anyone to mark their own payment as paid.
 2. **Store the raw event** in `psp_events`, keyed by the PSP's event ID. A duplicate delivery hits the primary key and is acknowledged without reprocessing.
 3. **Acknowledge quickly** with `200`. PSPs retry webhooks that time out or fail, so slow processing creates duplicate deliveries.
-4. **Process from a queue:** look up the payment by our reference, map the event to a state transition, and apply it with the conditional update. If the transition isn't allowed from the current state (stale or out-of-order), record that and move on.
+4. **Process from the table, not from a separate queue:** an event processor repeatedly claims rows with `processed_at IS NULL`, looks up the payment by our reference, maps the event to a state transition, applies it with the conditional update, and sets `processed_at`, all in one transaction. If the transition isn't allowed from the current state (stale or out-of-order), it records that and marks the row processed anyway.
+
+Publishing to a queue after the insert would be a dual write: if the publish failed, the PSP's retry would hit the duplicate check and be acknowledged, and the event would never be processed. With the stored row as the only record, a crash at any point leaves the row unprocessed, and the next pass picks it up.
 
 ```typescript
 export async function receiveWebhook(psp: string, rawBody: Buffer, headers: Headers): Promise<number> {
   if (!verifySignature(psp, rawBody, headers)) return 401;
   const ev = parseEvent(psp, rawBody);
-  const inserted = await db.exec(
+  await db.exec(
     `INSERT INTO psp_events (psp, event_id, payload, received_at) VALUES ($1, $2, $3, now())
      ON CONFLICT (psp, event_id) DO NOTHING`, [psp, ev.id, rawBody.toString()]);
-  if (inserted.rowCount === 1) await queue.publish("psp-events", { psp, eventId: ev.id });
-  return 200;                                     // acknowledged whether new or duplicate
+  return 200;                                     // acknowledged once stored, whether new or duplicate
+}
+
+// Event processor: runs continuously on each shard (woken by LISTEN/NOTIFY or a short poll).
+export async function processPspEvents(): Promise<void> {
+  await db.tx(async tx => {
+    const rows = await tx.many(
+      `SELECT psp, event_id, payload FROM psp_events WHERE processed_at IS NULL
+       ORDER BY received_at LIMIT 100 FOR UPDATE SKIP LOCKED`);       // workers don't collide
+    for (const row of rows) {
+      await applyPspEvent(tx, parseStoredEvent(row));                   // conditional transition + ledger + outbox
+      await tx.exec(`UPDATE psp_events SET processed_at = now() WHERE psp = $1 AND event_id = $2`,
+                    [row.psp, row.event_id]);
+    }
+  });
 }
 ```
 
@@ -386,8 +414,8 @@ export async function post(tx: Tx, txnId: string, kind: string, sourceRef: strin
 
 **Hot accounts.** `fee_revenue` and `psp_receivable` appear in nearly every capture: up to 2,000 updates a second on one balance row at peak, serialised by row locks. Options:
 
+- **Split the account** into per-shard accounts (`fee_revenue@shard_07`), which the sharding above already requires, and within a busy shard into slots (`fee_revenue@shard_07#0..15`), posting to a random slot. Reads sum the slots (the sharded-counter idea, 5.18).
 - **Don't maintain a cached balance** for internal accounts that have no "must not go negative" guard. Compute them from entries in periodic roll-ups.
-- **Split the account into slots** (`fee_revenue#0..15`), posting to a random slot, and sum slots to read (the sharded-counter idea, 5.18).
 - Seller accounts are naturally spread, so they don't need this.
 
 **Immutability enforced.** The ledger tables grant `INSERT` and `SELECT` only. Corrections are reversing transactions with a reference to the original. Some teams also chain a hash of each transaction to the previous one, so tampering is detectable.
@@ -428,16 +456,16 @@ Our database records what we **believe** happened. The PSP's settlement reports 
 - **Fixes are new ledger transactions,** never edits, so the history shows the original record, the break and the correction.
 - **Metrics:** count and value of open breaks by type and age. A rising number is often the first sign of a bug in the payment flow or a change at a PSP.
 
-**Settlement posting.** The settlement report is also how `psp_receivable` gets cleared: each batch produces the "PSP settles to our bank" transaction, so after matching, `psp_receivable` should equal exactly the captures not yet settled. If it doesn't, something is missing.
+**Settlement posting.** The settlement report is also how `psp_receivable` gets cleared: each batch produces the "PSP settles to our bank" transaction, posted on each shard for the lines that belong to that shard's payments, so every ledger transaction stays local to one shard. After matching, `psp_receivable` should equal exactly the captures not yet settled. If it doesn't, something is missing. The bank-side check then compares the batch's net deposit with the sum of those per-shard postings.
 
-### Payouts to sellers
+### Payouts to sellers (if asked)
 
 - Each day, a payout job computes each seller's available balance: `merchant_payable` minus amounts still in a holding period (for refund and chargeback risk) and any reserves.
 - It creates a `payout` record and the ledger transaction (debit `merchant_payable`, credit `bank_cash`, or credit a `payouts_in_transit` account until the bank confirms), with a deterministic ID per merchant and period, so a rerun of the job doesn't pay twice.
 - Payout instructions go to the bank or payout partner with the payout ID as the idempotency key. Returns (a closed bank account) come back as events and reverse the transaction.
 - Payouts are reconciled against bank statements like everything else.
 
-### Security and compliance
+### Security and compliance (if asked)
 
 - **Card data never touches our servers.** The checkout page uses the PSP's hosted fields or SDK, which send the card number directly to the PSP and give us a token. This keeps our systems largely out of PCI DSS scope.
 - **Least privilege:** only the payment service can call PSPs; ledger tables are insert-only; production access is audited.
@@ -489,6 +517,8 @@ Our database records what we **believe** happened. The PSP's settlement reports 
 - **Trusting the browser's return URL** after 3-D Secure.
 - **Read-then-write state checks** instead of conditional updates.
 - **Failing over to a second PSP** while the first attempt's outcome is unknown.
+- **Storing a webhook and then publishing it to a queue** as two writes, so a failed publish loses an event the PSP thinks was delivered.
+- **A ledger in a separate database** from the payment state, while claiming the two commit together.
 
 ## Interview Questions
 
@@ -512,7 +542,7 @@ The trap: Updating balances in place instead of appending ledger entries.
 
 **Q (High): Can you rely on PSP webhooks to learn payment outcomes?**
 
-Answer: Use them, but don't rely on them alone. Verify each webhook's signature, store it by event ID so duplicates are ignored, acknowledge fast, and apply it through the state machine, which ignores out-of-order or stale events. Webhooks still get lost or delayed, so a poller checks payments stuck in pending states after a few minutes, and a daily reconciliation matches every captured, refunded and settled transaction against the PSP's settlement report and the bank statement. Every mismatch becomes a tracked break.
+Answer: Use them, but don't rely on them alone. Verify each webhook's signature, store it by event ID so duplicates are ignored, acknowledge fast, and have a processor apply every stored row not yet marked processed through the state machine, which ignores out-of-order or stale events. Webhooks still get lost or delayed, so a poller checks payments stuck in pending states after a few minutes, and a daily reconciliation matches every captured, refunded and settled transaction against the PSP's settlement report and the bank statement. Every mismatch becomes a tracked break.
 
 The trap: Trusting provider callbacks with no reconciliation.
 
@@ -542,7 +572,7 @@ The trap: Floating-point amounts, or mixing currencies in one balance.
 
 **Q (Medium): How do partial refunds work?**
 
-Answer: A refund is its own resource with an idempotency key. The payment service checks, inside the transaction, that `refunded_minor + amount <= captured_minor` using a conditional update. It records a refund attempt, calls the PSP with the attempt ID as its key, and on success posts a reversing ledger transaction (debit `merchant_payable` and `fee_revenue` proportionally, credit `psp_receivable`) and moves the payment to `partially_refunded` or `refunded`. Refund webhooks and settlement lines are reconciled like captures.
+Answer: A refund is its own resource with an idempotency key. The payment service checks, inside the transaction, that `refunded_minor + amount <= captured_minor` using a conditional update. It records a refund attempt, calls the PSP with the attempt ID as its key, and on success posts a reversing ledger transaction (debit `merchant_payable` and `fee_revenue` proportionally, credit `psp_receivable`) and moves the payment to `partially_refunded` or `refunded`. If the PSP definitely declines the refund, a compensating update subtracts the reserved amount from `refunded_minor` again; if the outcome is unknown, the reservation stays until the attempt is resolved. Refund webhooks and settlement lines are reconciled like captures.
 
 The trap: Refunding without checking the remaining refundable amount atomically, so concurrent refunds exceed the capture.
 

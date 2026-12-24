@@ -7,8 +7,7 @@
 | Dual-write problem | Writing to the database and publishing to a broker as two separate steps: a crash or failure between them leaves the two permanently disagreeing |
 | Transactional outbox | Write the event to an `outbox` table in the same database transaction as the change; a separate relay publishes it afterwards. Both happen or neither does |
 | Change data capture (CDC) | Read committed changes from the database's own log (Postgres WAL, MySQL binlog) and publish them as events, usually with Debezium into Kafka |
-| Guarantees | At-least-once and ordered per key, if the relay publishes in commit order keyed by entity ID. Consumers must deduplicate |
-| Uses | Keeping search indexes, caches, warehouses and other services' copies in sync with the database |
+| Guarantees and uses | At-least-once, and ordered per entity when events are keyed by entity ID and each entity's events are published in commit order. Consumers must deduplicate. Used to keep search indexes, caches, warehouses and other services' copies in sync |
 | Biggest traps | Writing to the database and publishing to Kafka as two steps and hoping both succeed; publishing before the transaction commits; consumers that can't handle redelivery |
 
 ## What Is This?
@@ -73,6 +72,7 @@ The outbox table:
 ```sql
 CREATE TABLE outbox (
   id            BIGSERIAL PRIMARY KEY,
+  aggregate_type TEXT       NOT NULL,          -- 'order'; Debezium's outbox router picks the topic from it
   aggregate_id  TEXT        NOT NULL,          -- e.g. the order ID; becomes the Kafka key
   event_type    TEXT        NOT NULL,          -- 'OrderPlaced'
   event_id      UUID        NOT NULL UNIQUE,   -- consumers deduplicate on this
@@ -90,7 +90,7 @@ async function placeOrder(cmd: PlaceOrder) {
   return db.transaction(async (tx) => {
     const order = await insertOrder(tx, cmd);
     await tx.query(
-      `INSERT INTO outbox (aggregate_id, event_type, event_id, payload) VALUES ($1, $2, $3, $4)`,
+      `INSERT INTO outbox (aggregate_type, aggregate_id, event_type, event_id, payload) VALUES ('order', $1, $2, $3, $4)`,
       [order.id, "OrderPlaced", randomUUID(), { orderId: order.id, items: order.items, total: order.total }],
     );
     return order; // the event exists if and only if the order does
@@ -103,6 +103,10 @@ The relay can be built in two ways.
 **1. A polling publisher.** A process reads unpublished rows in order, publishes them, and marks them published:
 
 ```typescript
+// kafkajs leaves idempotence off by default (it's the Java client that turned it on in Kafka 3.0).
+// One request in flight keeps retries from reordering batches.
+const producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 });
+
 async function relayOnce(batchSize = 500) {
   await db.transaction(async (tx) => {
     // Lock the batch so a second relay instance (standing by for failover) can't publish the same rows.
@@ -128,17 +132,19 @@ async function relayOnce(batchSize = 500) {
 }
 ```
 
-Run it in a loop (every few hundred milliseconds, or woken by Postgres `LISTEN/NOTIFY`), and delete published rows after a retention period, ideally by dropping time-based partitions rather than running big deletes.
+Run it in a loop (every few hundred milliseconds, or woken by Postgres `LISTEN/NOTIFY`), and delete published rows after a retention period, ideally by dropping time-based partitions rather than running big deletes. This version holds the row locks and an open transaction across the Kafka call, which is simple but means a slow broker keeps a transaction open (and holds back vacuum); at higher volume, claim rows with a short transaction and a lease column instead.
 
-**2. CDC on the outbox table.** Instead of polling, point a CDC connector at the outbox table. Debezium has an outbox event router for exactly this: it reads inserts into the outbox from the log, routes each to a topic by event type, uses the aggregate ID as the key, and the application can delete outbox rows immediately after inserting them (the log still has the insert). This gives commit-order publishing with no polling load.
+**2. CDC on the outbox table.** Instead of polling, point a CDC connector at the outbox table. Debezium has an outbox event router for exactly this: it reads inserts into the outbox from the log, routes each to a topic by aggregate type (by default `outbox.event.<aggregatetype>`; column names are mapped in its configuration), uses the aggregate ID as the key, and the application can delete outbox rows immediately after inserting them (the log still has the insert). This gives commit-order publishing with no polling load.
 
 ### Pitfalls in polling relays
 
 **IDs aren't commit order.** A sequence assigns `id` at insert time, but transactions commit in a different order. Transaction A takes id 100, transaction B takes id 101; B commits first. A relay that tracks "highest id published" and queries `WHERE id > 101` next time will never see 100 when A commits a moment later. That row is skipped forever. Track **which rows are unpublished** (the `published_at IS NULL` column above), not a high-water mark, or use CDC, which reads in commit order.
 
+**Per-entity order relies on the entity's row lock.** A polling relay publishes in id order, not commit order. For one order the two agree only because concurrent transactions on that order serialize on its row: the second waits for the first to commit before it inserts its outbox row and takes a later id. That holds if every transaction locks the aggregate's row (updates it, or `SELECT ... FOR UPDATE`) before inserting into the outbox. An event written without touching the entity's row has no such guarantee.
+
 **Parallel relays break ordering.** Several relay workers with `FOR UPDATE SKIP LOCKED` scale throughput, but two events for the same order can then be published by different workers in either order. Either run one active relay (with a standby taking over via leader election, 7.4), or partition the work by a hash of `aggregate_id` so each entity's events always go through the same worker.
 
-**The producer itself can reorder.** If the Kafka producer retries a failed batch while a later batch succeeds, records can land out of order. Enable the idempotent producer (the default since Kafka 3.0), which preserves order within a partition across retries.
+**The producer itself can reorder.** If the Kafka producer retries a failed batch while a later batch succeeds, records can land out of order. Enable the idempotent producer, which preserves order within a partition across retries. It's the default in the Java client since Kafka 3.0, but opt-in in kafkajs and librdkafka-based clients, as in the code above.
 
 ### Change data capture from the log
 
@@ -196,7 +202,7 @@ They combine well: CDC on the outbox table gives designed events with log-order 
 
 Both approaches give the same guarantees, and consumers must be written for them:
 
-- **At-least-once delivery.** A relay or connector that crashes after publishing but before recording its progress republishes on restart. Every consumer must be idempotent: deduplicate by `event_id` in an inbox table in the same transaction as the effect, or apply changes only if their version is newer than what's stored (7.6).
+- **At-least-once delivery.** A relay or connector that crashes after publishing but before recording its progress republishes on restart. Every consumer must be idempotent: deduplicate by `event_id` in a dedup table (sometimes called an inbox) in the same transaction as the effect, or apply changes only if their version is newer than what's stored (7.6).
 - **Ordered per key, not globally.** Events for one order arrive in commit order if they share a partition key. Events for different orders, or from different tables, have no defined order between them. A consumer that joins data from two topics must handle seeing the child before the parent.
 - **Version checks fix late or replayed events.** Include the row's version (or the log position) in each event, and have consumers write with `WHERE version < $incoming`, so an older event never overwrites newer state, even after a replay.
 
@@ -223,7 +229,7 @@ Both approaches give the same guarantees, and consumers must be written for them
 ## Numbers to Know
 
 - Polling relay latency: roughly the polling interval, typically 100 ms to 1 second; CDC usually adds tens to hundreds of milliseconds end to end.
-- Kafka idempotent producer: on by default since Kafka 3.0; preserves per-partition order across retries.
+- Kafka idempotent producer: on by default in the Java client since Kafka 3.0 (opt-in in kafkajs and librdkafka); preserves per-partition order across retries.
 - WAL retained by a stalled replication slot: the database's whole write volume since the slot's last confirmed position. A primary writing 50 MB/s accumulates about 4 TB a day.
 - Outbox growth: one row per event; at 1,000 events/s, 86 million rows a day if never cleaned up.
 
@@ -249,7 +255,7 @@ The trap: writing to the database and publishing to Kafka as two steps and hopin
 
 **Q (High): How does the outbox relay guarantee nothing is lost, and what does that imply for consumers?**
 
-Answer: The event row commits with the business change, so it exists exactly when the change does. The relay reads unpublished rows, publishes them, and only then marks them published. If it crashes anywhere before marking, the rows are still unpublished and get published again on restart. So nothing is lost, but duplicates are normal. Consumers must be idempotent: record the event ID in a processed-events table in the same transaction as their effect and skip repeats, or apply changes only when the event's version is newer than what they've stored.
+Answer: The event row commits with the business change, so it exists exactly when the change does. The relay reads unpublished rows, publishes them, and only then marks them published. If it crashes anywhere before marking, the rows are still unpublished and get published again on restart. So nothing is lost, but duplicates are normal. Consumers must be idempotent: record the event ID in a dedup table in the same transaction as their effect and skip repeats, or apply changes only when the event's version is newer than what they've stored.
 
 The trap: consumers that can't handle redelivery, double-applying effects after a relay restart.
 

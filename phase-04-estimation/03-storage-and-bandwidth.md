@@ -6,7 +6,7 @@
 |---|---|
 | Base formula | Size per item × count of items × retention period |
 | Replication overhead | Multiply by replication factor (commonly 3x) |
-| Index overhead | Add 10–30%+ depending on how many indexes |
+| Index overhead | Add 10–30%+ of raw size in total, more with several or wide indexes |
 | Hot vs cold | Hot data on expensive fast storage; cold data on cheap slow storage |
 | Ingress vs egress | Data coming in vs data going out — usually priced and capacity-planned separately |
 
@@ -25,24 +25,24 @@ Storage and bandwidth cost real money and have real physical limits — this est
 ### The base formula
 
 ```
-Total storage = size per item × number of items × retention period (if growth-based)
+Total storage = size per item × items per day × retention in days
 ```
 
-Example: a chat app storing messages, each averaging 200 bytes (text + metadata), with 50 million messages sent per day, retained for 5 years: 200 bytes × 50,000,000/day × 365 days × 5 years ≈ 200 × 91,250,000,000 ≈ 18.25 TB of raw message data over 5 years.
+Example: a chat app with 50 million daily users each sending 40 messages a day, so 2 billion messages a day, each averaging 100 bytes (text + metadata), retained for 5 years (the same inputs as the chat example in 4.5): 100 bytes × 2,000,000,000/day = 200 GB/day; × 365 days × 5 years ≈ 365 TB of raw message data over 5 years.
 
 ### Replication and index overhead
 
 Raw data size is never the actual storage requirement:
 
 - **Replication**: data is typically stored on multiple nodes for durability and availability (3.3) — a replication factor of 3 (common default) means actual storage need is 3x the raw data size.
-- **Indexes**: databases add indexes to support fast lookups, and each index itself consumes storage proportional to the indexed field(s) across every row — a reasonable rule of thumb is to add 10-30%+ on top of raw data size per meaningful index, more for several indexes or indexes on large fields.
+- **Indexes**: databases add indexes to support fast lookups, and each index itself consumes storage proportional to the indexed field(s) across every row — a reasonable rule of thumb is to add 10-30%+ of raw data size in total, more for several indexes or indexes on large fields. Small rows suffer most, because each index entry costs about the same however small the row is.
 
-Continuing the example: 18.25 TB raw × 3 (replication) ≈ 54.75 TB, then +20% for indexes ≈ ~65.7 TB actual storage needed — more than 3.5x the raw number, which is exactly the kind of gap that matters for a sizing decision.
+Continuing the example: 365 TB raw × 3 (replication) ≈ 1.1 PB, then +20% for indexes ≈ ~1.3 PB actual storage needed — more than 3.5x the raw number. That gap is the difference between "a few large database servers" and "a sharded cluster of dozens", which is the decision the estimate exists to make.
 
 ```mermaid
 graph LR
-  R["Raw data: 18.25 TB"] --> Rep["× 3 replication: ~54.75 TB"]
-  Rep --> Idx["+ ~20% indexes: ~65.7 TB"]
+  R["Raw data: 365 TB"] --> Rep["× 3 replication: ~1.1 PB"]
+  Rep --> Idx["+ ~20% indexes: ~1.3 PB"]
 ```
 
 ### Five-year growth
@@ -51,7 +51,7 @@ Retention and growth need to be projected forward, not just computed for today's
 
 ### Hot vs cold data
 
-Not all stored data is accessed at the same rate. **Hot data** (recent, frequently accessed — recent messages, recent orders) justifies fast, more expensive storage (SSD-backed databases, in-memory caches). **Cold data** (old, rarely accessed — year-old chat history, archived logs) can move to far cheaper storage tiers (object storage with infrequent-access pricing, or archival tiers) at the cost of higher retrieval latency, which is usually fine since it's rarely retrieved. This split can dramatically cut the *cost* of a given total storage estimate, even though it doesn't change the raw byte count (3.8 covers the cost-tiering decision in more depth).
+Not all stored data is accessed at the same rate. **Hot data** (recent, frequently accessed — recent messages, recent orders) justifies fast, more expensive storage (SSD-backed databases, in-memory caches). **Cold data** (old, rarely accessed — year-old chat history, archived logs) can move to far cheaper storage tiers (object storage with infrequent-access pricing, or archival tiers) at the cost of higher retrieval latency, which is usually fine since it's rarely retrieved. Cheaper tiers have their own charges: a fee per GB retrieved, a minimum storage period (often 30–180 days) billed even if you delete early, and on deep archive tiers, retrievals that take hours. Data that is read back often belongs on a warmer tier. This split can dramatically cut the *cost* of a given total storage estimate, even though it doesn't change the raw byte count (3.8 covers the cost-tiering decision in more depth).
 
 ### Ingress vs egress for bandwidth
 
@@ -61,7 +61,16 @@ The same type of estimate applies to network bandwidth, using request rate (4.2)
 Bandwidth ≈ requests/sec × average payload size
 ```
 
-**Ingress** (data coming into the system — uploads, writes) and **egress** (data leaving — downloads, responses, cross-region replication) are usually estimated and often priced separately, and can have very different volumes: a video platform's egress (serving video to many viewers) vastly exceeds its ingress (creators uploading), while a backup/storage service might see the reverse. Conflating the two into a single "bandwidth" number misses that asymmetry and the different cost/capacity implications of each direction.
+**Ingress** (data coming into the system — uploads, writes) and **egress** (data leaving — downloads, responses, cross-region replication) are usually estimated and often priced separately, and can have very different volumes: a video platform's egress (serving video to many viewers) vastly exceeds its ingress (creators uploading), while a backup/storage service might see the reverse. Conflating the two into a single "bandwidth" number misses that asymmetry and the different cost/capacity implications of each direction. Major clouds generally don't charge for ingress but do charge for egress to the internet, typically a few cents to about ten cents per GB depending on volume.
+
+Worked example: an image service serves 5,000 images a second at peak, averaging 100 KB each.
+
+```
+Egress = 5,000 /s × 100 KB = 500 MB/s = 500 × 8 = 4,000 Mb/s = 4 Gbps
+Per month (average ≈ peak ÷ 3) ≈ 167 MB/s × 2.6 million s ≈ 430 TB
+```
+
+4 Gbps at peak fits a single 10 Gbps network interface on paper but leaves little room, and 430 TB a month at a few cents per GB is tens of thousands of dollars. Both point to a CDN: it takes most of the bytes off the origin and is cheaper per GB at volume. Uploads for the same service might be 50 a second × 2 MB = 100 MB/s = 0.8 Gbps, so ingress is a fifth of egress here; for video, where each upload is watched many times, egress outweighs ingress by hundreds of times (4.5).
 
 **Check yourself:** For a video streaming service, would you expect ingress or egress to dominate, and by roughly how much?
 
@@ -72,7 +81,8 @@ Over-provisioning storage (sizing conservatively above the estimate) costs money
 ## Numbers to Know
 
 - Replication factor: commonly 3x for durability-critical data.
-- Index overhead: rough rule of thumb, 10-30%+ depending on index count and size.
+- Index overhead: rough rule of thumb, 10-30%+ of raw size in total, depending on index count and size.
+- Egress to the internet: a few cents to about ten cents per GB on major clouds; ingress usually free.
 - Seconds in a day (86,400) and powers-of-two conversions (4.1) underpin every multiplication here.
 
 ## Gotchas
@@ -105,7 +115,7 @@ The trap: forgetting replication and indexes on the parts where you pay for them
 
 **Q (Medium): Why does splitting data into hot and cold tiers reduce cost without reducing the total amount of data stored?**
 
-Answer: The split doesn't change the raw byte count — it changes *where* those bytes live. Hot (frequently accessed) data justifies fast, expensive storage because its access rate makes that cost worthwhile; cold (rarely accessed) data gets moved to far cheaper storage tiers that trade higher retrieval latency for much lower cost per byte — a trade that's essentially free in practice, since cold data is retrieved so rarely that the latency difference is almost never felt. The total data size is unchanged; only the cost per byte of storing it is reduced.
+Answer: The split doesn't change the raw byte count — it changes *where* those bytes live. Hot (frequently accessed) data justifies fast, expensive storage because its access rate makes that cost worthwhile; cold (rarely accessed) data gets moved to far cheaper storage tiers that trade higher retrieval latency for much lower cost per byte — a good trade as long as the data really is rarely read, because cold tiers charge per GB retrieved, bill a minimum storage period, and on archive tiers take hours to return data. Data that gets read back regularly costs more on a cold tier than on a warm one. The total data size is unchanged; only the cost per byte of storing it is reduced.
 
 The trap: treating a hot/cold tiering strategy as a way to reduce total data volume, when it's actually a cost-optimization on where identical data physically lives.
 

@@ -27,12 +27,23 @@ These are shared across all HTTP versions:
 
 | Method | Safe (no side effects) | Idempotent (repeat = same result) |
 |---|---|---|
-| GET, HEAD | Yes | Yes |
+| GET, HEAD, OPTIONS | Yes | Yes |
 | PUT, DELETE | No | Yes |
 | POST | No | No |
 | PATCH | No | Not guaranteed |
 
-"Safe" means the request shouldn't change server state at all (so it's fine to prefetch or retry freely). "Idempotent" means repeating it any number of times has the same effect as doing it once (so it's safe to retry after a timeout, since you don't know if the first attempt landed). POST is neither — retrying a POST can double-charge a card or create a duplicate order, which is exactly why idempotency keys exist at the application level for retryable POSTs. Status codes (2xx success, 3xx redirect, 4xx client error, 5xx server error) are likewise version-independent.
+"Safe" means the request shouldn't change server state at all (so it's fine to prefetch or retry freely). "Idempotent" means repeating it any number of times has the same effect as doing it once (so it's safe to retry after a timeout, since you don't know if the first attempt landed). POST is neither — retrying a POST can double-charge a card or create a duplicate order, which is exactly why idempotency keys exist at the application level for retryable POSTs. Status codes (2xx success, 3xx redirect, 4xx client error, 5xx server error) are likewise version-independent. The ones that matter in a design are the ones that tell a client or proxy whether to retry:
+
+| Code | Meaning | Retry? |
+|---|---|---|
+| 400, 404 | Bad request, no such resource | No: retrying sends the same mistake |
+| 401 / 403 | Not authenticated / authenticated but not allowed | No, until the credentials change |
+| 409 | Conflicts with current state (a version mismatch, a duplicate) | Only after re-reading the state |
+| 429 | Too many requests from this caller, often with a `Retry-After` header | Yes, after the delay it gives |
+| 500 | Unhandled error in the server | Only if the request is idempotent |
+| 502 | A proxy got an invalid response from the server behind it | Yes if idempotent |
+| 503 | Overloaded or down for maintenance, may carry `Retry-After` | Yes, with backoff |
+| 504 | A proxy gave up waiting for the server behind it | Only if idempotent: the server may have done the work |
 
 ### HTTP/1.1: keep-alive
 
@@ -44,15 +55,15 @@ HTTP/2 introduces streams: many logical requests share one TCP connection, inter
 
 ```mermaid
 graph TB
-  subgraph "HTTP/1.1 (6 connections)"
-    A1[Conn 1: Req A] 
+  subgraph h1["HTTP/1.1: 3 connections, one request each"]
+    A1[Conn 1: Req A]
     A2[Conn 2: Req B]
     A3[Conn 3: Req C]
   end
-  subgraph "HTTP/2 (1 connection, 3 streams)"
-    B1[Conn: Stream 1 - Req A]
-    B2[Conn: Stream 2 - Req B]
-    B3[Conn: Stream 3 - Req C]
+  subgraph h2["HTTP/2: 1 connection, 3 streams"]
+    B1[Stream 1: Req A]
+    B2[Stream 2: Req B]
+    B3[Stream 3: Req C]
   end
 ```
 
@@ -69,16 +80,16 @@ QUIC also supports **connection migration**: because a QUIC connection is identi
 ### The TLS 1.3 handshake
 
 1. Client sends a "hello" with supported ciphers and a key share.
-2. Server responds with its own key share, certificate, and a "finished" signal — at this point both sides can derive the shared session key.
+2. Server responds with its own key share, its certificate, a signature over the handshake made with the certificate's private key (CertificateVerify, which proves it owns the certificate), and a "finished" message. Both sides can now derive the shared session keys.
 3. Client sends "finished"; encrypted application data can now flow.
 
 This is one round trip (down from two in TLS 1.2). With session resumption (a pre-shared key from a prior connection), the client can send encrypted data in its very first message — 0-RTT.
 
-**0-RTT's trap**: a 0-RTT request can be replayed by an attacker who captures it (there's no handshake freshness to prevent replay on that first flight). It's only safe to send idempotent requests (a GET) as 0-RTT; a non-idempotent request (a POST placing an order) sent via 0-RTT could be replayed and executed twice.
+**0-RTT's trap**: a 0-RTT request can be replayed by an attacker who captures it (there's no handshake freshness to prevent replay on that first flight). It's only safe to send safe, idempotent requests (a GET with no side effects) as 0-RTT; a non-idempotent request (a POST placing an order) sent via 0-RTT could be replayed and executed twice. Servers add their own defences: single-use session tickets and replay windows that reject a repeated first flight, and, when an edge accepts early data on behalf of the origin, an `Early-Data: 1` header so the origin can refuse a risky request with `425 Too Early` and make the client resend it after the full handshake.
 
 ### Where TLS terminates
 
-TLS commonly terminates at a load balancer or CDN edge, not the application server — see 2.1 for why (offloading crypto work, centralizing certificate management). Traffic from there to the app server may continue in plaintext over a trusted internal network, or re-encrypt for compliance reasons (mutual TLS between internal services, common in a service mesh). Where TLS terminates is also where the request's true source IP needs to be forwarded explicitly (`X-Forwarded-For`), since the app server otherwise only sees the terminator's IP.
+TLS commonly terminates at a load balancer or CDN edge, not the application server — see 2.1 for why (offloading crypto work, centralizing certificate management). Traffic from there to the app server may continue in plaintext over a trusted internal network, or re-encrypt for compliance reasons (mutual TLS between internal services, common in a service mesh). The terminating hop is also the only place that can inspect the HTTP request, so path routing, caching and header-based rules all have to happen there or later. (The app seeing the proxy's IP instead of the client's is a separate issue: it comes from proxying the TCP connection, whether or not TLS ends there, and is solved with `X-Forwarded-For` or the PROXY protocol.)
 
 **Check yourself:** Why is 0-RTT safe for a GET but risky for a POST?
 
@@ -104,7 +115,7 @@ HTTP/3 isn't strictly better in every environment — some corporate networks an
 
 - "HTTP/2 removed head-of-line blocking" — only at the application layer; a single TCP connection underneath still blocks all multiplexed streams on packet loss.
 - Using 0-RTT for non-idempotent requests, which can be replayed by an attacker who captured the first flight.
-- Not saying where TLS terminates when discussing a design — it changes who sees plaintext traffic and who needs to forward the real client IP.
+- Not saying where TLS terminates when discussing a design — it decides who sees plaintext traffic, where certificates live, and which hop is the first that can route on the HTTP request.
 
 **Check yourself:** If an interviewer asks "does HTTP/2 fix head-of-line blocking?", what's the precise, qualified answer?
 
@@ -124,13 +135,13 @@ The trap: assuming idempotent means "returns the same response". A second DELETE
 
 **Q (Medium): What's unsafe about using TLS 1.3's 0-RTT for a POST request?**
 
-Answer: 0-RTT data is sent before the handshake confirms freshness with the server, using a resumed session key — which means an attacker who intercepts that first flight can replay it verbatim, and the server has no way to distinguish the replay from the original. For a safe, idempotent request (GET) a replay is harmless. For a non-idempotent request (POST placing an order, transferring funds) a replay can duplicate the side effect.
+Answer: 0-RTT data is sent before the handshake confirms freshness with the server, using a resumed session key — which means an attacker who intercepts that first flight can replay it verbatim, and the server has no way to distinguish the replay from the original. For a safe, idempotent request (GET) a replay is harmless. For a non-idempotent request (POST placing an order, transferring funds) a replay can duplicate the side effect. The fix is on both sides: clients send only safe requests as early data, and servers keep replay windows and refuse early data for anything else with `425 Too Early`, so the client resends it after the full handshake.
 
 The trap: enabling 0-RTT broadly for latency wins without restricting it to safe/idempotent requests.
 
 **Q (Medium): Where should TLS terminate in a typical production architecture, and what does that choice affect?**
 
-Answer: Usually at a load balancer or CDN edge, to centralize certificate management and offload crypto work from application servers. That choice determines whether traffic onward to the app server is plaintext (fine within a trusted private network, a compliance issue otherwise) and whether the app server needs the real client IP forwarded explicitly via a header, since it otherwise only sees the terminator's address.
+Answer: Usually at a load balancer or CDN edge, to centralize certificate management and offload crypto work from application servers. That choice determines whether traffic onward to the app server is plaintext (fine within a trusted private network, a compliance issue otherwise, in which case you re-encrypt or use mutual TLS), where private keys live and who must rotate certificates, and which hop is the first that can read the request to route, cache or apply rules. An L4 load balancer that passes TLS through can't route by path; an L7 one that terminates TLS can.
 
 The trap: describing an architecture without saying where TLS terminates, leaving "is traffic encrypted between the load balancer and the app server?" unanswered.
 
@@ -151,6 +162,8 @@ The trap: assuming more connections are always better for parallelism — under 
 - [ ] I can state, precisely, at which layer each HTTP version still has head-of-line blocking.
 - [ ] I can explain why 0-RTT is safe for some requests and unsafe for others.
 - [ ] I can say where TLS commonly terminates in a production stack and what that implies for the rest of the path.
+- [ ] I can say which status codes a client should retry, and why a 504 is not proof the work wasn't done.
+- [ ] I can explain how QUIC connection migration works and what a load balancer must do to support it.
 
 ## Links
 

@@ -6,8 +6,7 @@
 |---|---|
 | In transit | TLS on every hop, including traffic inside the data center; mTLS when both sides must prove who they are |
 | At rest | Disk or volume encryption protects lost hardware; application-level (field) encryption protects data from anyone who can query the database or read a backup |
-| Envelope encryption | Data is encrypted with a data key (DEK); the DEK is encrypted with a key-encryption key (KEK) held in a KMS that never releases it. Store the wrapped DEK next to the data |
-| Key rotation | Every ciphertext records which key version encrypted it; old versions stay available for decryption until everything is re-encrypted |
+| Envelope encryption and rotation | Data is encrypted with a data key (DEK); the DEK is encrypted with a key-encryption key (KEK) held in a KMS that never releases it. Store the wrapped DEK and the key version next to the data, and keep old versions for decryption until nothing uses them |
 | Secrets | Live in a secrets manager (Vault, AWS Secrets Manager), fetched at runtime by workload identity, short-lived where possible; never in git, images or logs |
 | Biggest traps | Secrets committed to git; rotating keys with no way to read data encrypted under old ones; data encrypted at rest but logged in plain text |
 
@@ -84,7 +83,7 @@ Turn on disk and storage encryption everywhere: it's free or close to it on ever
 
 Field-level encryption has costs: encrypted columns can't be searched, sorted or indexed normally. Two workarounds:
 
-- **Blind index:** store an HMAC of the value (with a separate key) next to the ciphertext. Exact-match lookups (`WHERE email_hmac = HMAC(?)`) work; range queries and partial matches don't.
+- **Blind index:** store an HMAC of the value (with a separate key per field) next to the ciphertext. Exact-match lookups (`WHERE email_hmac = HMAC(?)`) work; range queries and partial matches don't. It leaks equality: anyone who can read the table sees which rows share a value and how often, which matters for low-variety fields (a blind index on "country" or "blood type" is close to plaintext).
 - **Tokenization** (below), so most systems handle a meaningless token and only a small vault handles the real value.
 
 ### Envelope encryption with a KMS
@@ -119,13 +118,18 @@ const KEK_ID = "alias/customer-pii";
 
 type Envelope = { kekId: string; wrappedDek: string; iv: string; tag: string; data: string };
 
+// AAD must be byte-identical at encrypt and decrypt time. JSON.stringify depends on key insertion order,
+// so serialize the context canonically (sorted keys) instead.
+const aad = (context: Record<string, string>) =>
+  Buffer.from(JSON.stringify(Object.keys(context).sort().map((k) => [k, context[k]])));
+
 export async function encrypt(plaintext: Buffer, context: Record<string, string>): Promise<Envelope> {
   const dk = await kms.send(new GenerateDataKeyCommand({
     KeyId: KEK_ID, KeySpec: "AES_256", EncryptionContext: context, // e.g. { tenantId, table }
   }));
   const iv = randomBytes(12); // never reuse an IV with the same key under GCM
   const cipher = createCipheriv("aes-256-gcm", dk.Plaintext!, iv);
-  cipher.setAAD(Buffer.from(JSON.stringify(context))); // binds ciphertext to its context
+  cipher.setAAD(aad(context)); // binds ciphertext to its context (e.g. this tenant and table)
   const data = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   dk.Plaintext!.fill(0); // drop the plaintext key as soon as possible
   return {
@@ -140,9 +144,10 @@ export async function encrypt(plaintext: Buffer, context: Record<string, string>
 export async function decrypt(env: Envelope, context: Record<string, string>): Promise<Buffer> {
   const { Plaintext } = await kms.send(new DecryptCommand({
     CiphertextBlob: Buffer.from(env.wrappedDek, "base64"), EncryptionContext: context,
+    KeyId: KEK_ID, // pin the KEK from config, not from the stored record: a blob wrapped by any other key is refused
   }));
   const decipher = createDecipheriv("aes-256-gcm", Plaintext!, Buffer.from(env.iv, "base64"));
-  decipher.setAAD(Buffer.from(JSON.stringify(context)));
+  decipher.setAAD(aad(context));
   decipher.setAuthTag(Buffer.from(env.tag, "base64"));
   return Buffer.concat([decipher.update(Buffer.from(env.data, "base64")), decipher.final()]);
 }
@@ -299,7 +304,7 @@ The trap: replacing the key outright, so everything encrypted under the old one,
 
 Answer: First, disk-level encryption is transparent to anyone who can query the database, so SQL injection, leaked credentials, over-broad access, replicas and logical backups see plaintext; field-level encryption protects the sensitive columns. Second, the application makes copies: request and error logs, exception trackers, debug dumps, caches, queues, search indexes and analytics exports. Each needs redaction or encryption: log by allowlist, wrap sensitive values so they serialize as redacted, scrub in the log pipeline, keep tokens out of URLs, and apply the same classification to every store.
 
-The trap: data encrypted in the database but printed in plain text in logs and error reports.
+The trap: "nowhere, the disks are encrypted". That ignores anyone who can query the database, and the data encrypted at rest but printed in plain text in logs and error reports.
 
 **Q (Medium): Should traffic inside your data center or VPC be encrypted?**
 

@@ -5,8 +5,7 @@
 | | |
 |---|---|
 | The problem | Many requests compete for the same limited thing (a seat, a room-night, the last unit, the highest bid). Check-then-act in code lets two of them both win |
-| First choice | Let the database decide atomically: a conditional `UPDATE ... WHERE status = 'available'` (check rows affected), an atomic decrement with a floor, or a unique constraint |
-| Other tools | Optimistic concurrency (version column, retry) for low contention; row locks (`SELECT ... FOR UPDATE`) for multi-row decisions; exclusion constraints for date ranges |
+| Tools, in order | Let the database decide atomically first: a conditional `UPDATE ... WHERE status = 'available'` (check rows affected), a decrement with a floor, or a unique constraint. Then optimistic concurrency for low contention, row locks (`SELECT ... FOR UPDATE`) for multi-row decisions, exclusion constraints for date ranges |
 | Holds | Reserve an item for a few minutes while the user pays: a status plus `held_until`, treated as free once expired, and confirmed only by the holder |
 | Extreme contention | One writer per item through a partitioned queue, in-memory counters (Redis) in front of the database, and a virtual waiting room to meter arrivals |
 | Biggest traps | Check-then-act in application code; a distributed lock where one conditional UPDATE works; holds that never expire, so stock stays stuck |
@@ -76,7 +75,7 @@ async function buyOne(productId: string): Promise<boolean> {
 }
 ```
 
-The database evaluates the condition and applies the change under the row's lock, so concurrent updates to the same row are serialized: exactly one changes `available` to `booked`, and the rest match zero rows. No explicit lock, no retry loop, one round trip. This is the first tool to reach for whenever the decision involves a single row (6.6).
+The database evaluates the condition and applies the change under the row's lock, so concurrent updates to the same row are serialized: exactly one changes `available` to `booked`, and the rest match zero rows. No explicit lock, no retry loop, one round trip. (That's at read committed, the default. At repeatable read or serializable in Postgres, the losers get a serialization error instead of zero rows, and must be retried or reported the same way.) This is the first tool to reach for whenever the decision involves a single row (6.6).
 
 The same pattern covers many rules:
 
@@ -148,9 +147,11 @@ Two variants are particularly useful under contention:
 
 ```sql
 -- Assign any free seat in a section: concurrent buyers get different seats, nobody waits.
+-- A seat whose hold has lapsed counts as free here too, exactly as in hold() below.
 WITH s AS (
   SELECT id FROM seats
-   WHERE event_id = $1 AND section = 'B' AND status = 'available'
+   WHERE event_id = $1 AND section = 'B'
+     AND (status = 'available' OR (status = 'held' AND held_until < now()))
    ORDER BY row_num, seat_num
    LIMIT 1
    FOR UPDATE SKIP LOCKED
@@ -210,7 +211,7 @@ async function confirm(seatId: string, userId: string, paymentId: string): Promi
 }
 ```
 
-- **Expiry must not depend on a cleanup job running.** A background sweeper that resets expired holds to `available` keeps the data tidy and makes counts accurate, but correctness comes from the condition above, so a stalled sweeper never leaves stock stuck.
+- **Expiry must not depend on a cleanup job running.** A background sweeper that resets expired holds to `available` keeps the data tidy and makes counts accurate, but correctness comes from the condition above, so a stalled sweeper never leaves stock stuck. (A stock gate kept outside the database is the exception, covered below.)
 - **Confirm only if the hold is still yours and still valid,** checked atomically. If payment took longer than the hold, the confirm fails, and the payment must be voided or refunded (or the hold extended before charging).
 - **Hold length is a trade-off:** long enough for a normal checkout (5–15 minutes), short enough that abandoned holds return quickly during a sale. Show the countdown to the user.
 - **Limit holds per user** so one person (or bot) can't hold every seat.
@@ -255,7 +256,23 @@ export async function tryTake(productId: string): Promise<boolean> {
 }
 ```
 
-Redis here is a gate, not the record of truth: if a winner doesn't pay, the unit is returned (its hold expires); and the counter must be rebuilt from the database if Redis loses data.
+Redis here is a gate, not the record of truth, and it's a **second copy of the stock**. Lazy expiry makes an unpaid hold free again in the database, but nothing in that condition touches Redis: without a reconciler, every abandoned checkout permanently removes a unit from the gate, and the sale shows "sold out" with stock left. So this is the one place a background job is required:
+
+```typescript
+// Gate reconciler, every few seconds: expire lapsed holds in the database, then hand their units back to the gate.
+// A crash between the two steps loses a unit from the gate (under-selling, fixed by the audit), never oversells.
+async function returnExpiredHolds() {
+  const expired = await db.query(
+    `UPDATE stock_holds SET status = 'expired'
+      WHERE status = 'held' AND held_until < now()
+      RETURNING product_id`,
+  );
+  for (const { product_id } of expired.rows) await redis.incr(`stock:${product_id}`);
+}
+setInterval(() => returnExpiredHolds().catch((err) => log.warn("gate reconcile failed", err)), 5_000);
+```
+
+Correctness (never overselling) still doesn't depend on that job: confirmation checks the hold in the database. A stalled reconciler only under-sells. A periodic audit compares the gate with the database (units − sold − active holds) and alerts on drift, and the counter is rebuilt from the database if Redis loses data.
 
 ### Virtual waiting rooms
 
@@ -299,6 +316,7 @@ The general order: let the database enforce the rule (constraints, conditional u
 - **Check-then-act in application code.** Reading availability and then writing lets two requests both pass the check; default isolation doesn't stop it, and tests that run one request at a time never show it. Put the check in the write (a conditional update with rows-affected), use a constraint, or lock the rows first.
 - **A distributed lock where one conditional UPDATE works.** A Redis lock around a database update adds a hop, a dependency and lease-expiry races that need fencing tokens to be safe, while the database could enforce the rule atomically by itself. Reserve distributed locks for coordination across systems.
 - **Holds that never expire, so stock stays stuck.** Holds released only by the client, or by a cleanup job that can stall, leave inventory unavailable while nobody is buying. Store `held_until`, treat expired holds as available in the acquire condition, and confirm only holds that are still valid and owned.
+- **An in-memory stock gate with no reconciler,** so abandoned holds never return to it and the sale shows sold out with units left.
 - **Ignoring `rowCount`,** so a conditional update that matched nothing is reported as success.
 - **Holding a row lock across a payment call** or user think time.
 - **Booking a date range one night at a time outside a transaction,** leaving partial bookings.
@@ -327,11 +345,11 @@ Answer: Selecting a seat runs a conditional update setting `status='held', held_
 
 The trap: holds that never expire, because release depends on the client or on a cleanup job, so stock stays stuck.
 
-**Q (High): A flash sale has 10,000 units and expects 2 million requests in the first minute. How do you avoid overselling and survive the load?**
+**Q (High): A flash sale of 10,000 units sells out in 40 seconds behind a Redis stock gate. An hour later the database shows 1,800 units never paid for and still unsold, while the site says "sold out". What went wrong, and how would you design the sale end to end?**
 
-Answer: Meter arrivals with a waiting room that admits users at the rate checkout can handle, with bot defences and per-user limits. Gate stock with an atomic in-memory counter (a Redis decrement-if-positive), so only 10,000 requests win, each getting a short hold; everyone else is told immediately that it's sold out. Create orders from winners asynchronously, via a queue, at a rate the database can sustain, and return unpaid holds to the counter when they expire. The database records the truth, and the counter is rebuilt from it if Redis fails.
+Answer: Winners who abandoned checkout took a unit from the gate, and their holds expired lazily in the database, but nothing returned those units to Redis. The design: a waiting room admits users at the rate checkout can serve, with bot defences and per-user limits; the gate is an atomic decrement-if-positive, so only 10,000 requests win; each winner gets a database hold with `held_until`; a reconciler every few seconds marks lapsed holds expired and increments the gate for each; orders are created from confirmed holds through a queue at a rate the database sustains. An audit compares the gate with units minus sold minus active holds, and the gate is rebuilt from the database if Redis fails.
 
-The trap: decrementing stock in the relational database on every request at peak, so a single hot row serializes two million requests.
+The trap: "Holds expire on their own, so the stock comes back automatically." In the database it does; the gate is a separate copy of the stock that lazy expiry never touches.
 
 **Q (Medium): When would you use optimistic concurrency instead of locks?**
 

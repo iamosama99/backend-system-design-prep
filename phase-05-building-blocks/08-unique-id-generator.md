@@ -7,8 +7,7 @@
 | Auto-increment | 64-bit | Yes | One database | Bottleneck and single point of failure; leaks counts |
 | Ticket server / range allocation | 64-bit | Roughly | A counter, hit once per block | Gaps; ranges lost on crash; the counter must be highly available |
 | UUIDv4 | 128-bit | No | None | Random, so poor index locality as a primary key |
-| UUIDv7 | 128-bit | Yes (millisecond) | None | Larger than 64-bit; exposes creation time |
-| ULID | 128-bit | Yes (millisecond) | None | Same as UUIDv7, different encoding |
+| UUIDv7 / ULID | 128-bit | Yes (millisecond) | None | Larger than 64-bit; exposes creation time |
 | Snowflake | 64-bit | Yes (millisecond) | Unique machine IDs | Depends on clocks; needs machine ID assignment |
 
 ## What Is This?
@@ -31,7 +30,7 @@ ID design also has knock-on effects. IDs that increase over time keep B-tree ins
 
 - **Unique:** across all generators, forever, including after crashes and restarts.
 - **Sortable:** do IDs need to sort roughly by creation time? Exactly, or within a second?
-- **Size:** must they fit in 64 bits (a `BIGINT` column, a JavaScript-safe range concern, compact indexes)? Or are 128 bits fine?
+- **Size:** must they fit in 64 bits (a `BIGINT` column, compact indexes)? Or are 128 bits fine? Either way, IDs above 2^53 can't be held exactly in a JavaScript number.
 - **Throughput:** IDs per second overall and per generator, at peak.
 - **Availability:** can ID generation ever be the reason a write fails?
 - **Opaqueness:** is it acceptable for IDs to reveal creation time, volume or the generating machine?
@@ -67,7 +66,7 @@ Two problems: they're 16 bytes (36 characters as text), twice a `BIGINT`, which 
 
 ### UUIDv7 and ULID
 
-Both put a millisecond Unix timestamp in the top 48 bits and fill the rest with random bits (UUIDv7 has 74 random bits after the version and variant fields; ULID has 80). They're generated without coordination like UUIDv4, but they sort by creation time to the millisecond, so new inserts land at the end of the index. UUIDv7 is standardized (RFC 9562, 2024) and fits existing UUID columns and libraries; ULID is the same idea encoded as 26 Crockford base32 characters, which are URL-friendly and sort as strings. Within one millisecond, order is random unless the generator uses a monotonic counter in the random bits, which most libraries do.
+Both put a millisecond Unix timestamp in the top 48 bits and fill the rest with random bits (UUIDv7 has 74 random bits after the version and variant fields; ULID has 80). They're generated without coordination like UUIDv4, but they sort by creation time to the millisecond, so new inserts land at the end of the index. UUIDv7 is standardized (RFC 9562, 2024), fits existing UUID columns and libraries, and is generated natively by Postgres 18's `uuidv7()`; ULID is the same idea encoded as 26 Crockford base32 characters, which are URL-friendly and sort as strings. Within one millisecond, order is random unless the generator uses a monotonic counter in the random bits, which most libraries do.
 
 They're the easiest good default today when 128 bits are acceptable.
 
@@ -129,7 +128,7 @@ class SnowflakeGenerator {
 
 The IDs are sorted by time across machines to within clock skew (a few milliseconds), and strictly increasing per machine. Instagram used a variant generated inside Postgres, with a shard ID in place of the machine ID, so each ID also says which shard holds the row. Discord, Mastodon and others use Snowflake-style IDs.
 
-Two details matter in practice. JavaScript numbers are exact only up to 2^53, so 64-bit IDs must be sent to browsers as strings. And the epoch is fixed forever once IDs exist.
+Two details matter in practice. JavaScript numbers are exact only up to 2^53, so 64-bit IDs must be sent to browsers as strings. And the epoch is fixed forever once IDs exist. In Node, `waitUntil` spins and blocks the event loop; that's acceptable for the few milliseconds the code allows, and the reason it refuses rather than waits on large backward steps.
 
 ### Clock skew and the clock moving backwards
 
@@ -138,7 +137,7 @@ Snowflake relies on the local clock only moving forward. Clocks do jump: NTP cor
 - Remember the last timestamp used (as the code does) and never generate below it: wait out small backward steps, refuse to generate (and alert) on large ones.
 - Configure NTP to slew (adjust gradually) rather than step, and monitor clock offset.
 - On startup, persist or look up the last timestamp used, so a restart with a wrong clock can't reuse old timestamps.
-- Use a monotonic clock for elapsed time where possible (7.3).
+- Derive the timestamp from a monotonic clock: read the wall clock once at startup, then add elapsed time from a clock that never steps back (`process.hrtime.bigint()` in Node). Later NTP steps then can't move the generator backwards, at the cost of slowly drifting from wall time until the process restarts (7.3).
 
 Skew between machines doesn't cause duplicates, since machine IDs differ, but it makes cross-machine order approximate: an ID from a machine whose clock runs 5 ms fast can sort ahead of an ID created slightly earlier elsewhere. If exact global order matters, IDs alone can't provide it.
 
@@ -198,7 +197,7 @@ The bit layout, the per-millisecond sequence with waiting on overflow, the backw
 - **Clock steps backwards:** small steps are waited out; large ones stop generation on that instance and page someone, rather than risk duplicates.
 - **Lease store down:** running instances keep generating with their existing IDs; only new instances can't start.
 - **Out of machine IDs:** rebalance the bit layout (fewer sequence bits, more machine bits) before it happens, or generate IDs in a dedicated, smaller fleet.
-- **Hot spot:** time-ordered IDs make the newest rows cluster on one shard if the ID is also the range-shard key. Shard by a hash of the ID, or by another key such as user ID (6.8).
+- **Hot spot:** time-ordered IDs make the newest rows cluster on one shard if the ID is also the range-shard key. Shard by a hash of the ID, or by another key such as user ID (6.8). Don't shard by `id mod N`: the sequence resets to 0 every millisecond, so at low per-machine rates most IDs end in sequence 0, and with N a power of two up to 4,096 nearly every ID lands on the same shard. Use a real hash, or start each millisecond's sequence at a random value.
 
 ### Distinctive component
 

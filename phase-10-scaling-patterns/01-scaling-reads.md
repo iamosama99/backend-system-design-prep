@@ -8,7 +8,6 @@
 | Cache hit-ratio math | Database load = reads × (1 − hit ratio). Going from 90% to 99% hits cuts database reads 10×; a cold cache sends 100% back |
 | Read replicas | Multiply read capacity for queries that tolerate lag; do nothing for a slow query (it's slow on every replica) or for writes |
 | Read-your-writes | After a user writes, serve their reads from the primary (for a window, or until a replica reaches the write's log position), and delete the cache entry on every write |
-| Precomputed read models | Do the work at write time (denormalized tables, materialized views, timelines, counters, search indexes) so reads are simple lookups |
 | Biggest traps | Adding replicas before fixing a missing index; reading stale data from a replica right after a write; caching with no invalidation plan |
 
 ## What Is This?
@@ -114,7 +113,9 @@ What drives the hit ratio:
 | Versioned keys | Key includes a version (`product:42:v17`); bumping the version makes old entries unreachable | Complex objects built from many rows; also for CDN URLs |
 | Write-through | Write updates the cache and the database together | Data read immediately after writing, where a miss would hurt |
 
-Always keep a TTL as a safety net, even with explicit invalidation, so a missed delete heals itself eventually. Hot keys and stampedes (many concurrent misses on one key) are handled with request coalescing and early refresh (5.10, 10.3).
+Always keep a TTL as a safety net, even with explicit invalidation, so a missed delete heals itself eventually.
+
+**Cache layers.** Large systems stack caches: a small in-process cache on each app server (seconds of TTL, for the hottest keys, 10.3), a shared cache like Redis behind it (5.10), and a CDN in front for shared responses (Step 4). Misses compound: with hit ratios h₁ and h₂, the database sees R × (1 − h₁) × (1 − h₂). Each layer adds its own staleness, and the in-process layer is the hardest to invalidate, so it only suits data that can be a few seconds old. Hot keys and stampedes (many concurrent misses on one key) are handled with request coalescing and early refresh (5.10, 10.3).
 
 ### Step 3: read replicas
 
@@ -163,16 +164,23 @@ async function readPool(session: Session) {
 }
 
 async function updateProfile(session: Session, userId: string, changes: ProfileChanges) {
-  const { lsn } = await primary.tx(async (tx) => {
+  await primary.tx(async (tx) => {
     await tx.query("UPDATE users SET name = $2, bio = $3 WHERE id = $1", [userId, changes.name, changes.bio]);
-    return tx.queryOne("SELECT pg_current_wal_lsn()::text AS lsn");
   });
+  // Read the LSN only after COMMIT: inside the transaction the commit record isn't in the WAL yet,
+  // so a replica that has replayed "up to" an earlier LSN could still be missing this write.
+  const { lsn } = await primary.queryOne("SELECT pg_current_wal_lsn()::text AS lsn");
   session.lastWriteLsn = lsn;
   await cache.del(`user:${userId}`); // and invalidate the cache, or the cache serves the old value instead
 }
 ```
 
-**Caches have the same problem,** independently of replicas. If a write updates the database but the cache still holds the old value until its TTL, the user sees their old data. Delete (or update) the cache entry as part of every write path. Beware the subtle race where a cache refill reads from a lagging replica right after the delete and puts the old value back: refill the user's own data from the primary, or set short TTLs on entries filled from replicas.
+**Caches have the same problem,** independently of replicas. If a write updates the database but the cache still holds the old value until its TTL, the user sees their old data. Delete (or update) the cache entry as part of every write path. Two races can put the old value back after the delete:
+
+- **Refill from a lagging replica:** the delete happens, the next read misses, and the refill reads a replica that hasn't applied the write yet, so the old value is cached for the full TTL.
+- **A slow reader:** a reader reads the old row *before* the write, the writer updates and deletes the key, and only then does the reader store what it read.
+
+Fixes: refill the user's own data from the primary (or from a replica that has reached the write's LSN), delete the key a second time a moment after the write (a delayed double delete), or store entries with a version and refuse to overwrite a newer one. Short TTLs on entries filled from replicas limit the damage when all else fails.
 
 ### Step 4: CDN and edge caching
 
@@ -276,13 +284,13 @@ The trap: reading stale data from a replica right after a write, and assuming "r
 
 Answer: Look at access skew and freshness requirements. If a small set of keys gets most reads and some staleness is acceptable, a cache helps a lot. The math: database load is reads × (1 − hit ratio), so 90% cuts it 10× and 99% cuts it 100×, and average latency is roughly cache time plus the miss fraction times database time. Estimate hit ratio from the working set versus cache memory and from TTLs and update frequency. Then check the cold-cache case: can the database survive, or how will you warm and protect it?
 
-The trap: adding a cache without an invalidation plan or a plan for the database when the cache is empty.
+The trap: "Put Redis in front with a TTL" and stop there: caching with no invalidation plan (how stale each item may be, what clears it when the source changes) and no plan for the database when the cache is empty.
 
-**Q (Medium): How do you keep a cache consistent with the database?**
+**Q (Medium): Profiles are cached for 10 minutes and refilled from read replicas. The write path deletes the key, yet some users still see their old name for up to 10 minutes after an edit. Why?**
 
-Answer: Decide per data type how stale it may be, then choose: TTL alone for data where that staleness is fine; delete-on-write (update the database, then delete the key) as the default for user-edited data; event-driven invalidation from CDC when many services write the data; versioned keys for composite objects; write-through for data read immediately after writing. Keep a TTL on everything as a safety net. Watch races: a concurrent reader can refill the cache with old data between the write and the delete, so short TTLs, refilling from the primary, or version checks limit that window.
+Answer: The delete worked, but something refilled the key with the old value. Most likely the next read missed and loaded the profile from a replica that hadn't applied the update yet, so the stale row was cached for the full TTL. A second cause is a reader that fetched the old row before the write and stored it after the delete. Fix both together: refill the user's own data from the primary, or from a replica that has replayed the write's LSN; add a delayed second delete; or store entries with a version (or the row's `updated_at`) and never overwrite a newer one. Keep short TTLs on anything filled from replicas.
 
-The trap: caching with no invalidation plan, then flushing the whole cache whenever someone reports stale data.
+The trap: "We delete on every write, so the cache can't be stale", or lowering the TTL, which only shortens the window and does nothing about replica lag.
 
 **Q (Medium): When would you precompute a read model instead of caching?**
 

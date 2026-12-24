@@ -67,7 +67,7 @@ Raw content goes to a blob store as large compressed archive files (WARC-style),
 
 **Bandwidth.** 1,930 pages/s × 100 KB ≈ 193 MB/s ≈ 1.5 Gbps of downloads on average. Comfortable for a data center, but worth noting with compression (`Accept-Encoding: gzip, br`) and conditional requests on re-crawls, which return 304 Not Modified with no body.
 
-**DNS.** Each new host needs a lookup; tens of millions of distinct hosts a month means hundreds of lookups per second even with caching. A standard blocking resolver handling a few lookups at a time per thread would cap the whole crawler.
+**DNS.** First lookups are few: 50 million distinct hosts a month ÷ 2.6 million seconds ≈ 20 per second. Re-resolution is the bigger share. With about 30,000 hosts in rotation (the politeness math above) and cache entries expiring every few minutes, that's on the order of 100 lookups per second. Volume isn't the danger; latency is. A lookup through a public recursive resolver takes tens to hundreds of milliseconds, and a standard *blocking* resolver ties up a fetcher for each one. A crawler that resolves synchronously on the fetch path loses a large share of its fetchers to DNS waits. Hence a local caching resolver with an asynchronous client, and prefetching.
 
 **The frontier** holds billions of pending URLs: far more than memory, so it must be disk-backed with in-memory buffers at each queue's head and tail.
 
@@ -101,7 +101,7 @@ Raw content goes to a blob store as large compressed archive files (WARC-style),
 
 **Content fingerprint index** (key-value): `content_hash → canonical url_hash`, and a SimHash index for near-duplicate lookups.
 
-**Frontier** (disk-backed queues on each crawler node, for example in RocksDB or a log-structured queue): front priority queues and back per-host queues, described below.
+**Frontier** (front priority queues and back per-host queues, described below): served from disk-backed queues on each crawler node, for example in RocksDB. For durability, every change (new URLs, fetch results, host politeness state) is also appended to a **replicated log partitioned by host group** (5.11). That log is the source of truth: when a node dies, the new owner of a host group rebuilds its local queues from the log. The same log carries URLs forwarded from other nodes, so a forwarded batch isn't lost if the receiver is down.
 
 ## High-Level Design
 
@@ -197,15 +197,17 @@ export class Frontier {
 
   constructor(private front: PriorityFrontQueues, private hosts: HostStore, private backQueueCount: number) {}
 
+  // Invariant: a back queue is in the heap only while no fetcher holds it, and each host has at
+  // most one back queue. That is what makes "one connection per host" true by construction.
   async next(): Promise<{ url: UrlEntry; queue: BackQueue }> {
     for (;;) {
-      const q = this.heap.pop() ?? (await this.refill());
+      await this.fillBackQueues();                     // give free slots to new hosts
+      const q = await this.heap.popOrWait();           // removed from the heap: now held by this fetcher
       const wait = q.nextAllowedAt - Date.now();
       if (wait > 0) await sleep(wait);                 // politeness: never early
       const url = await q.urls.shift();
-      if (url) return { url, queue: q };               // q is out of the heap while fetching
-      this.byHost.delete(q.host);                      // empty: free it for another host
-      await this.refill();
+      if (url) return { url, queue: q };               // stays out of the heap until done()
+      this.byHost.delete(q.host);                      // empty: free the slot for another host
     }
   }
 
@@ -223,18 +225,17 @@ export class Frontier {
     this.heap.push(queue);                             // back in rotation only after the delay
   }
 
-  private async refill(): Promise<BackQueue> {
+  private async fillBackQueues(): Promise<void> {
     while (this.byHost.size < this.backQueueCount) {
       const url = await this.front.takeBiased();       // favors high priority, never starves low
+      if (!url) return;                                // front queues empty for now
       const existing = this.byHost.get(url.host);
-      if (existing) { await existing.urls.push(url); continue; }
+      if (existing) { await existing.urls.push(url); continue; } // the host keeps its one queue
       const q: BackQueue = { host: url.host, urls: DiskQueue.for(url.host), nextAllowedAt: Date.now() };
+      this.byHost.set(url.host, q);                    // claim the host before any await
       await q.urls.push(url);
-      this.byHost.set(url.host, q);
-      this.heap.push(q);
-      return q;
+      this.heap.push(q);                               // schedulable only once it has a URL
     }
-    return this.heap.popOrWait();
   }
 }
 ```
@@ -243,7 +244,7 @@ export class Frontier {
 
 **Prioritization** inputs: link-based importance (a PageRank-like score from the link graph), the host's overall quality, the URL's depth from the host's home page, whether it's in a sitemap, and for re-crawls, how likely it is to have changed. High-priority URLs (news home pages) are re-crawled every few minutes; obscure, stable pages every few months.
 
-**Persistence.** The frontier is billions of URLs. Each queue is a disk-backed FIFO with an in-memory buffer at its head (for fetchers) and tail (for new URLs). The heap and host state are checkpointed regularly, so a restarted node resumes where it left off.
+**Persistence.** The frontier is billions of URLs. Each queue is a disk-backed FIFO with an in-memory buffer at its head (for fetchers) and tail (for new URLs). Changes are appended to the replicated log described under the schema, and the heap and host state are checkpointed to it regularly. A restarted node, or a node taking over a dead node's hosts, replays from the last checkpoint.
 
 ### Distributing work by host
 
@@ -344,7 +345,7 @@ No single rule catches all of them, so the defenses are layered:
 
 The novelty rate is the most general: for each host and URL pattern (the URL with numbers and IDs replaced by placeholders, like `/calendar?month=*`), track how often recent fetches yielded content not seen before. When it falls below a threshold, cut that pattern's priority and budget sharply. A calendar's later months are near-identical empty pages, so the pattern shuts itself off after a few dozen fetches rather than millions.
 
-### Re-crawling and freshness
+### Re-crawling and freshness (if asked)
 
 A one-time crawl is easy; keeping billions of pages fresh is the ongoing job:
 
@@ -384,7 +385,7 @@ The throughput bottleneck is usually not CPU or bandwidth but **the number of di
 ## Trade-offs
 
 - **Partition by host vs by URL:** host partitioning makes politeness local and keeps robots.txt and DNS caches effective. The cost is uneven load from giant hosts and link forwarding between nodes.
-- **Bloom filter vs an exact seen set:** a Bloom filter is an order of magnitude smaller. The cost is skipping about 1% of new URLs, acceptable for a crawler because important pages are rediscovered via other links.
+- **Bloom filter vs an exact seen set:** a Bloom filter is about six times smaller than a set of 64-bit hashes (37.5 GB versus about 240 GB). The cost is skipping about 1% of new URLs, acceptable for a crawler because important pages are rediscovered via other links.
 - **Adaptive delays vs fixed rate per host:** waiting a multiple of the last fetch time backs off automatically from struggling servers. The cost is slower crawling of slow sites.
 - **SimHash near-dup detection vs exact hashes only:** catches pages that differ only in boilerplate, at the cost of extra indexes and occasional false matches.
 - **Disk-backed frontier vs in-memory:** needed at billions of URLs. The cost is I/O, hidden by buffering each queue's head and tail in memory.
@@ -406,19 +407,19 @@ The throughput bottleneck is usually not CPU or bandwidth but **the number of di
 
 Answer: Make it structural. All URLs of a host live on one crawler node, chosen by consistent hashing of the registered domain. In that node's frontier, each host has one back queue at a time, and a min-heap holds each queue's next allowed fetch time. A fetcher takes a host out of the heap while fetching, so there's at most one connection per host, and puts it back with a delay: at least the robots.txt crawl-delay, at least a minimum like a second, and about ten times the last fetch duration. On 429 or 503 it backs off exponentially and honors Retry-After. A per-IP limiter covers shared hosting, and operators can lower any host's rate instantly.
 
-The trap: Hammering one host by spreading its URLs across many fetchers or nodes that are each polite alone but not together.
+The trap: "Each worker waits a second between requests to the same site." With 50 workers sharing the site's URLs, the site still gets 50 concurrent connections.
 
 **Q (High): The same article is reachable through dozens of URLs. How do you avoid crawling and storing it dozens of times?**
 
 Answer: Two layers. Before enqueueing, normalize URLs: lowercase the host, drop default ports and fragments, resolve relative paths, sort query parameters and strip tracking and session parameters, then check the seen set. Use `rel=canonical` when pages declare it. After fetching, dedup content: an exact hash of the normalized body catches identical pages, and SimHash fingerprints within a small Hamming distance catch near-duplicates that differ only in ads or timestamps. Duplicates are recorded as pointing to the canonical page, not stored, and re-crawled less often.
 
-The trap: Deduplicating only by exact URL string, so the same content is crawled under every variant.
+The trap: "Keep a set of URLs already crawled." Exact strings miss tracking parameters, reordered queries and print views, so the same article is fetched and stored dozens of times.
 
 **Q (High): A site has a calendar with a "next month" link on every page. What stops the crawler?**
 
 Answer: Layered trap defenses. Basic limits on URL length, path depth and repeated segments catch some traps. Every host has a page budget proportional to its importance. Most important is a novelty rate per host and URL pattern (the URL with numbers replaced by placeholders): track how many recent fetches produced new content. Calendar pages beyond the real events are near-duplicates, so the pattern's novelty drops toward zero within a few dozen fetches, and its priority and budget are cut. A random-path probe detects hosts that return 200 for anything.
 
-The trap: No protection against infinite URL spaces, so one calendar consumes millions of fetches.
+The trap: "The seen-URL set stops loops." Every calendar month is a new URL, so the seen set never fires and one site uses up millions of fetches.
 
 **Q (High): How do you split the crawl across 50 machines?**
 
@@ -452,7 +453,7 @@ The trap: Re-crawling everything on a fixed cycle, wasting most bandwidth on pag
 
 **Q (Medium): You use a Bloom filter for seen URLs. What happens on a false positive, and is that OK?**
 
-Answer: A false positive says a URL was seen when it wasn't, so that new URL is skipped. At 1% false positives, about one in a hundred new URLs is missed this crawl. That's acceptable because important pages are linked from many places and are likely rediscovered through another link or the next cycle, and the filter is about ten times smaller than an exact set. A Bloom filter never gives a false negative, so it never causes a URL to be crawled twice. Where a miss is costly (seeds, sitemap URLs), check the URL store instead.
+Answer: A false positive says a URL was seen when it wasn't, so that new URL is skipped. At 1% false positives, about one in a hundred new URLs is missed this crawl. That's acceptable because important pages are linked from many places and are likely rediscovered through another link or the next cycle, and the filter is about six times smaller than an exact set of 64-bit URL hashes. A Bloom filter never gives a false negative, so it never causes a URL to be crawled twice. Where a miss is costly (seeds, sitemap URLs), check the URL store instead.
 
 The trap: Not knowing which direction the error goes, or using a Bloom filter where a skipped item is unacceptable.
 

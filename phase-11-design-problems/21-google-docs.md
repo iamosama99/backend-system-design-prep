@@ -59,7 +59,7 @@ Attempt this in 45 minutes before reading on: design a collaborative document ed
 - Typing is about 5 characters a second. Clients batch keystrokes and send at most every 100–250 ms, so each typist sends around 4 op batches a second.
 - 500,000 × 4 ≈ **2 million op batches a second** at peak, each about 100 bytes.
 
-**Per document.** Bounded by humans: 100 editors × 4 batches/s = 400 ops/s for the busiest document. One server core handles that easily. Ordering per document never needs to be distributed.
+**Per document.** Bounded by humans: 100 editors × 4 batches/s = 400 ops/s for the busiest document. One server core handles that easily. Ordering per document never needs to be distributed. The catch is durability: if each batch waited for its own replicated log append (several ms), one document would top out at a few hundred batches a second, so the owner **group-commits** whatever is queued into one append.
 
 **Collaboration servers.**
 
@@ -72,7 +72,7 @@ Attempt this in 45 minutes before reading on: design a collaborative document ed
 
 - Op log: 2M ops/s at peak, perhaps 500,000/s on average × 100 bytes ≈ 50 MB/s, about **4 TB a day** before compression.
 - That's why old operations are compacted: after 30 days, fine-grained ops are folded into coarser history checkpoints.
-- Snapshots: most of the 1 billion documents are small and rarely opened, so the median is a few KB even if open documents average 50 KB. At about 10 KB each, that's **10 PB** of current snapshots in a blob store, plus history checkpoints.
+- Snapshots: most of the 1 billion documents are small and rarely opened, so the median is a few KB even if open documents average 50 KB. At about 10 KB each, that's 1B × 10 KB ≈ **10 TB** of current snapshots in a blob store, plus history checkpoints. That's less than three days of raw op log, which is why the log, not the snapshots, is what needs compaction.
 
 **Bandwidth comparison.** Sending the full 50 KB document on every keystroke batch would be 2M × 50 KB = **100 GB/s** inbound, plus the same multiplied by every collaborator outbound. Operations cost about 200 MB/s inbound.
 
@@ -117,6 +117,8 @@ graph LR
   CS --> SN[Snapshotter] --> BS[(Blob store: snapshots)]
   CS -.lease + epoch.-> CO[(Coordination service)]
   G1 -.lookup owner.-> CO
+  G1 -.no owner yet.-> PL[Placement service<br/>picks server by load]
+  PL -.assign doc.-> CS
   API[Document API<br/>open, share, history] --> META[(Metadata + permissions)]
   API --> BS
   API --> OL
@@ -125,7 +127,7 @@ graph LR
 
 - **Opening a document:** the client asks the document API for the latest snapshot plus any ops after it (or receives them from the collaboration server when it connects), then opens a WebSocket to a gateway and joins the document at its current revision.
 - **Editing:** the gateway forwards op batches to the document's owning collaboration server. The owner transforms each batch against concurrent ops, appends it to the log, acknowledges the sender and broadcasts it to the other editors' gateways.
-- **Ownership:** gateways find the owner from the coordination service (cached); if there is none, one is assigned by load and takes the lease.
+- **Ownership:** gateways find the owner from the coordination service (cached); if there is none, the placement service assigns a collaboration server by load, and that server takes the lease.
 - **Downstream:** search indexing, notifications ("Alex edited your document") and exports read the log's change stream, off the editing path.
 
 ## API Design
@@ -233,49 +235,77 @@ Rich text adds more operation types (format a range, split a paragraph, insert a
 **The client's role.** A client has at most **one batch in flight**. While waiting for the acknowledgement, new local edits are buffered. When a remote op arrives, the client transforms it against its in-flight and buffered ops (and those against it) before applying it, so the local view stays consistent. When the ack arrives, the buffer becomes the next in-flight batch. This protocol (from the Jupiter system that Google Wave and Docs built on) means the server only ever transforms a client's batch against ops the client hadn't seen, and a client only has to reason about its own unacknowledged edits.
 
 ```typescript
-// Collaboration server: one DocSession per open document, all of its ops serialized.
+type Batch = { clientId: string; clientSeq: number; baseRev: number; ops: Op[] };
+type Entry = { rev: number; ops: Op[]; clientId: string; clientSeq: number };
+
+// Collaboration server: one DocSession per open document. Batches are transformed one by one,
+// in arrival order, but written to the log together (group commit), so one slow append
+// covers everything that queued up behind it.
 export class DocSession {
-  private queue: Promise<void> = Promise.resolve();       // per-document serial execution
+  private waiting: { msg: Batch; done: (a: Ack) => void; fail: (e: unknown) => void }[] = [];
+  private flushing = false;
 
   constructor(
     private readonly docId: string,
-    private doc: DocState,          // content at this.rev
+    private doc: DocState,          // content at this.rev (acknowledged state only)
     private rev: number,
-    private readonly recent: { rev: number; ops: Op[]; clientId: string }[],
+    private readonly recent: Entry[],
     private readonly epoch: number, // fencing token from the ownership lease
   ) {}
 
-  receive(msg: { clientId: string; clientSeq: number; baseRev: number; ops: Op[] }): Promise<Ack> {
-    const run = this.queue.then(() => this.apply(msg));
-    this.queue = run.then(() => undefined, () => undefined);
-    return run;
+  receive(msg: Batch): Promise<Ack> {
+    return new Promise((done, fail) => { this.waiting.push({ msg, done, fail }); void this.flush(); });
   }
 
-  private async apply(msg: { clientId: string; clientSeq: number; baseRev: number; ops: Op[] }): Promise<Ack> {
-    const dup = this.findBySeq(msg.clientId, msg.clientSeq);
-    if (dup) return { clientSeq: msg.clientSeq, rev: dup.rev };      // retried batch: ack again
+  private async flush(): Promise<void> {
+    if (this.flushing) return;                                 // the running flush picks new arrivals up
+    this.flushing = true;
+    try {
+      while (this.waiting.length > 0) {
+        const group = this.waiting.splice(0);
+        const entries: Entry[] = [];
+        const acks: (Ack | Error)[] = [];
+        for (const { msg } of group) {
+          const dup = this.findBySeq(msg.clientId, msg.clientSeq, entries);
+          if (dup) { acks.push({ clientSeq: msg.clientSeq, rev: dup.rev }); continue; }   // retried batch
+          if (msg.baseRev < this.oldestRecentRev()) { acks.push(new NeedsResync()); continue; }
 
-    if (msg.baseRev < this.oldestRecentRev()) throw new NeedsResync(); // too far behind for memory
+          let ops = msg.ops;                                   // transform against everything after baseRev,
+          for (const prior of [...this.recent, ...entries].filter(r => r.rev > msg.baseRev)) {
+            ops = transformAll(ops, prior.ops, msg.clientId < prior.clientId);   // including this group
+          }
+          const entry = { rev: this.rev + entries.length + 1, ops, clientId: msg.clientId, clientSeq: msg.clientSeq };
+          entries.push(entry);
+          acks.push({ clientSeq: msg.clientSeq, rev: entry.rev });
+        }
 
-    let ops = msg.ops;
-    for (const prior of this.recent.filter(r => r.rev > msg.baseRev)) {
-      ops = transformAll(ops, prior.ops, msg.clientId < prior.clientId);
+        try {
+          // Store first: one conditional append of consecutive revs; it fails as a whole if a
+          // newer owner (higher epoch) has written any of them.
+          if (entries.length > 0) await opLog.appendAllIfAbsent(this.docId, this.epoch, entries);
+        } catch (e) {
+          group.forEach(g => g.fail(e));                       // nothing acknowledged, nothing broadcast
+          throw e;                                             // stale owner: drop the session
+        }
+
+        for (const e of entries) {
+          this.doc = applyOps(this.doc, e.ops);
+          this.rev = e.rev;
+          this.recent.push(e);
+          broadcast(this.docId, { type: "remote", rev: e.rev, ops: e.ops, author: e.clientId }, { except: e.clientId });
+        }
+        maybeSnapshot(this.docId, this.rev, this.doc);
+        group.forEach((g, i) => { const a = acks[i]; a instanceof Error ? g.fail(a) : g.done(a); });
+      }
+    } finally {
+      this.flushing = false;
     }
-
-    const rev = this.rev + 1;
-    // Store first: a conditional append fails if another owner (stale epoch) already wrote this rev.
-    await opLog.appendIfAbsent({ docId: this.docId, rev, ops, epoch: this.epoch, ...msg });
-
-    this.doc = applyOps(this.doc, ops);
-    this.rev = rev;
-    this.recent.push({ rev, ops, clientId: msg.clientId });
-    broadcast(this.docId, { type: "remote", rev, ops, author: msg.clientId }, { except: msg.clientId });
-    maybeSnapshot(this.docId, rev, this.doc);
-    return { clientSeq: msg.clientSeq, rev };
   }
-  // findBySeq, oldestRecentRev omitted
+  // findBySeq (searches recent entries and the current group), oldestRecentRev omitted
 }
 ```
+
+While one append is in flight, new batches queue; the next append carries all of them. At 400 batches a second and a 10 ms append, each append carries about four batches, so the log never limits a document, and nothing is acknowledged or broadcast before it's stored.
 
 ### CRDTs
 
@@ -302,7 +332,7 @@ The costs:
 | Offline | Works, but long offline histories mean transforming against many ops | Natural: merge on reconnect |
 | Metadata | Small: positions only | IDs per character (compressed in practice) plus tombstones |
 | Complexity | Transformation functions for every op pair, notoriously error-prone | The data type is complex, but available as mature libraries |
-| Used by | Google Docs, many classic editors | Figma-style and local-first apps, Yjs and Automerge users |
+| Used by | Google Docs, many classic editors | Local-first apps and editors built on Yjs or Automerge |
 
 Either works with the architecture below. The server still owns a document, sequences its updates into a log, persists them and fans them out; with a CRDT it doesn't transform, it just validates, appends and relays. For an interview, pick one, explain it with an example, and know the other's trade-off. A common modern choice is a CRDT (for offline and simplicity) with the server-ordered log kept anyway (for persistence, permissions and history).
 
@@ -412,6 +442,7 @@ A user edits on a plane for three hours, then reconnects.
 | Owner crash | Document unavailable | Lease expiry, new owner loads snapshot + log, clients resend unacked batches |
 | Two owners (split brain) | Divergent histories | Epoch fencing and conditional `(doc_id, rev)` appends |
 | Lost acknowledged edit | Broken trust | Append to replicated log before ack or broadcast |
+| Log append latency | Caps batches per document | Group commit: one append carries every batch queued behind the last one |
 | Slow opens on old documents | Millions of ops to replay | Periodic snapshots; short log tail |
 | Op log growth | Terabytes a day | Compaction into history checkpoints after 30 days |
 | Long offline sessions | Expensive or impossible transforms | Read old ops from the log; CRDT merge; fallback to merge suggestions |

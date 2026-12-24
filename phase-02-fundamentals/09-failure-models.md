@@ -4,12 +4,11 @@
 
 | Failure type | What happens | Easy to detect? |
 |---|---|---|
-| Crash | Process stops entirely, cleanly | Relatively — it just stops responding |
-| Omission | A message is dropped (send or receive) | Hard — looks like slowness or silence |
-| Timing | A response arrives, but too late | Hard — indistinguishable from a slow success |
+| Crash | Process stops; may later restart, possibly having lost in-memory state | Relatively — it just stops responding |
+| Omission or timing | A message is lost, or a reply arrives later than the caller's deadline | Hard — both look like silence until (if ever) the reply shows up |
 | Byzantine | A node responds, but with wrong/inconsistent/malicious data | Hardest — the node *looks* fine |
 | Partial failure | Some but not all parts of an operation/system fail | Hard — the system is neither fully up nor fully down |
-| Gray failure | A component is technically "up" but degraded enough to cause real problems | Hardest to detect with simple health checks |
+| Gray failure | A component is technically "up" but degraded (often just slow) enough to cause real problems | Hardest to detect with simple health checks |
 
 ## What Is This?
 
@@ -25,11 +24,11 @@ A single machine mostly fails in one simple way: it crashes, and then it's just 
 
 ### Crash failures
 
-The simplest and most forgiving case: a process stops entirely and permanently (until restarted), and does nothing further — no corrupted output, no delayed responses, just silence. Most consensus and replication protocols are designed primarily around tolerating crash failures, because they're the easiest to reason about: you can treat a crashed node as simply absent.
+The simplest and most forgiving case: a process stops entirely and does nothing further — no corrupted output, no delayed responses, just silence. Two versions matter. In **crash-stop**, a crashed node never comes back, so it can be treated as simply absent. In **crash-recovery**, the realistic one, it restarts later: whatever it held only in memory is gone, whatever it wrote to disk survives, and it may rejoin believing things that stopped being true while it was down (that it is still the leader, that its lock is still valid). Most consensus and replication protocols (Raft, for example) assume crash-recovery and depend on state written to disk before a node answers, which is why they're designed around crash failures and nothing worse.
 
 ### Omission failures
 
-A message that should have been sent or received is dropped — a request never arrives, or a response never arrives, while the sending and receiving processes themselves are both still running fine. This is a network-level failure, not a process failure, and from the caller's perspective it's indistinguishable from the receiver being slow or dead (2.5's point about RPC failure modes is this exact problem).
+A message that should have been sent or received is dropped — a request never arrives, or a response never arrives, while the sending and receiving processes themselves are both still running. The loss can happen in the network or inside either process (a full buffer, an overloaded queue that discards work), and from the caller's perspective it's indistinguishable from the receiver being slow or dead (2.5's point about RPC failure modes is this exact problem).
 
 ### Timing failures
 
@@ -71,6 +70,11 @@ A component that external monitoring reports as healthy (it responds to a shallo
 
 Designing for only crash failures is cheaper and sufficient for most internal systems where nodes are trusted (your own services, not adversarial). Designing for Byzantine failures is far more expensive (extra rounds of communication, cryptographic verification) and is only worth it where trust genuinely can't be assumed. The practical trade-off most systems make is: assume crash failures, treat omission/timing/partition as the normal cost of operating over a network (handled via timeouts, retries, and quorum-based protocols), and explicitly decide whether Byzantine tolerance is needed at all rather than assuming it by default.
 
+## Numbers to Know
+
+- Tolerating f crashed nodes needs 2f + 1 nodes, so that a majority survives: 3 nodes tolerate 1 crash, 5 tolerate 2.
+- Tolerating f Byzantine nodes needs 3f + 1 nodes: 4 nodes tolerate 1 lying node, 7 tolerate 2.
+
 ## Gotchas
 
 - Treating a timeout as proof a request failed — the request may have succeeded on the other end; only the response was lost or delayed (an omission or timing failure), which matters enormously for whether a retry is safe (2.5).
@@ -93,6 +97,12 @@ Answer: A clean crash is the easy case: the process stops, connections reset, he
 
 The trap: designing only for clean crashes. Most real outages come from partial, slow or confused components, which a crash-only design keeps sending traffic to.
 
+**Q (High): One of your ten API instances has a p99 latency ten times the others, but its health checks pass. What happens to the system, and what do you do?**
+
+Answer: The load balancer keeps giving it a tenth of the traffic, so about a tenth of requests are slow, which is enough to ruin the overall p99. Worse, the slow instance holds its callers' resources: every request routed to it keeps an upstream thread, connection and memory busy for longer, so callers' pools fill up and the slowness spreads to services that never touch the bad instance. A dead instance would fail health checks and be removed in seconds; a slow one does more damage because it keeps accepting work. Fixes: route on observed behaviour rather than self-reported health (outlier ejection that removes an instance whose error rate or latency is far from its peers, or least-outstanding-requests balancing); give callers timeouts and bulkheads so a slow dependency can't take every worker; hedge or retry idempotent reads on another instance once a request is slower than usual.
+
+The trap: ignoring servers that are slow but alive. "It passes health checks, so it's fine" treats up/down as the only states, when a slow instance is often worse than a dead one.
+
 **Q (Medium): What's a Byzantine failure, and why do most production systems not design for it?**
 
 Answer: A Byzantine failure is when a node keeps responding but with arbitrary, inconsistent, or actively wrong data — not silence, but active misinformation, whether from a bug, corruption, or compromise. Most internal systems assume crash failures instead, because tolerating true Byzantine behavior requires much more expensive protocols (extra communication rounds, cryptographic checks) and most organizations' own services are trusted, not adversarial — the realistic failure there is a bug producing wrong output, which monitoring and testing address more cheaply than full Byzantine fault tolerance would.
@@ -113,15 +123,17 @@ The trap: assuming a system can detect and specifically handle "it's a partition
 
 **Q (Low): What's the difference between an omission failure and a timing failure?**
 
-Answer: An omission failure is a message that never arrives or an action that never happens: a dropped packet, a lost request, a reply that's never sent. A timing failure is a response that arrives, but outside the time it was required to: a reply after the caller's timeout, a heartbeat that arrives late enough for the node to be declared dead. From the caller's side they often look identical, since both end with a timeout, but they call for different handling: omission is fixed by retries and acknowledgements, timing by deadlines, latency-aware routing and tolerating late replies safely (for example, ignoring a reply to a request already retried elsewhere).
+Answer: An omission failure is a message that never arrives or an action that never happens: a dropped packet, a lost request, a reply that's never sent. A timing failure is a response that arrives, but outside the time it was required to: a reply after the caller's timeout, a heartbeat that arrives late enough for the node to be declared dead. From the caller's side they often look identical, since both end with a timeout, but they call for different handling: omission is fixed by retries and acknowledgements, timing by deadlines, latency-aware routing, and making sure late replies are handled safely.
 
-The trap: assuming a late reply can be ignored safely. A timing failure means the work may have happened, so a late reply, or a late side effect, can still show up after you've moved on.
+The trap: assuming that once you've stopped waiting, the request no longer exists. You can discard the late reply message itself, but a timing failure means the work may have happened, so its side effect (a charge, a write) can land after you've retried elsewhere. Only idempotency or deduplication makes that safe.
 
 ## Self-Assessment
 
 - [ ] I can list crash, omission, timing, Byzantine, partial, and gray failures and give a one-line example of each.
 - [ ] I can explain exactly why a timeout can't distinguish most of these failure types from each other.
 - [ ] I can explain why a gray failure specifically defeats a shallow, "is the process alive" health check.
+- [ ] I can explain why a slow instance can do more damage than a dead one, and how to route around it.
+- [ ] I can say how many nodes are needed to tolerate f crash failures versus f Byzantine failures.
 
 ## Links
 

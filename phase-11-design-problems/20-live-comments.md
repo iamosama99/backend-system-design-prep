@@ -6,9 +6,9 @@
 |---|---|
 | Core problem | Deliver comments on live video streams to every viewer within a second or two, when one stream can have 5 million viewers posting 50,000 comments a second, and most of 2 million streams have a handful |
 | Connections | Viewers hold an SSE or WebSocket connection to a **gateway** tier, load-balanced by connection count, not by stream. Comments are posted over plain HTTP |
-| Fan-out | Store, then publish to a per-stream channel. A **gateway subscribes only to the streams its viewers are watching** and gets one copy per comment, then writes it to its local sockets |
+| Fan-out | An accepted comment is committed once, to Kafka (`acks=all`); storage and the per-stream dispatcher both consume from there. A **gateway subscribes only to the streams its viewers are watching** and gets one copy per comment, then writes it to its local sockets |
 | Huge streams | Humans read about 10 comments a second. A per-stream dispatcher **samples** a display stream (priority to creator, moderators, paid and friends' comments), **batches** it every few hundred ms, and aggregates reactions into counts |
-| Ordering and catch-up | The dispatcher stamps each displayed comment with a per-stream sequence number; on reconnect, the client gets the recent tail (last 50), not everything it missed |
+| Ordering and catch-up | The dispatcher stamps each frame with a per-stream sequence number; clients drop repeated frames by `seq` and repeated comments by `comment_id`. On reconnect, the client gets the recent tail (last 50), not everything it missed |
 | Abuse | Per-user and per-stream rate limits (token bucket, slow mode), synchronous filters before publish, delete events after publish, shadow bans |
 | Biggest traps | Viewers polling the database for new comments; sending every comment to every viewer of a million-viewer stream; putting every viewer of a popular stream on one server |
 
@@ -19,7 +19,7 @@ Live comments look like group chat, but the numbers are different. The interview
 - **Push instead of pull** (8.3): 100 million viewers asking the database every two seconds is 50 million queries a second. The expected design holds open connections and pushes.
 - **Fan-out routing at scale** (10.6): a comment should reach only the gateways that have viewers of that stream, once per gateway, not once per viewer through a central broker and not to every gateway.
 - **Product judgement under load:** a stream with 50,000 comments a second is unreadable. The strong answer recognises that delivering all of them is both impossible and useless, and designs sampling and batching deliberately.
-- **Hot streams** (10.3): the stream everyone is watching must not concentrate on one server, one partition or one cache key.
+- **Hot streams** (10.3): the stream everyone is watching must not concentrate its viewers on one server or its reads on one cache key, and you should know what its single Kafka partition and single dispatcher can take.
 - **Abuse and moderation:** rate limits (5.13), filtering before display and retracting comments after display.
 - **Ordering and reconnects** with sensible semantics: for live comments, the recent tail matters, not completeness.
 
@@ -99,11 +99,11 @@ Attempt this in 45 minutes before reading on: design live comments for a video p
 |---|---|
 | `rl:user:{user_id}` | token bucket for posting |
 | `rl:stream:{stream_id}:{user_id}` | slow-mode timestamp |
-| `recent:{stream_id}` | the last 100 displayed comments (capped list), for joins and catch-up |
+| `recent:{stream_id}` | the last 100 frames (capped list), for a gateway's first viewer of a stream; gateways already subscribed keep the same buffer in memory |
 | `subs:{stream_id}` | set of gateway IDs with viewers of this stream (or kept in the dispatcher's memory) |
 | `viewers:{stream_id}` | approximate viewer count (sharded counter or HyperLogLog) |
 
-**Kafka** (5.12): `comments.accepted` keyed by `stream_id` (every accepted comment), `comments.moderation` (deletes and hides), `reactions` keyed by `stream_id`.
+**Kafka** (5.12): `comments.accepted` keyed by `stream_id` (every accepted comment; **the commit point**: a comment is accepted when this append is acknowledged), `comments.moderation` (deletes and hides), `reactions` keyed by `stream_id`.
 
 ## High-Level Design
 
@@ -116,8 +116,8 @@ graph LR
   V -->|POST comment| API[Comment service]
   API --> RL[(Redis: rate limits)]
   API --> MOD[Fast filters<br/>blocklist, spam model]
-  API --> DB[(Comments store)]
-  API --> K[[Kafka: comments.accepted<br/>key stream_id]]
+  API -->|commit point, acks=all| K[[Kafka: comments.accepted<br/>key stream_id]]
+  K --> SW[Store writer] --> DB[(Comments store)]
   K --> D[Stream dispatchers<br/>sample, batch, sequence]
   D --> REC[(Redis: recent per stream)]
   D -->|only to subscribed gateways| G1
@@ -127,10 +127,10 @@ graph LR
   MODS[Moderators] --> API
 ```
 
-- **Posting** is an HTTP request to the comment service, which checks bans and rate limits, runs fast filters, stores the comment, and publishes it to Kafka.
+- **Posting** is an HTTP request to the comment service, which checks bans and rate limits, runs fast filters, and appends the comment to Kafka. The `201` is returned only after Kafka acknowledges the append (`acks=all`): that is the single commit point. A store writer copies the topic into the comments store, so there's no second write that can fail independently.
 - **Dispatchers** consume Kafka. Each owns a set of streams (by Kafka partition), decides what to display for each stream, stamps sequence numbers, batches, and sends each batch once to every gateway subscribed to that stream.
 - **Gateways** hold the viewer connections. When the first local viewer joins a stream, the gateway subscribes to it; when the last leaves, it unsubscribes. A gateway writes each batch to its local sockets for that stream.
-- **Recent buffers** let new and reconnecting viewers see the last comments immediately.
+- **Recent buffers** let new and reconnecting viewers see the last comments immediately: from the gateway's own memory if it already carries the stream, otherwise from Redis.
 
 ## API Design
 
@@ -207,6 +207,7 @@ export async function leave(conn: Conn, streamId: string): Promise<void> {
 
 // Called once per batch, per stream, per gateway: one network message in, N socket writes out.
 export function onBatch(streamId: string, frame: Buffer): void {
+  recentLocal.push(streamId, frame, 100);                            // local tail for reconnects
   for (const conn of local.get(streamId) ?? []) conn.write(frame);   // pre-serialised once
 }
 ```
@@ -252,7 +253,7 @@ export function tick(stream: StreamState): void {
     items: shown,
     reactions: stream.reactions.flush(),     // aggregated counts, not one message per tap
   });
-  redis.lpush(`recent:${stream.id}`, frame); redis.ltrim(`recent:${stream.id}`, 0, 99);
+  redis.lpush(`recent:${stream.id}`, frame); redis.ltrim(`recent:${stream.id}`, 0, 99);  // last 100 frames
   for (const gw of stream.subscribers) gateways.send(gw, stream.id, frame);
 }
 ```
@@ -267,28 +268,30 @@ export function tick(stream: StreamState): void {
 - **Per user:** a token bucket, for example 1 comment per 2 seconds with a burst of 3, checked in Redis with an atomic script.
 - **Per stream (slow mode):** the creator sets "one comment per user every 30 seconds". Checked as `SET rl:stream:{id}:{user} 1 NX EX 30`: if the key exists, reject with `429` and `Retry-After`.
 - **Followers-only or subscribers-only mode** for raids and spam waves.
-- **Global ingest cap per stream:** above a very high rate, the comment service can shed load by accepting into storage asynchronously, since display is sampled anyway.
+- **Global ingest cap per stream:** above a very high rate, the comment service can shed load by pre-sampling: low-priority comments are still accepted and stored, but through a storage-only topic the dispatcher never reads, since display is sampled anyway.
 
 **Reactions** are the extreme case: a million viewers tapping hearts. Individual taps are never fanned out. The comment service (or gateways directly) count taps per stream in local counters, flush them to the dispatcher every second, and the dispatcher sends aggregated counts in each frame. Clients animate the hearts in proportion to the count, and nobody can tell that 1,840 floating hearts came from one number.
 
 ### Ordering and catch-up
 
-**Ordering.** All comments for a stream go to one Kafka partition (keyed by `stream_id`) and are handled by the stream's single dispatcher, so the display order is the dispatcher's order. Each frame carries a per-stream **sequence number** (10.6). Clients render frames in sequence order and ignore duplicates (`seq <= lastSeen`).
+**Ordering.** All comments for a stream go to one Kafka partition (keyed by `stream_id`) and are handled by the stream's single dispatcher, so the display order is the dispatcher's order. Each frame carries a per-stream **sequence number** (10.6). Clients render frames in sequence order and ignore repeated frames (`seq <= lastSeen`). They also keep a set of recently rendered `comment_id`s and skip a comment they've already shown, because after a dispatcher failover the same comment can come back in a frame with a new `seq` (see Failure handling).
+
+**One partition for the biggest stream.** Keying by `stream_id` puts the World Cup stream on one partition and one dispatcher: 50,000 comments a second × 200 bytes is about 10 MB/s, inside what one partition sustains (tens of MB/s, 4.1), and one dispatcher can sample 25,000 comments per 500 ms tick in memory. That headroom isn't huge. If a stream grows past it, the comment service sends low-priority comments to a storage-only topic that the dispatcher doesn't read, or splits the stream over sub-keys whose dispatchers each sample a share of the budget.
 
 Strict ordering by time of posting isn't meaningful anyway: two comments posted 50 ms apart from different continents arrive in network order. Within one stream, "dispatcher order" is consistent for everyone, which is what matters.
 
-**Joining.** A new viewer gets the last 30–50 displayed comments from `recent:{stream_id}` so the pane isn't empty, then live frames.
+**Joining.** A new viewer gets the last 30–50 displayed comments so the pane isn't empty, then live frames. If the gateway already carries the stream, it serves them from its in-memory buffer; only a gateway's first viewer of a stream reads `recent:{stream_id}` in Redis. That keeps the biggest stream's buffer from becoming one hot key (10.3) when thousands of its viewers reconnect at once.
 
 **Reconnecting.** The client sends `last_seq` (SSE's `Last-Event-ID` does this automatically):
 
-- If the gap is small (fewer than 100 frames), replay the missing frames from the recent buffer.
+- If the gap is small (fewer than 100 frames), replay the missing frames from the recent buffer (the gateway's, or Redis).
 - If it's larger, send just the latest 50 comments and a `reset` marker. Replaying three minutes of a busy stream's comments after a reconnect would bury the live conversation under stale messages. For live comments, the recent tail matters, not completeness.
 
 This is different from chat (11.6), where every message must be delivered. The comment history is complete in storage, for the replay, but the live view deliberately isn't.
 
 **Deletes** are sequenced too. A `delete` event with the comment IDs goes through the same dispatcher and frames, so a client that already rendered a comment removes it, and a client catching up from the recent buffer gets the deletion as well (or the buffer is rewritten without the comment).
 
-**Reconnect storms.** When a gateway is deployed or crashes, its 70,000 viewers reconnect at once (10.6). Clients reconnect with jittered exponential backoff; gateways are drained gradually during deploys (stop accepting, tell clients to reconnect over a minute); and catch-up from the Redis buffer is a cheap read, so a storm doesn't reach the database.
+**Reconnect storms.** When a gateway is deployed or crashes, its 70,000 viewers reconnect at once (10.6). Clients reconnect with jittered exponential backoff; gateways are drained gradually during deploys (stop accepting, tell clients to reconnect over a minute); and catch-up comes from gateway memory or one Redis read per gateway and stream, so a storm doesn't reach the database.
 
 ### Moderation
 
@@ -309,9 +312,9 @@ Moderation happens in layers, from cheapest and fastest to slowest:
 
 A deleted comment has already been seen by some viewers. Fast removal limits that, and on huge streams sampling helps: a filtered comment was never likely to be displayed widely.
 
-### Storage and replay
+### Storage and replay (if asked)
 
-Every accepted comment is written to the comments store before it's published (store, then push; 10.6), so a dispatcher crash doesn't lose accepted comments, and the replay is complete.
+Every accepted comment is durable in Kafka before anyone sees it (store, then push; 10.6), and the store writer copies it into the comments store, idempotently by `comment_id`. A dispatcher crash doesn't lose accepted comments, and the replay is complete.
 
 - **Partitioning:** `(stream_id, 5-minute bucket)`, so a long, busy stream doesn't build one enormous partition, and a replay of minutes 40–41 reads one or two partitions.
 - **Writes** at 300,000/s peak spread across all streams; the single busiest stream's 50,000/s spreads across buckets over time, and the store's nodes absorb it, since wide-column stores are built for heavy append workloads.
@@ -320,8 +323,8 @@ Every accepted comment is written to the comments store before it's published (s
 ### Failure handling
 
 - **Gateway crash:** its viewers reconnect to other gateways (with backoff), resubscribe and catch up from the recent buffer. Subscriptions held by the dead gateway expire with its lease.
-- **Dispatcher crash:** Kafka reassigns its partitions; the new owner resumes from the last committed offset, rebuilds subscriptions as gateways resubscribe, and continues sequence numbers from the recent buffer's last frame. A few frames may repeat; clients drop duplicates by `seq`.
-- **Comment store slow:** the comment service applies backpressure, queuing writes in Kafka first (8.7), and the live path continues from Kafka, with the store catching up. Only replay lags.
+- **Dispatcher crash:** Kafka reassigns its partitions; the new owner resumes from the last committed offset, rebuilds subscriptions as gateways resubscribe, and continues sequence numbers from the recent buffer's last frame. Comments between the committed offset and the crash are processed again and appear in frames with **new** sequence numbers, so `seq` alone can't catch them. Clients skip them by `comment_id`.
+- **Comment store slow:** nothing on the live path waits for it. Kafka already holds the comment; the store writer falls behind and catches up. Only replay lags.
 - **Moderation model slow:** fail open for the synchronous step (publish, check asynchronously), with the blocklist still applied.
 
 ## Evaluation
@@ -332,7 +335,7 @@ Every accepted comment is written to the comments store before it's published (s
 | Huge streams | 250 billion deliveries a second | Sampled display budget, 500 ms batches, aggregated reactions |
 | Wasteful fan-out | Every comment to every gateway | Gateways subscribe per stream; one copy per gateway |
 | Hot stream on one server | Millions of connections on one machine | Place connections by load, not stream; subscriptions spread the stream |
-| Disconnects | Missed or duplicated comments | Per-stream sequence numbers; recent-tail catch-up; client dedup |
+| Disconnects | Missed or duplicated comments | Per-stream sequence numbers; recent-tail catch-up from gateway memory; client dedup by `seq` and `comment_id` |
 | Spam and abuse | Unreadable or harmful streams | Token bucket and slow mode, filters before publish, async moderation, delete events |
 | Reconnect storms | Load spikes after deploys | Jittered backoff, gradual drains, catch-up from Redis |
 | Dispatcher failure | Stream goes silent | Kafka partition reassignment, resume from offsets, resubscription |
@@ -386,7 +389,7 @@ The trap: Sending every comment to every viewer of a million-viewer stream.
 
 **Q (High): How does a comment get from the comment service to viewers on 1,500 gateways?**
 
-Answer: The comment service stores it and publishes to Kafka, keyed by stream. The dispatcher that owns the stream's partition adds it to the next frame and sends that frame once to each gateway subscribed to the stream. Gateways subscribe when their first local viewer joins a stream and unsubscribe when the last leaves, with a lease so crashed gateways drop out. Each gateway writes the pre-serialised frame to its local sockets. A comment on a stream with 12 viewers reaches at most 12 gateways.
+Answer: The comment service appends it to Kafka, keyed by stream, and returns `201` once the append is acknowledged; a store writer copies it to the database. The dispatcher that owns the stream's partition adds it to the next frame and sends that frame once to each gateway subscribed to the stream. Gateways subscribe when their first local viewer joins a stream and unsubscribe when the last leaves, with a lease so crashed gateways drop out. Each gateway writes the pre-serialised frame to its local sockets. A comment on a stream with 12 viewers reaches at most 12 gateways.
 
 The trap: Broadcasting every comment to every gateway, or sending one message per viewer through a central broker.
 
@@ -398,7 +401,7 @@ The trap: Putting every viewer of a popular stream on one server.
 
 **Q (High): A viewer's connection drops for 20 seconds. What happens when it reconnects?**
 
-Answer: The client reconnects with jittered backoff and sends its last sequence number (SSE does this with `Last-Event-ID`). The gateway subscribes to the stream if needed and checks the recent buffer in Redis: if the gap is small, it replays the missing frames. If it's large, it sends the latest 50 comments with a reset marker. Clients drop frames they've already seen. For live comments, the recent tail matters more than completeness, and the full history remains in storage for the replay.
+Answer: The client reconnects with jittered backoff and sends its last sequence number (SSE does this with `Last-Event-ID`). The gateway subscribes to the stream if needed and checks its recent buffer (its own memory, or Redis if it didn't carry the stream yet): if the gap is small, it replays the missing frames. If it's large, it sends the latest 50 comments with a reset marker. Clients drop frames they've already seen by `seq`, and repeated comments by `comment_id`. For live comments, the recent tail matters more than completeness, and the full history remains in storage for the replay.
 
 The trap: No catch-up at all, or replaying minutes of stale comments that bury the live conversation.
 
@@ -428,7 +431,7 @@ The trap: Fanning out every individual reaction to every viewer.
 
 **Q (Medium): You deploy a new gateway version. What happens to 70,000 viewers on each gateway?**
 
-Answer: Drain gateways gradually: stop sending new connections to one, then ask its clients to reconnect over a minute or so, with jitter. Clients back off exponentially with jitter on any disconnect. Reconnects land on other gateways, resubscribe and catch up from the Redis recent buffer, which is cheap, so the comment store never sees the spike.
+Answer: Drain gateways gradually: stop sending new connections to one, then ask its clients to reconnect over a minute or so, with jitter. Clients back off exponentially with jitter on any disconnect. Reconnects land on other gateways, resubscribe and catch up from those gateways' in-memory buffers (or one Redis read per gateway and stream), so neither a single Redis key nor the comment store sees the spike.
 
 The trap: Restarting all gateways at once, so millions of clients reconnect in the same second.
 

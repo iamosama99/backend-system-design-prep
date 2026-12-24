@@ -28,6 +28,8 @@ CAP is a theorem about what's achievable in a distributed data system during a n
 - **Availability (A)**: every request to a node that's still reachable gets a (non-error) response — not necessarily a *correct* or *consistent* one, just a response.
 - **Partition tolerance (P)**: the system continues operating even though some messages between nodes are lost or arbitrarily delayed.
 
+CAP's "A" is much stricter than the availability measured in nines (3.2). CAP-A requires *every* non-failing node to answer, including nodes cut off on the minority side. A leader-based database with fast automatic failover can reach 99.99% in the 3.2 sense while being neither CAP-available (the minority side refuses writes) nor, if clients read from asynchronous replicas, CAP-consistent. "Highly available" and "AP" are different claims.
+
 ### Why partition tolerance isn't optional
 
 Networks partition. This isn't a design choice a system gets to opt out of — given enough nodes and enough time, some network link will fail, some switch will misbehave, some region will become unreachable from another. A system that "chooses CA" (consistent and available, no partition tolerance) is really a system that hasn't yet experienced a partition, or that stops working entirely when one happens — which isn't a real third option, it's just an unhandled case. This is why practitioners describe the honest choice as CP vs AP, not CA vs CP vs AP: P is a fact about operating over a network, not a feature to select.
@@ -36,8 +38,8 @@ Networks partition. This isn't a design choice a system gets to opt out of — g
 
 During an actual partition, a system has to decide, for the side(s) of the partition that can't reach the rest:
 
-- **CP** (consistent, not available during the partition): refuse requests on a node that can't confirm it has the latest state, rather than risk answering incorrectly. Example: a system like HBase/Zookeeper-backed systems, or a database requiring a quorum to serve a read/write, will reject requests on a minority partition rather than let it answer with possibly-stale data.
-- **AP** (available, not consistent during the partition): keep answering requests on every reachable node, even though nodes on different sides of the partition might diverge. Example: Cassandra and DynamoDB default to this — both sides of a partition keep serving reads and writes, to be reconciled (often via vector clocks or last-write-wins) once the partition heals.
+- **CP** (consistent, not available during the partition): refuse requests on a node that can't confirm it has the latest state, rather than risk answering incorrectly. Examples: ZooKeeper, etcd and HBase, or any database requiring a majority quorum to serve a read/write, reject requests on a minority partition rather than let it answer with possibly-stale data.
+- **AP** (available, not consistent during the partition): keep answering requests on every reachable node, even though nodes on different sides of the partition might diverge. Example: Cassandra at its default consistency levels — both sides of a partition keep serving reads and writes, and conflicting writes are reconciled once the partition heals by last-write-wins on per-column timestamps. (Riak and the original Dynamo paper tracked versions with vector clocks instead, keeping conflicting versions for the application to merge.) DynamoDB global tables behave this way across regions: every region accepts writes, and conflicts are resolved by last-writer-wins.
 
 ```mermaid
 graph TB
@@ -54,10 +56,10 @@ CAP only speaks to behavior *during* a partition (P). PACELC observes that even 
 
 ### Where real databases sit
 
-- **Spanner**: PC/EC — prioritizes consistency during a partition (CP) and pays a latency cost even without one (EC), using synchronized clocks (TrueTime) and consensus to offer strong, near-linearizable consistency globally.
+- **Spanner**: PC/EC — prioritizes consistency during a partition (CP) and pays a latency cost even without one (EC), using synchronized clocks (TrueTime) and consensus to offer external consistency globally: strict serializability, so every read sees every transaction that committed before it started, which includes linearizability.
 - **Cassandra**: PA/EL (by common default configuration) — prioritizes availability during a partition (AP) and favors low latency normally (EL), with tunable consistency levels per query that can trade back toward consistency if needed.
-- **DynamoDB**: PA/EL by default, with an optional strongly-consistent read mode that trades toward the C/C side at some latency cost — illustrating that modern databases are usually *tunable*, not fixed at one point in the CAP/PACELC space.
-- **MongoDB**: configurable write/read concerns let it lean CP or AP-ish depending on settings — again, not a single fixed label.
+- **DynamoDB**: within one region, each partition's replicas are kept in sync by a leader using Multi-Paxos, so writes go through the leader and both sides of a partition never accept conflicting writes. The EL side is the default read: eventually consistent reads can be served by any replica, fast but possibly stale, while opt-in strongly consistent reads go to the leader at higher latency and cost. Global tables add the PA side across regions (any region accepts writes, last-writer-wins). The same product sits in different places depending on the feature — modern databases are usually *tunable*, not fixed at one point in the CAP/PACELC space.
+- **MongoDB**: configurable write/read concerns let it lean either way. A primary that loses its majority steps down, so writes with `w: "majority"` are CP; for linearizable reads you also need `readConcern: "linearizable"`, because a deposed primary that hasn't yet noticed its demotion can briefly serve stale data. Reading from secondaries with weaker concerns moves it toward availability and low latency — again, not a single fixed label.
 
 This tunability is exactly why labelling a real database with a single fixed CP or AP tag, without qualification, tends to be wrong — most production databases let you choose per-operation where to sit on these trade-offs.
 
@@ -94,7 +96,7 @@ A three-region quorum write pays the round trip to the nearer of the other two r
 
 Answer: CAP says that *during a network partition*, a distributed system must choose between consistency (refuse to risk an inconsistent answer) and availability (keep answering, risking inconsistency) — it cannot have both at that moment. Partition tolerance isn't a third thing you trade away to get the other two; for a genuinely distributed system operating over a real network, partitions will happen, so partition tolerance is a given, not a choice. The honest framing is CP vs AP, decided for the moment a partition occurs — not a three-way pick where dropping P is a legitimate option.
 
-The trap: treating "CA" as a valid category, or treating the CAP trade-off as something that applies all the time rather than specifically during partitions.
+The trap: reciting "pick two of three" and naming one pair for the whole system, as if the C-versus-A choice applied to every request. It only applies while a partition lasts; the rest of the time the trade-off is latency against consistency.
 
 **Q (High): What does PACELC add that CAP doesn't cover?**
 
@@ -110,15 +112,15 @@ The trap: calling a distributed system CA. It means the design hasn't decided wh
 
 **Q (High): Where do Spanner, Cassandra, DynamoDB and MongoDB sit under PACELC?**
 
-Answer: Spanner is PC/EC: it favors consistency during partitions (a minority side can't commit) and pays for it with latency normally, since every write needs a Paxos majority and commit wait on TrueTime. Cassandra is PA/EL by default: it stays available during partitions and favors latency normally, but you can choose QUORUM or ALL per query to move toward consistency. DynamoDB is PA/EL with eventually consistent reads by default; strongly consistent reads and transactions are opt-in and cost more latency and capacity. MongoDB with majority write and read concerns is PC/EC (a primary that loses its majority steps down); with weaker concerns or reads from secondaries it moves toward availability and latency.
+Answer: Spanner is PC/EC: it favors consistency during partitions (a minority side can't commit) and pays for it with latency normally, since every write needs a Paxos majority and commit wait on TrueTime. Cassandra is PA/EL by default: it stays available during partitions and favors latency normally, but you can choose QUORUM or ALL per query to move toward consistency. DynamoDB writes go through a per-partition leader (Multi-Paxos), so a single-region table is not "both sides keep writing"; it is EL through its default eventually consistent reads, with strongly consistent reads and transactions opt-in at more latency and capacity, and global tables are PA/EL across regions with last-writer-wins. MongoDB with majority writes and linearizable reads is PC/EC (a primary that loses its majority steps down); with weaker concerns or reads from secondaries it moves toward availability and latency.
 
 The trap: memorizing one letter pair per product. Most of these are tunable per query or per operation, so the honest answer names the default and the setting that changes it.
 
-**Q (Medium): Why is it often wrong to label a real production database as simply "CP" or "AP"?**
+**Q (Medium): A team runs Cassandra with QUORUM reads and writes (R + W > N) and says that makes it linearizable, so effectively CP. Is it?**
 
-Answer: Most modern distributed databases are tunable rather than fixed at one point in the CAP space — Cassandra and DynamoDB default toward AP but offer strongly-consistent read/write options; MongoDB's read/write concerns can be configured toward either side; even Spanner's strong consistency is itself a deliberate, costly choice (via synchronized clocks and consensus) rather than an inherent property of "being a database." A single fixed label glosses over configuration that changes the actual trade-off being made per query or per deployment.
+Answer: No. Overlapping quorums guarantee that a read reaches at least one replica holding the latest *successful* write, but two things still break linearizability. Conflicts are resolved by last-write-wins on client or coordinator timestamps, so with clock skew a later write can lose to an earlier one. A write that fails (it reached one replica but not a quorum) is reported as failed, yet that replica keeps it, and a later read or repair can surface it, so a value the client was told didn't commit appears anyway. Quorums give "read your latest acknowledged write, usually". For real linearizability on a key, Cassandra offers lightweight transactions (`IF` conditions, run through Paxos), which cost several extra round trips. Use them only for the operations that need them, such as claiming a unique username.
 
-The trap: memorizing "Cassandra is AP, Spanner is CP" as fixed facts rather than defaults that specific configuration can shift.
+The trap: answering "R + W > N, so it's strongly consistent". Quorum overlap is necessary for linearizability but not sufficient: last-write-wins and partially applied failed writes still break it.
 
 **Q (Medium): During a partition, what exactly becomes unavailable in a CP system?**
 
@@ -128,7 +130,7 @@ The trap: describing CP as "the database goes down during a partition". Most of 
 
 **Q (Low): Give an example of a CP choice and an AP choice during a partition, with a real consequence of each.**
 
-Answer: A CP choice: a quorum-based system refuses writes (or reads) on a minority partition until it can reach a majority again — the consequence is that some clients get errors or timeouts during the partition, but no client ever sees conflicting or stale data presented as current. An AP choice: a system like Cassandra keeps serving reads and writes on both sides of a partition — the consequence is that two clients on different sides can read different (possibly conflicting) values until the partition heals and the system reconciles them, typically via version vectors or last-write-wins.
+Answer: A CP choice: a quorum-based system refuses writes (or reads) on a minority partition until it can reach a majority again — the consequence is that some clients get errors or timeouts during the partition, but no client ever sees conflicting or stale data presented as current. An AP choice: a system like Cassandra keeps serving reads and writes on both sides of a partition — the consequence is that two clients on different sides can read different (possibly conflicting) values until the partition heals and the system reconciles them, by last-write-wins in Cassandra's case, which silently discards one of the conflicting writes.
 
 The trap: describing only the mechanism (quorum, or multi-side writes) without naming the concrete user-facing consequence — an interviewer is checking whether you understand what each choice actually costs a real client during the partition.
 
@@ -138,6 +140,7 @@ The trap: describing only the mechanism (quorum, or multi-side writes) without n
 - [ ] I can explain why partition tolerance isn't a real option to decline for a distributed system.
 - [ ] I can explain what PACELC adds beyond CAP and why it's relevant on every request, not just during partitions.
 - [ ] I can avoid giving a real database a single unqualified CP/AP label without checking its tunable settings.
+- [ ] I can explain why quorum reads and writes (R + W > N) are not enough for linearizability.
 
 ## Links
 

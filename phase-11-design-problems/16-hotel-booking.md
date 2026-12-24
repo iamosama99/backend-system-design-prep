@@ -8,7 +8,8 @@
 | Inventory model | One row per **hotel, room type and night**: `total_rooms`, `reserved_rooms`. A booking reserves a count of a room type, not a specific room; rooms are assigned at check-in |
 | Reserving a range | One transaction on the hotel's shard: lock the nights in date order, update every night with a condition (`reserved + n <= limit`), and require that **all** nights updated, or roll back |
 | Overbooking | A per-hotel, per-room-type policy: the limit is `total × (1 + overbook_ratio)`, chosen from no-show rates, with a plan for guests who can't be accommodated |
-| Idempotency | An `Idempotency-Key` stored uniquely with the reservation in the same transaction; payment keys derived from the reservation ID. A retry returns the original booking |
+| Idempotency | An `Idempotency-Key` stored uniquely with the reservation in the same transaction; payment keys derived from the reservation ID. A retry returns the original booking, or resumes its payment |
+| Paying upfront | Reserve the nights as `pending_payment`, then authorize → confirm (conditional, before the hold expires) → capture; void the authorization if the hold expired first |
 | Search vs booking | Search reads a cached, eventually consistent read model (availability and lowest prices per hotel per date); booking does the authoritative check on the primary. "Just sold out" at booking time is an accepted outcome |
 | Biggest traps | Availability stored as one row per hotel; booking a date range one night at a time, leaving partial bookings; a retried request booking twice |
 
@@ -248,9 +249,10 @@ The booking request is the one that matters most to retry safely: the user taps 
 
 ```typescript
 export async function createReservation(guestId: string, req: BookingRequest, idemKey: string) {
-  // Fast path for retries that arrive after the first attempt committed.
+  // Fast path for retries that arrive after the first attempt committed. If that attempt crashed
+  // before paying, resume the payment instead of returning a hold that will silently expire.
   const prior = await db.reservations.findByKey(guestId, idemKey);
-  if (prior) return prior.response;
+  if (prior) return prior.status === "pending_payment" ? completePayment(prior, req.paymentMethodId) : prior;
 
   const reservation = await db.transaction(shardOf(req.hotelId), async (tx) => {
     const total = await priceStay(tx, req);                       // sum of nightly rates, rate plan rules
@@ -271,12 +273,23 @@ export async function createReservation(guestId: string, req: BookingRequest, id
     throw err;
   });
 
-  if (reservation.status === "pending_payment") {
-    // Payment outside the inventory transaction, with a key derived from the reservation.
-    await payments.charge(reservation.total, req.paymentMethodId, { idempotencyKey: `res:${reservation.reservationId}` });
-    await confirmReservation(reservation.reservationId);           // conditional: pending_payment -> confirmed
+  return reservation.status === "pending_payment" ? completePayment(reservation, req.paymentMethodId) : reservation;
+}
+
+// Payment runs outside the inventory transaction. It spans two systems, so the order is fixed and
+// every failure has a compensation: authorize (money reserved, not moved), confirm, then capture.
+async function completePayment(r: Reservation, paymentMethodId: string): Promise<Reservation> {
+  const id = r.reservationId;
+  const auth = await payments.authorize(r.total, paymentMethodId, { idempotencyKey: `auth:${id}` });
+
+  // Conditional: pending_payment -> confirmed, only while hold_expires_at > now().
+  const confirmed = await confirmReservation(id);
+  if (!confirmed) {                                   // the sweeper expired the hold first
+    await payments.void(auth.id, { idempotencyKey: `void:${id}` });
+    throw new ConflictError("hold_expired");          // nobody is charged for a room they didn't get
   }
-  return reservation;
+  await payments.capture(auth.id, { idempotencyKey: `cap:${id}` }); // retried; a reconciler flags confirmed-but-uncaptured
+  return { ...r, status: "confirmed" };
 }
 ```
 
@@ -285,15 +298,15 @@ The rules (7.6):
 - **The client generates the key** once per booking attempt and reuses it on retries.
 - **The key is recorded in the same transaction** as the inventory change and the reservation, with a unique constraint. If the key were recorded after the transaction, a crash in between would let a retry book again.
 - **Concurrent duplicates** (two copies of the request arriving at once) can't both commit: the unique constraint rejects the second, which returns the first's result.
-- **Payment uses its own idempotency key derived from the reservation ID**, so retrying payment never charges twice, however many times the client or the server retries.
+- **Payment uses idempotency keys derived from the reservation ID** (`auth:`, `cap:`, `void:`), so retrying payment never charges twice, however many times the client or the server retries, and a retried booking request resumes a payment that the first attempt didn't finish.
 
 ### Pay-now bookings: holds that expire
 
 For rates paid upfront, inventory is reserved before payment so the room can't be sold to someone else while the card is charged, which is the same hold idea as 11.15:
 
 - The reservation is created as `pending_payment` with `hold_expires_at` 15 minutes ahead, and its nights are already counted in `reserved_rooms`.
-- On successful payment, a conditional update moves it to `confirmed` (`WHERE status = 'pending_payment'`).
-- If payment fails or the user abandons, the hold expires. A sweeper (5.17) finds pending reservations past `hold_expires_at` using an index and, in one transaction per reservation, marks the reservation `expired` (conditionally, still `pending_payment`) and decrements `reserved_rooms` for its nights. The conditional status change ensures inventory is released exactly once, even if the sweeper and a late payment confirmation race.
+- Payment is **authorized** first, which reserves the money without moving it. Then a conditional update moves the reservation to `confirmed` (`WHERE status = 'pending_payment' AND hold_expires_at > now()`). Only if that succeeded is the payment **captured**.
+- If payment fails or the user abandons, the hold expires. A sweeper (5.17) finds pending reservations past `hold_expires_at` using an index and, in one transaction per reservation, marks the reservation `expired` (conditionally, still `pending_payment`) and decrements `reserved_rooms` for its nights. The conditional status change ensures inventory is released exactly once, even if the sweeper and a late payment confirmation race. Whoever loses that race gets zero rows: if it's the confirmation, the authorization is voided, so the guest is never charged for a room they didn't get. That's why the page authorizes before confirming and captures after; charging first would turn this race into a refund.
 - Pay-at-hotel rates skip the hold: the reservation is `confirmed` immediately, guaranteed by a card the hotel can charge for no-shows.
 
 ### Cancellations and modifications
@@ -315,7 +328,7 @@ The consequence: search can show a room that's sold out by the time the user boo
 
 The reverse direction matters too: a booking or cancellation shows up in search within seconds through the change stream, and a hotel's own changes (closing rooms, new rates) the same way.
 
-### External inventory: channel managers
+### External inventory: channel managers (if asked)
 
 Hotels sell the same rooms through several platforms and their own website, usually through a channel manager that holds the hotel's true inventory. Two common integrations:
 
@@ -332,7 +345,7 @@ Either way, the risk of cross-channel overbooking exists, and the hotel's overbo
 | Popular hotel and dates | Concurrent bookings on the same rows | Row locks per night in date order; short transactions; contention is modest at hotel booking rates |
 | Inventory shard down | Bookings for its hotels fail | Replicas with automatic failover (6.7); searches still work from the read model |
 | Read model lag | Search shows sold-out rooms | Seconds of lag; fresher availability on the hotel page; graceful 409 handling at booking |
-| Payment provider slow | Holds near expiry | Payment outside the inventory transaction; hold long enough for payment; idempotent payment keys |
+| Payment provider slow | Holds near expiry | Payment outside the inventory transaction; hold long enough for payment; authorize, confirm, then capture, voiding if the hold expired; idempotent payment keys |
 | Sweeper falls behind | Abandoned holds keep inventory reserved longer | Monitor the oldest expired hold; holds count against inventory until released, so lag means unsold rooms, never oversold ones |
 | Duplicate requests | Double booking or charge | Idempotency key in the booking transaction; payment keys from the reservation ID |
 | Channel manager rejects a booking | Booking can't be fulfilled | Pending-confirmation state; refund and notify; suggest alternatives |
@@ -367,6 +380,7 @@ Either way, the risk of cross-channel overbooking exists, and the hotel's overbo
 - **A retried request booking twice.** Lost responses lead to retries. Store the client's idempotency key uniquely in the same transaction as the reservation, and derive payment keys from the reservation ID.
 - **Locking nights in arbitrary order,** causing deadlocks between overlapping stays.
 - **Calling the payment provider inside the inventory transaction,** holding row locks for seconds.
+- **Capturing payment before confirming the hold,** so a hold that expired mid-payment means a charged guest with no room.
 - **Reading primary inventory for every search.**
 - **Cancellations that release inventory without a conditional status change,** so a double cancel releases rooms twice.
 
@@ -376,19 +390,19 @@ Either way, the risk of cross-channel overbooking exists, and the hotel's overbo
 
 Answer: One row per hotel, room type and night, holding `total_rooms`, an `overbook_limit` and `reserved_rooms`, sharded by hotel. Guests book a room type, not a specific room, so counts are enough, and each night is an independent quantity. A booking conditionally increments the rows for its nights, and a `CHECK` constraint keeps `reserved_rooms` within the limit as a backstop. Availability for a stay is the minimum across its nights. Search uses a derived read model built from these rows.
 
-The trap: Availability stored as one row per hotel, which serializes every booking at the hotel and can't be enforced by the database.
+The trap: "A `hotels` row with an `availability` JSON column": availability stored as one row per hotel, which serializes every booking at the hotel and can't be enforced by the database.
 
 **Q (High): How do you reserve three nights so you never end up with only two?**
 
 Answer: In one transaction on the hotel's shard. Lock the three inventory rows with `SELECT ... FOR UPDATE ORDER BY stay_date`, check that every night has room, then conditionally increment all three and require that three rows were updated. Any failure rolls back the whole transaction, so either all nights are reserved or none. Date order prevents deadlocks with overlapping stays. Payment happens outside the transaction.
 
-The trap: Booking a date range one night at a time, which leaves partial bookings when a later night fails or the process crashes.
+The trap: "Loop over the nights and call reserveNight for each": booking a date range one night at a time, which leaves partial bookings when a later night fails or the process crashes.
 
 **Q (High): The user taps Book, the reservation is created, but the response is lost and the app retries. What happens?**
 
 Answer: The app sends the same `Idempotency-Key` on the retry. The booking service stored that key with the reservation, in the same transaction as the inventory update, under a unique constraint on guest and key. The retry finds the existing reservation and returns it; if both copies arrive at once, the unique constraint rejects the second, which then returns the first's result. The payment's idempotency key is derived from the reservation ID, so it can't be charged twice either.
 
-The trap: A retried request booking twice, or an idempotency key recorded after the booking transaction, so a crash in between still allows a duplicate.
+The trap: "Check whether this guest already has a booking for those dates": a heuristic, not a key, so a retried request books twice (or a genuine second room is refused), or an idempotency key recorded after the booking transaction, so a crash in between still allows a duplicate.
 
 **Q (High): Search showed a room as available, but booking says it's sold out. Is that a bug?**
 
@@ -404,9 +418,9 @@ The trap: Implementing overbooking as "skip the availability check sometimes", w
 
 **Q (Medium): A guest pays upfront. How do you make sure the room isn't sold while their card is being charged?**
 
-Answer: Reserve first, then pay. The reservation is created as `pending_payment`, with its nights already counted in `reserved_rooms` and a hold expiry about 15 minutes out. Payment runs outside the inventory transaction with an idempotency key from the reservation ID. Success moves it to `confirmed` with a conditional update. If payment fails or the user abandons, a sweeper expires the hold: in one transaction, it marks the reservation `expired`, only if still pending, and decrements the nights.
+Answer: Reserve first, then pay. The reservation is created as `pending_payment`, with its nights already counted in `reserved_rooms` and a hold expiry about 15 minutes out. Payment runs outside the inventory transaction with idempotency keys from the reservation ID: authorize, then confirm with a conditional update (still pending, not expired), then capture. If the confirmation finds the hold already expired, the authorization is voided. If payment fails or the user abandons, a sweeper expires the hold: in one transaction, it marks the reservation `expired`, only if still pending, and decrements the nights.
 
-The trap: Charging first and reserving afterwards, so the last room can be sold to two paying guests, or holds that never expire.
+The trap: "Charge the card, then mark the reservation confirmed": if the hold expired in between, the guest has paid for a room they don't have; or charging before reserving, so the last room is sold to two paying guests.
 
 **Q (Medium): How do cancellations and date changes update inventory safely?**
 

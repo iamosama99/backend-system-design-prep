@@ -39,8 +39,8 @@ Safe practices:
 
 | Change | Unsafe way | Safe way (Postgres) |
 |---|---|---|
-| Add an index | `CREATE INDEX` (blocks writes for the whole build) | `CREATE INDEX CONCURRENTLY` (slower, doesn't block; check it finished valid) |
-| Add `NOT NULL` | `ALTER COLUMN SET NOT NULL` (scans the table under lock) | Add `CHECK (col IS NOT NULL) NOT VALID`, then `VALIDATE CONSTRAINT` (weaker lock), then `SET NOT NULL` uses it (Postgres 12+) |
+| Add an index | `CREATE INDEX` (blocks writes for the whole build) | `CREATE INDEX CONCURRENTLY` (slower, doesn't block; can't run inside a transaction block, which many migration tools open by default; check it finished valid) |
+| Add `NOT NULL` | `ALTER COLUMN SET NOT NULL` (scans the table under lock) | Add `CHECK (col IS NOT NULL) NOT VALID`, then `VALIDATE CONSTRAINT` (weaker lock), then `SET NOT NULL` uses it (Postgres 12+), then drop the now-redundant check |
 | Add a foreign key | `ADD FOREIGN KEY` (validates under a blocking lock) | `ADD ... NOT VALID`, then `VALIDATE CONSTRAINT` |
 | Change a column type | `ALTER COLUMN TYPE` (rewrites the table) | Expand and contract: new column, dual write, backfill, switch, drop |
 | Rename a column | `RENAME COLUMN` (instant, but breaks running code) | Expand and contract |
@@ -56,16 +56,16 @@ Renaming `users.name` to `users.full_name`:
 
 ```mermaid
 graph LR
-  E[1. Expand: add full_name column] --> W[2. Deploy: write both columns]
-  W --> B[3. Backfill full_name for old rows]
-  B --> R[4. Deploy: read full_name]
-  R --> S[5. Deploy: stop writing name]
-  S --> C[6. Contract: drop name]
+  E["Step 1 expand: add full_name column"] --> W["Step 2 deploy: write both columns"]
+  W --> B["Step 3: backfill full_name for old rows"]
+  B --> R["Step 4 deploy: read full_name"]
+  R --> S["Step 5 deploy: stop writing name"]
+  S --> C["Step 6 contract: drop name"]
 ```
 
 1. **Expand:** add `full_name` as a nullable column. Additive, instant, and invisible to the running code.
 2. **Dual write:** deploy code that writes both `name` and `full_name` on every insert and update, still reading `name`. Old servers (writing only `name`) and new servers coexist safely.
-3. **Backfill:** copy `name` into `full_name` for every existing row, in batches.
+3. **Backfill:** once every server runs the step-2 code, copy `name` into `full_name` for every row where they differ, in batches.
 4. **Switch reads:** deploy code that reads `full_name`. Verify (compare values, watch errors).
 5. **Stop writing the old column:** deploy code that writes only `full_name`.
 6. **Contract:** after a safe interval, and once nothing reads `name` (check query logs, other services, reports, ETL jobs), drop it.
@@ -94,7 +94,8 @@ async function backfillFullName(batchSize = 5_000) {
     // One short transaction per batch.
     await db.query(
       `UPDATE users SET full_name = name
-        WHERE id > $1 AND id <= $2 AND full_name IS NULL`,       // idempotent: safe to rerun
+        WHERE id > $1 AND id <= $2
+          AND full_name IS DISTINCT FROM name`,                 // idempotent: safe to rerun
       [lastId, upper],
     );
     lastId = upper;
@@ -107,7 +108,7 @@ async function backfillFullName(batchSize = 5_000) {
 }
 ```
 
-The properties that matter: **small batches** (short transactions, short locks), **keyed by primary key** (each batch is an index range scan, not a scan from the start), **idempotent** (rerunning a batch does no harm), **resumable** (a checkpoint survives restarts), and **throttled** (on replication lag and primary load, with a way to pause). Because new writes are already dual-writing from step 2, the backfill only needs to catch rows written before that.
+The properties that matter: **small batches** (short transactions, short locks), **keyed by primary key** (each batch is an index range scan, not a scan from the start), **idempotent** (rerunning a batch does no harm), **resumable** (a checkpoint survives restarts), and **throttled** (on replication lag and primary load, with a way to pause). Start it only after the step-2 deploy has finished everywhere, so every new write already sets both columns. The predicate is `IS DISTINCT FROM name`, not `full_name IS NULL`: during the rolling deploy, a new server may set `full_name` and an old server then change only `name`, leaving a stale, non-null `full_name` that an `IS NULL` check would skip.
 
 ### Moving to a new database
 
@@ -118,7 +119,7 @@ Bigger migrations move data to a different system: MySQL to Postgres, a monolith
 - **Change data capture (preferred):** take a consistent snapshot of the old database, load it into the new one, then stream every subsequent change from the old database's log (8.9) and apply it. The old database stays the single source of truth; changes arrive in commit order; the application isn't changed. The new store lags by seconds.
 - **Dual writes from the application:** write every change to both stores. Simpler to start, but the two writes aren't atomic: if one succeeds and the other fails, or two concurrent requests' writes arrive at the stores in different orders, the stores drift silently. Dual writes need a reconciliation job that compares and repairs, and they're a poor choice when correctness matters.
 
-**2. Shadow reads.** Send reads to both stores, return the old store's result to the user, and compare the two in the background, logging and counting mismatches. This finds data bugs, type and collation differences, and query translation errors with no user impact, and measures the new store's latency under real load.
+**2. Shadow reads.** Send reads to both stores, return the old store's result to the user, and compare the two in the background, logging and counting mismatches. This finds data bugs, type and collation differences, and query translation errors with no user impact, and measures the new store's latency under real load. Some mismatches are only CDC lag on a just-written row, so re-check a mismatch after a short delay before counting it.
 
 ```typescript
 async function getOrder(id: string) {
@@ -219,9 +220,15 @@ Answer: With dual writes, the application writes to two systems that don't share
 
 The trap: dual writes without a reconciliation job, assuming both writes always succeed.
 
+**Q (Low): A MySQL table needs a change that InnoDB can't do online. How do gh-ost and pt-online-schema-change differ, and what are the risks of each?**
+
+Answer: Both build a copy of the table with the new schema, copy rows across in chunks, keep the copy current with ongoing writes, and swap the tables with a rename at the end. pt-online-schema-change keeps the copy current with triggers on the original table, so every application write also writes the copy inside the same transaction: extra load and locking on the hot path, and pausing the copy doesn't stop the triggers. gh-ost has no triggers: it reads the row-based binlog like a replica and applies changes to the copy asynchronously, so it can truly pause and throttle on lag or load, but it needs row-based binlogs and doesn't support tables with foreign keys. Both need free disk roughly the table's size, run for hours on big tables, and end with a brief lock for the cut-over, so run them with throttling and schedule the cut-over for low traffic.
+
+The trap: "they're the same tool, pick either". Triggers put the cost on every production write, which matters most on exactly the busy tables you're altering, and foreign keys rule gh-ost out.
+
 **Q (Low): How do you backfill a column on a table with hundreds of millions of rows?**
 
-Answer: In small batches by primary key range (thousands of rows each, one short transaction per batch), making each batch idempotent (only update rows not yet filled) and saving a checkpoint so the job can resume after a crash or pause. Throttle on replication lag and primary load, and make it pausable. New writes should already be populating the column (dual write) before the backfill starts, so the backfill only has to handle rows written before that.
+Answer: In small batches by primary key range (thousands of rows each, one short transaction per batch), making each batch idempotent (only update rows whose new value differs from what it should be) and saving a checkpoint so the job can resume after a crash or pause. Throttle on replication lag and primary load, and make it pausable. New writes should already be populating the column (dual write) before the backfill starts, so the backfill only has to handle rows written before that.
 
 The trap: one giant `UPDATE`, which holds locks for its whole duration, floods replicas with WAL, bloats the table, and rolls back everything if it fails near the end.
 

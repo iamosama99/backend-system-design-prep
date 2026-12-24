@@ -7,7 +7,7 @@
 | Core problem | Track millions of moving drivers in real time, match each ride request to a good nearby driver within seconds, and run every trip through a reliable lifecycle that ends in a payment |
 | Location ingest | Drivers send a position every ~4 s (hundreds of thousands of updates per second) into an **in-memory index of fixed grid cells** (H3 hexagons or geohash) sharded by city. Raw history goes to Kafka and cold storage, never the primary database |
 | Moving-object index | Fixed cells: an update moves a driver ID between two cell sets in O(1). No tree to rebalance; stale drivers expire after ~30 s without updates |
-| Matching | Find available drivers in nearby cells, rank by road ETA, then **reserve atomically**: compare-and-set the driver from `available` to `offered` with an offer ID and expiry. Only one rider can win a driver |
+| Matching | Find available drivers in nearby cells, rank by road ETA, then **reserve atomically** in the city shard that owns the driver: compare-and-set from `available` to `offered` with an offer ID and expiry. Only one rider can win a driver |
 | Trip lifecycle | An explicit state machine (requested → matching → accepted → arriving → in progress → completed → paid, plus cancellations) in a durable store, changed only by conditional updates and published as events |
 | Biggest traps | Writing every location update to the primary database; constantly rebuilding a quadtree for moving drivers; offering the same driver to two riders at once |
 
@@ -63,13 +63,15 @@ Attempt this in 45 minutes before reading on: design the core of a ride-hailing 
 
 **Ride requests.** 30M trips/day ≈ 350/s on average, perhaps 1,500/s at peak (Friday night, end of a concert). Each request evaluates tens of candidate drivers, calls the routing service for ETAs, and may go through several offers before one is accepted.
 
+**ETA fan-out.** 1,500 requests/s × about 30 candidates each is about 45,000 road-ETA computations a second at peak, more with re-ranking after declines. That's the number that sizes the routing service, and it's why dispatch pre-filters by straight-line distance to a few dozen candidates, asks for their ETAs in one batched call, and caches ETAs per pair of cells for a minute or so.
+
 **Trips.** 30M trips a day × about 2 KB of trip record and events ≈ 60 GB/day. Trivial in size, but every one of those records is money, so durability and correctness matter more than volume.
 
 **Per-city sizing.** The workload is naturally partitioned: a big city might have 50,000 drivers online (12,500 updates/s) and a few hundred requests per second at peak. One in-memory shard per city (or per region of a large city) handles that easily.
 
 ## Storage Schema
 
-**Driver live state** (in memory, sharded by city; for example Redis or a custom service, replicated):
+**Driver live state** (in memory in the city's location shard, which is the **single owner** of every driver's position and status in that city; replicated to a standby by a change log):
 
 | Key | Value |
 |---|---|
@@ -95,7 +97,7 @@ Attempt this in 45 minutes before reading on: design the core of a ride-hailing 
 
 **Trip events** (append-only, by `trip_id`): every state transition with timestamp and actor, used for auditing, support and rebuilding state.
 
-**Offers** (in the dispatch shard's memory, logged): `offer_id → { trip_id, driver_id, expires_at, outcome }`.
+**Offers** (in the same location shard, logged): `offer_id → { trip_id, driver_id, expires_at, outcome }`.
 
 **Location history** (Kafka topic partitioned by driver, then the data lake): every raw update. A trip's route is extracted from it, or buffered by the trip service and written once at the end.
 
@@ -115,7 +117,7 @@ graph LR
   GW -->|request ride| TRIP[Trip service]
   TRIP --> TDB[(Trips DB<br/>durable)]
   TRIP --> DSP[Dispatch service<br/>per city]
-  DSP --> IDX
+  DSP -->|query + reserve<br/>via the owning shard| LOC
   DSP --> ETA[Routing / ETA service]
   DSP -->|offer| GW
   TRIP -->|outbox events| EV[[Trip events]]
@@ -127,7 +129,7 @@ graph LR
 
 **Location path:** driver app → gateway → the location service shard for the driver's city → update the in-memory index, append to Kafka, and if the driver is on a trip, publish the position to that trip's channel so the rider's app sees it move.
 
-**Request path:** rider app → trip service creates the trip (`requested`) durably → dispatch for that city finds candidates in the index, ranks by ETA, atomically reserves the best driver and sends an offer → the driver accepts → the trip service moves the trip to `accepted` and the rider is notified.
+**Request path:** rider app → trip service creates the trip (`requested`) durably → dispatch for that city asks the city's location shard for candidates, ranks them by ETA, asks the shard to atomically reserve the best driver, and the shard sends the offer → the driver accepts → the trip service moves the trip to `accepted` and the rider is notified.
 
 ## API Design
 
@@ -206,7 +208,7 @@ export function onLocation(u: LocationUpdate): void {
   Object.assign(d, { lat: u.lat, lng: u.lng, heading: u.heading, lastSeq: u.seq, updatedAt: Date.now() });
 
   locationLog.append(u);                            // Kafka: history, async, batched
-  if (d.status === "on_trip" || d.status === "offered") tripChannel.publish(d.tripId, u); // rider's map
+  if (d.status === "on_trip") tripChannel.publish(d.tripId, u);  // rider's map; not before acceptance
 }
 
 export function availableNear(lat: number, lng: number, rings: number): Driver[] {
@@ -232,7 +234,7 @@ Properties:
 
 **Why not a quadtree for drivers?** A quadtree splits cells when they hold too many points and merges them when they hold too few, which is ideal for static points with uneven density (11.12). With drivers moving every 4 seconds, points constantly cross node boundaries; nodes need splitting and merging all the time; updates must lock or copy parts of the tree while queries traverse it. Rebuilding the whole tree periodically (every few seconds) is the other option, and it means the index is always stale and burns CPU rebuilding a structure that's out of date as soon as it's built. Fixed cells trade some density-awareness (a downtown cell holds more drivers than a suburban one) for O(1) updates with no structure to maintain. Choosing the ring size by density handles the rest.
 
-**Redis GEO** (a sorted set keyed by geohash scores, with radius queries) is a common off-the-shelf alternative, and fine at moderate scale. A custom in-memory service gives more control over status filtering, expiry and per-city sharding.
+**Redis GEO** (a sorted set keyed by geohash scores, with radius queries) is a common off-the-shelf alternative, and fine at moderate scale. A custom in-memory service gives more control over status filtering, expiry and per-city sharding. Whichever you pick, **one store owns driver status**: if positions and status live in Redis, the reservation is a Lua script on the driver's key and the index reads status from Redis too. Keeping the index in one place and the status in another means the index filters on a status the reservation never updated.
 
 ### Matching riders to drivers
 
@@ -252,35 +254,39 @@ When a ride is requested:
 
 This is the core correctness requirement. Two riders request rides near a stadium at the same moment. Two dispatch workers each search the index, and each sees Driver 42 as available and best. If each then sends an offer, Driver 42 receives two offers, or accepts one while the other rider's app shows them as "on the way". Check-then-act across two workers is a race (10.5).
 
-**The fix: an atomic reservation on the driver's state**, a compare-and-set from `available` to `offered`, that only one dispatcher can win:
+**The fix: an atomic reservation on the driver's state**, a compare-and-set from `available` to `offered`, made by the one component that owns that state. Here that's the city's location shard: it applies location updates, reservations and releases for its drivers on one event loop, so a check and the change that follows it can't interleave with another dispatcher's (10.5). Large cities split into several regions, and a driver near a boundary still has exactly one owning shard at a time.
 
 ```typescript
-// Redis Lua script: atomic on the shard that holds this driver's state.
-const RESERVE = `
-  local d = redis.call('HMGET', KEYS[1], 'status', 'version')
-  if d[1] ~= 'available' then return 0 end
-  redis.call('HSET', KEYS[1], 'status', 'offered', 'offer_id', ARGV[1], 'trip_id', ARGV[2],
-             'offer_expires_at', ARGV[3], 'version', tonumber(d[2]) + 1)
-  return tonumber(d[2]) + 1
-`;
+// Runs inside the city shard that owns the driver (the same process as onLocation).
+export function reserveDriver(driverId: string, tripId: string, now = Date.now()): Offer | null {
+  const d = drivers.get(driverId);
+  if (!d || now - d.updatedAt >= STALE_MS) return null;                   // gone or stale
+  const offerExpired = d.status === "offered" && d.offerExpiresAt! < now; // a dead dispatcher's offer
+  if (d.status !== "available" && !offerExpired) return null;             // someone else got this driver first
 
-export async function reserveDriver(driverId: string, tripId: string): Promise<Offer | null> {
-  const offerId = newId("of");
-  const expiresAt = Date.now() + 15_000;
-  const version = await redis.eval(RESERVE, [`driver:${driverId}`], [offerId, tripId, String(expiresAt)]);
-  if (version === 0) return null;                  // someone else got this driver first: try the next one
-  await gateways.send(driverId, { t: "offer", offerId, tripId, expiresAt });
-  return { offerId, driverId, tripId, version, expiresAt };
+  const offer = { offerId: newId("of"), driverId, tripId, expiresAt: now + 15_000 };
+  Object.assign(d, { status: "offered", offerId: offer.offerId, tripId, offerExpiresAt: offer.expiresAt });
+  replicationLog.append({ t: "reserved", ...offer });                     // the standby applies the same change
+  gateways.send(driverId, { t: "offer", ...offer });                      // only after the state changed
+  return offer;
+}
+
+export function acceptOffer(driverId: string, offerId: string, now = Date.now()): boolean {
+  const d = drivers.get(driverId);
+  if (!d || d.status !== "offered" || d.offerId !== offerId || d.offerExpiresAt! < now) return false; // 409
+  d.status = "on_trip";                       // provisional: undone if the trip is no longer `matching`
+  replicationLog.append({ t: "accepted", driverId, offerId });
+  return true;
 }
 ```
 
 What makes this complete:
 
-- **Only one reservation succeeds.** The second dispatcher's script sees `offered` and returns 0, and it moves on to its next candidate. Index queries can return slightly stale availability, but the reservation is checked against the authoritative state.
-- **Offers expire.** If the driver doesn't respond within 15 seconds, a timer (or the next reservation attempt seeing `offer_expires_at` in the past) returns the driver to `available`. A driver can't be stuck in `offered` forever because a dispatcher crashed.
-- **Acceptance is conditional on the offer ID.** When the driver taps Accept, the server checks that the driver is still `offered` with *this* `offer_id`. An acceptance arriving after the offer expired and the driver was re-offered elsewhere is rejected with 409. The offer ID acts as a fencing token (7.5): a stale acceptance can't take effect.
-- **The trip side is conditional too.** Accepting moves the trip from `matching` to `accepted` only if it's still `matching`. If the rider cancelled a second earlier, the acceptance fails and the driver goes back to `available`.
-- **One writer per city simplifies all of this.** If each city's dispatch runs as a single partition owner (one process handling that city's requests in order), there's no concurrency on driver state within the city at all (10.5). Large cities split into several regions, and a driver near a region boundary still has exactly one owner at a time.
+- **Only one reservation succeeds.** A second dispatcher's call finds `offered` and returns null, and it moves on to its next candidate. Candidate lists can be slightly stale, but the reservation is checked against the authoritative state in its owner.
+- **Offers expire.** If the driver doesn't respond within 15 seconds, a timer in the shard returns the driver to `available`, and even without the timer the next reservation treats an expired offer as free. A driver can't be stuck in `offered` because a dispatcher crashed.
+- **Acceptance is conditional on the offer ID.** When the driver taps Accept, the shard checks that the driver is still `offered` with *this* `offer_id` and before expiry. An acceptance arriving after the offer expired and the driver was re-offered elsewhere is rejected with 409. The offer ID acts as a fencing token (7.5): a stale acceptance can't take effect.
+- **The trip side is conditional too.** The trip service then moves the trip from `matching` to `accepted` only if it's still `matching`. If the rider cancelled a second earlier, that update matches nothing and the trip service tells the shard to release the driver back to `available`. The two writes are in different systems, so the order is fixed (driver first, then trip) and the release is the compensation; a periodic check of `on_trip` drivers against active trips catches any release that was lost.
+- **Failover.** The standby has applied the same change log, so it takes over with the same statuses and offers. If it lags, the worst case is an offer the driver never answers, which expires; drivers who are `on_trip` are re-derived from the trips store, the durable truth.
 
 A distributed lock per driver would also work, but it needs leases and fencing to be safe, and it adds a round trip. A single atomic compare-and-set on the state the lock would protect is simpler and stronger (7.5).
 
@@ -296,8 +302,11 @@ stateDiagram-v2
   matching --> no_drivers: timeout / attempts exhausted
   matching --> cancelled: rider cancels
   accepted --> arriving
+  accepted --> cancelled: rider cancels
+  accepted --> matching: driver cancels, re-dispatch
   arriving --> arrived: driver at pickup
-  arriving --> cancelled: rider or driver cancels (fee rules)
+  arriving --> cancelled: rider cancels (fee rules)
+  arriving --> matching: driver cancels, re-dispatch
   arrived --> in_progress: trip started
   arrived --> cancelled: no-show after wait time
   in_progress --> completed: driver ends trip
@@ -314,17 +323,17 @@ Rules that make it robust:
 - **Every transition is a conditional update** on the expected current state (and version): `UPDATE trips SET state = 'in_progress', started_at = now() WHERE trip_id = $1 AND state = 'arrived'`. If zero rows change, the transition is invalid or already happened, and the call returns the current state instead of failing. That makes every transition **idempotent**: a driver app that retries "start trip" after a timeout gets the same result.
 - **Every transition appends an event** (trip events table) and publishes it through an outbox (8.9) to payments, notifications, receipts and analytics. Downstream systems react to events, not to direct calls inside the transition.
 - **Timeouts are first-class:** no driver found within the limit, rider no-show after a wait, driver not arriving. Scheduled timers (5.17) fire transitions, and those are conditional too, so a timer that fires after the trip already moved on does nothing.
-- **Cancellation rules depend on state:** free while matching, a fee after the driver has been travelling for a while, not allowed once in progress (the trip is ended instead).
+- **Cancellation rules depend on state and on who cancels:** a rider cancels free while matching, pays a fee after the driver has been travelling for a while, and can't cancel once in progress (the trip is ended instead). A driver who cancels before pickup sends the trip back to `matching`, excluding that driver, rather than cancelling the rider's trip.
 - **Driver status follows the trip:** `accepted` sets the driver to `on_trip`; `completed` or `cancelled` returns them to `available`. These are done by the trip service in response to its own transitions, with the driver's live state treated as a cache of the trip's truth. If the location store loses state, it's rebuilt from active trips.
 - **Payment is a separate stage** after `completed`: the fare is computed from the route and time, and the payment service charges with an idempotency key derived from the trip ID (11.24). A failed payment doesn't undo the trip; it moves to `payment_failed` and is retried.
 
 ### Live updates to riders
 
-While the driver approaches and during the trip, the rider's map shows the car moving. The location service, which already receives every update, checks whether the driver is on an offer or trip and publishes the update to a channel for that trip. The rider's gateway subscribes to the channel for the trip its rider is watching and pushes updates down the rider's connection (10.6). It's a channel with exactly two subscribers (the rider's devices), so fan-out is trivial. The client interpolates between 4-second updates so the car moves smoothly instead of jumping.
+While the driver approaches and during the trip, the rider's map shows the car moving. The location service, which already receives every update, checks whether the driver is on a trip (after acceptance, never during an offer) and publishes the update to a channel for that trip. The rider's gateway subscribes to the channel for the trip its rider is watching and pushes updates down the rider's connection (10.6). It's a channel with exactly two subscribers (the rider's devices), so fan-out is trivial. The client interpolates between 4-second updates so the car moves smoothly instead of jumping.
 
 ETA updates (minutes to pickup) are recomputed periodically from the driver's position and pushed the same way.
 
-### Surge pricing, briefly
+### Surge pricing (if asked)
 
 Prices rise when demand exceeds supply in an area. A stream job (8.10) consumes location updates and ride requests and computes, per cell group per minute, the ratio of open requests to available drivers. Smoothing over time and space keeps prices from flickering. The multiplier is attached to fare quotes; the rider accepts a quote (`fare_quote_id`) before requesting, so the price is fixed at request time.
 
@@ -373,6 +382,7 @@ The design isolates failure by **city** (each city's location and dispatch shard
 - **Offering the same driver to two riders at once.** Two dispatchers reading "available" both send offers. Reserve with an atomic compare-and-set to `offered`, expire offers, and accept only with the current offer ID.
 - **Matching by straight-line distance only,** sending a driver who's across a river.
 - **Offers that never expire,** leaving drivers stuck in `offered` after a dispatcher crash.
+- **Keeping driver status in two stores** (an index in one place, reservations in another), so the index offers drivers the reservation already took.
 - **Trip transitions that aren't conditional,** so retries or late timers corrupt state.
 - **Holding the rider's HTTP request open** while matching runs.
 - **Trusting out-of-order location updates,** moving drivers backwards.
@@ -381,9 +391,9 @@ The design isolates failure by **city** (each city's location and dispatch shard
 
 **Q (High): Drivers send their location every 4 seconds. Where do those updates go?**
 
-Answer: Into an in-memory store, not the primary database. At 2 million drivers that's about 500,000 updates per second of data that's stale in 4 seconds; durable, indexed, replicated database writes would be enormous waste and would compete with trips and payments. Each update goes through a gateway to the location service shard for the driver's city, which updates an in-memory cell index (replicated, rebuilt within seconds from the next updates if lost) and appends the raw update to Kafka for history, receipts, analytics and ETA models. If the driver is on a trip, the update is also published to the trip's channel for the rider's map.
+Answer: Into an in-memory store, not the primary database. At 2 million drivers that's about 500,000 updates per second of data that's stale in 4 seconds; durable, indexed, replicated database writes would be enormous waste and would compete with trips and payments. Each update goes through a gateway to the location service shard for the driver's city, which owns that driver's live state and updates an in-memory cell index (replicated, rebuilt within seconds from the next updates if lost) and appends the raw update to Kafka for history, receipts, analytics and ETA models. If the driver is on a trip, the update is also published to the trip's channel for the rider's map.
 
-The trap: Writing every location update to the primary database.
+The trap: "`UPDATE drivers SET lat, lng` with a spatial index on the column": writing every location update to the primary database, half a million durable writes a second for values stale in 4 seconds.
 
 **Q (High): How do you index drivers so you can find the nearest available ones quickly?**
 
@@ -393,9 +403,9 @@ The trap: Constantly rebuilding a quadtree for moving drivers, or using a struct
 
 **Q (High): Two riders request at the same moment and both want the same nearby driver. What stops a double offer?**
 
-Answer: The offer is gated by an atomic compare-and-set on the driver's state from `available` to `offered`, storing an offer ID and expiry, for example in a Lua script on the driver's shard. Only one dispatcher's reservation succeeds; the other sees `offered` and moves to its next candidate. Offers expire after about 15 seconds and the driver returns to `available`. Acceptance is checked against the current offer ID, so a late acceptance of an expired offer is rejected. Running dispatch as one writer per city removes the race altogether.
+Answer: The offer is gated by an atomic compare-and-set on the driver's state from `available` to `offered`, storing an offer ID and expiry, made by the one component that owns driver status: the city's location shard on its single event loop (or a Lua script, if driver state lives in Redis). Only one dispatcher's reservation succeeds; the other sees `offered` and moves to its next candidate. Offers expire after about 15 seconds and the driver returns to `available`. Acceptance is checked against the current offer ID, so a late acceptance of an expired offer is rejected. Because one shard owns each driver's status, there's no second copy for two dispatchers to read and act on.
 
-The trap: Offering the same driver to two riders at once, because both dispatchers checked availability and then acted.
+The trap: "Dispatch reads the driver's status, and if it's available, sends the offer": both dispatchers read `available` and the same driver is offered to two riders at once.
 
 **Q (High): Walk through the trip lifecycle and how you keep it consistent with flaky mobile networks.**
 
@@ -417,7 +427,7 @@ The trap: Offers with no expiry, leaving drivers stuck in `offered` when a dispa
 
 **Q (Medium): How does the rider see their driver moving on the map?**
 
-Answer: The location service already receives every update. When the driver is on an offer or trip, it publishes each update to a channel for that trip. The rider's gateway subscribes to that channel and pushes updates over the rider's WebSocket. The client interpolates between updates every 4 seconds so the car moves smoothly. ETA to pickup is recomputed periodically and pushed the same way.
+Answer: The location service already receives every update. Once the driver has accepted and is on the trip, it publishes each update to a channel for that trip. The rider's gateway subscribes to that channel and pushes updates over the rider's WebSocket. The client interpolates between updates every 4 seconds so the car moves smoothly. ETA to pickup is recomputed periodically and pushed the same way.
 
 The trap: Having the rider's app poll the database for the driver's location every second.
 

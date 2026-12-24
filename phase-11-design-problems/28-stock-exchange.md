@@ -79,9 +79,11 @@ Attempt this in 45 minutes before reading on: design an exchange that matches or
 | Sequencer: assign number, replicate to journal quorum | 20–50 µs |
 | Matching | 1–5 µs |
 | Output to gateway and acknowledgement | 5–10 µs |
-| **Total** | **about 50–80 µs** |
+| **Total** | **about 40–75 µs** |
 
-**The database alternative.** A database round trip is 0.5–2 ms. If the matching thread for a symbol waited for one per order, that symbol would be capped at about **1,000 orders/s**, 100 times below its peak, with latency 10–40 times over budget, and jitter whenever the database paused.
+**The database alternative.** A database round trip is 0.5–2 ms. If the matching thread for a symbol waited for one per order, that symbol would be capped at about **1,000 orders/s**, 100 times below its peak, with latency 5–20 times over the 100 µs budget, and jitter whenever the database paused.
+
+**Pipelined replication.** If the sequencer replicated one event, waited 20–50 µs for the quorum, and only then started the next, a partition would top out at 20,000–50,000 events/s, below the hottest symbol's 100,000/s. So replication is **pipelined and batched**: the sequencer keeps sending events without waiting, replicas acknowledge the highest `seq` they hold, and everything up to the quorum's acknowledged `seq` is released to the engine together. Throughput is then set by bandwidth (64 MB/s is trivial), while each event still waits one quorum round trip, which is the 20–50 µs in the budget.
 
 ## Storage Schema
 
@@ -136,7 +138,7 @@ graph LR
 
 - **Gateways** hold broker sessions, validate messages, enforce per-session sequence numbers and throttles.
 - **Risk** checks each order against the account's limits in memory.
-- **The sequencer** gives each accepted event the next sequence number for its partition and replicates it to the journal (in memory on a quorum of replicas, with batched disk writes) before releasing it to the engine.
+- **The sequencer** gives each accepted event the next sequence number for its partition and replicates it to the journal (in memory on a quorum of replicas, with batched disk writes) before releasing it to the engine. Replication is pipelined: many events are in flight at once and acknowledged by highest `seq`.
 - **Matching engines** apply events in sequence order to in-memory order books, one thread per book, and emit outputs. Standbys apply the same sequence and discard their outputs unless promoted.
 - **Outputs** go back to gateways (acks and fills to the owners), to market data publishers, and to asynchronous consumers that write databases and feed clearing.
 
@@ -259,8 +261,8 @@ One thread per book, consuming a sequenced input stream, has none of these probl
 
 1. It receives risk-checked events from gateways for its partition.
 2. It assigns the next sequence number: `seq = last + 1`.
-3. It replicates the event to the journal replicas and waits for a quorum to acknowledge (in memory on the replicas; disks are written in batches behind it).
-4. It releases the event to the matching engine and the standby.
+3. It streams the event to the journal replicas without waiting for earlier events to be acknowledged. Replicas acknowledge the highest contiguous `seq` they hold (in memory; disks are written in batches behind it).
+4. When a quorum has acknowledged up to some `seq`, it releases every event up to that point, in order, to the matching engine and the standby.
 
 Because the journal is written **before** matching, an acknowledged order is never lost: whatever happens afterwards, it's in the journal and will be replayed.
 
@@ -327,7 +329,7 @@ This separation is what makes the latency budget possible: the decision is made 
 
 **No duplicates, no gaps.** Outputs are identified by input `seq`. After a failover, the new primary may republish outputs for the last few sequence numbers that the old one already published; receivers drop anything with a `seq` they've already processed. Because the engine is deterministic, the republished outputs are identical, so there's no conflict to resolve.
 
-**Broker sessions.** If a gateway fails, brokers reconnect to another and resend messages after the last `client_seq` the exchange acknowledged. Messages with a `client_seq` already in the journal are recognised as duplicates and acknowledged again without being applied twice.
+**Broker sessions.** If a gateway fails, brokers reconnect to another and resend messages after the last `client_seq` the exchange acknowledged. A session's orders span many symbol partitions, so the last applied `client_seq` per session can't live in one engine: each journalled event carries `(session_id, client_seq)`, and a small **session table** (last `client_seq` per session, rebuilt from the journals' recent tail on gateway start) is shared by the gateways. Messages at or below that number are recognised as duplicates and acknowledged again without being applied twice.
 
 ### Market data fan-out
 
@@ -356,9 +358,9 @@ Before an order is sequenced, it's checked against limits, in memory:
 
 - **Order-level:** maximum quantity and notional value, price collars (no limit price more than, say, 10% from the reference price), valid symbol and session state.
 - **Account-level:** open order exposure and positions against credit limits set by the member's clearing firm.
-- **Member-level:** message rate throttles and a **kill switch** that cancels all of a member's orders and blocks new ones instantly (a runaway algorithm is the classic case).
+- **Member-level:** message rate throttles and a **kill switch** that blocks new orders at the gateways and risk engine instantly, and cancels all of the member's resting orders (a runaway algorithm is the classic case). Those orders sit in every symbol partition, so the kill switch is a `MassCancel(member)` event sequenced into **each partition's** stream; each engine cancels that member's orders in its own books, in order with everything else, so replay reproduces it.
 
-Risk state (open exposure, positions) changes with every ack, cancel and fill, so the risk engine consumes the matching engine's output stream to keep it current. Risk is partitioned by account, so each account's checks are single-threaded and consistent. Checks that depend on the book (price collars against the last trade, limit-up/limit-down bands) run inside the matching engine, which has that state.
+**Reserve at check time.** If exposure were updated only when fills and acks came back, two orders from one account arriving microseconds apart would both pass the credit check before either was reflected. So the risk engine **reserves** the order's worst-case exposure (quantity × limit price) the moment it passes, and releases or adjusts the reservation on reject, cancel or fill, read from the output stream. Risk is partitioned by account, so each account's checks and reservations are single-threaded and consistent. The risk engine's state isn't in the journal, so on restart it rebuilds open exposure from the engines' current books (resting orders) and the day's fills, and holds new orders until that's done. Checks that depend on the book (price collars against the last trade, limit-up/limit-down bands) run inside the matching engine, which has that state.
 
 **Market-wide controls** are sequenced events: trading halts for a symbol (news pending), volatility interruptions that switch a symbol to an auction, and market-wide circuit breakers.
 
@@ -455,9 +457,9 @@ The trap: Unicast TCP to each participant from the engine, which is slow, unequa
 
 **Q (Medium): How do pre-trade risk checks avoid slowing down matching?**
 
-Answer: They run in memory, before sequencing, in a risk engine partitioned by account: maximum order size and value, price collars, credit exposure against limits, message throttles, and a kill switch per member. Exposure state is kept current by consuming acks, cancels and fills from the output stream. Book-dependent checks (collars against the last trade, limit-up/limit-down) run inside the engine. A few microseconds buys protection against runaway algorithms.
+Answer: They run in memory, before sequencing, in a risk engine partitioned by account: maximum order size and value, price collars, credit exposure against limits, message throttles, and a kill switch per member (a mass-cancel event sequenced into every partition). Each passing order reserves its worst-case exposure immediately, so two simultaneous orders can't both use the same credit; reservations are released or adjusted from the acks, cancels and fills in the output stream. Book-dependent checks (collars against the last trade, limit-up/limit-down) run inside the engine. A few microseconds buys protection against runaway algorithms.
 
-The trap: Calling a remote risk service or database per order.
+The trap: Calling a remote risk service or database per order, or updating exposure only when fills come back, so a burst of orders all pass against the same credit.
 
 **Q (Medium): Why use sequence numbers rather than timestamps to order events?**
 

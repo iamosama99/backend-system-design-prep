@@ -8,7 +8,7 @@
 | Core structure | A Redis sorted set per board: `ZADD` to update, `ZREVRANGE` for top N, `ZREVRANK` for a player's rank, all O(log N). 200M players is roughly 20 GB, which fits on one node |
 | Scaling past one node | Shard by **score range** (rank = players in higher shards + rank within the shard), or by user with scatter-gather counts; for most players, show an approximate rank or percentile from a score histogram |
 | Periods | A separate board per period (`daily:2026-12-22`, `weekly:2026-W52`, `alltime`), all updated per score event; final standings snapshotted to the database when a period closes; old keys expire |
-| Source of truth | Scores live durably in a database or event log; Redis is a rebuildable view. Updates set absolute scores (`ZADD`), not increments, so replays are idempotent |
+| Source of truth | Scores live durably in a database or event log; Redis is a rebuildable view. Updates set absolute scores (`ZADD`), not increments, from an event stream keyed by player, so replays are idempotent and each player's scores apply in order |
 | Biggest traps | `ORDER BY score` on the primary database for every request; sharding by user ID and then needing a global rank; no plan to rebuild if Redis is lost |
 
 ## What's Being Tested
@@ -76,7 +76,7 @@ Attempt this in 45 minutes before reading on: design the leaderboard for a mobil
 | `player_scores` | `(board_period, player_id)` PK, `score`, `reached_at`, `version` | e.g. `alltime`, `weekly:2026-W52`, `daily:2026-12-22` |
 | `board_snapshots` | `(board_period, rank)` PK, `player_id`, `score` | final standings at period close; prizes read from here |
 
-**Event log**: a Kafka topic of `ScoreUpdated` events (player, boards, new absolute scores), retained long enough to rebuild the current periods.
+**Event log**: a Kafka topic of `ScoreUpdated` events (player, boards, new absolute scores, the `version` from `player_scores`), **keyed by `player_id`** so all of one player's events are in one partition, in order. Retained long enough to rebuild the current periods.
 
 **Redis sorted sets** (derived):
 
@@ -170,14 +170,14 @@ A Redis sorted set keeps members ordered by score in a **skip list** (which also
 | Scores of a list of players | `ZMSCORE lb:alltime p_1 p_2 ...` | O(k) |
 | Count in a score range | `ZCOUNT lb:alltime 5000 +inf` | O(log N) |
 
-With N = 200 million, log₂ N ≈ 28, so every operation is a few dozen steps.
+With N = 200 million, log₂ N ≈ 28, so every operation is a few dozen steps. (Since Redis 6.2, `ZREVRANGE` is deprecated in favor of `ZRANGE ... REV`; both work.)
 
 ```typescript
 export async function applyScoreEvent(ev: ScoreUpdated): Promise<void> {
   const pipe = redis.pipeline();
   for (const { board, score, reachedAt } of ev.boards) {
     // Absolute scores, not increments: replaying the same event sets the same value.
-    pipe.zadd(`lb:${board}`, encode(score, reachedAt), ev.playerId);
+    pipe.zadd(`lb:${board}`, encode(board, score, reachedAt), ev.playerId);
   }
   await pipe.exec();
 }
@@ -188,7 +188,7 @@ export async function playerRank(board: string, playerId: string) {
     redis.zscore(`lb:${board}`, playerId),
   ]);
   if (rank === null) return null;                           // not on this board (e.g. didn't play today)
-  return { rank: rank + 1, score: decode(Number(raw)).score }; // ZREVRANK is 0-based
+  return { rank: rank + 1, score: decode(board, Number(raw)).score }; // ZREVRANK is 0-based
 }
 
 export async function around(board: string, playerId: string, n = 5) {
@@ -202,17 +202,30 @@ export async function around(board: string, playerId: string, n = 5) {
 
 **Idempotent updates.** The tempting update is `ZINCRBY lb:alltime 120 p_1` after each match. But the updater consumes events at least once: if it processes an event, crashes before committing its offset, and processes it again, the player gets 240 points. Instead, the score service computes the new **absolute** score in the database (where the match ID makes the update idempotent) and the event carries it, so the updater does `ZADD` with the absolute value. Replaying an event sets the same score again (7.6). For "best score" boards, `ZADD ... GT` only raises a score, which is also safe to replay.
 
-**Ties.** Players with the same score need a consistent order, usually "whoever reached it first ranks higher". Redis orders equal scores by member name, which is arbitrary. Encode a tie-breaker into the score: Redis scores are 64-bit doubles with 53 bits of integer precision, so for integer game scores up to about 2^31, the score can be combined with a time component:
+**Absolute values need ordering.** An absolute `ZADD` is idempotent, but it isn't commutative: if an older event for a player is applied after a newer one, it sets the older score. So events go through the score service's outbox keyed by `player_id`, which puts each player's events in one Kafka partition, in order, and the updater processes a partition in order. A redelivery replays a suffix of that sequence, which ends at the latest value. Without that guarantee (several producers, or a stream with no per-key order), carry the `version` and apply with a script that skips anything older than the version last applied.
+
+**Ties.** Players with the same score need a consistent order, usually "whoever reached it first ranks higher". Redis orders equal scores by member name, which is arbitrary. Encode a tie-breaker into the score: Redis scores are 64-bit doubles that hold integers exactly up to 2^53, so the score goes in the high bits and "seconds since this board's period began" in the low bits. Each board needs enough time bits to cover its whole period, and what's left bounds the score:
 
 ```typescript
-const TIME_BITS = 2 ** 21;            // ~24 days of seconds within a period, as a tie-breaker range
-// Higher score first; for equal scores, earlier time ranks higher (larger remainder).
-const encode = (score: number, reachedAtSec: number, periodStartSec = 0) =>
-  score * TIME_BITS + (TIME_BITS - 1 - Math.min(TIME_BITS - 1, reachedAtSec - periodStartSec));
-const decode = (v: number) => ({ score: Math.floor(v / TIME_BITS) });
+// Time bits per board kind: enough seconds to cover the period, with room for late events.
+const TIME_BITS = { daily: 17, weekly: 20, alltime: 31 } as const;  // ~36 hours, ~12 days, ~68 years
+const GAME_EPOCH_SEC = 1_767_225_600;                                 // 2026-01-01: the all-time board's start
+
+// `board` is e.g. "daily:2026-12-22"; kindOf and periodStartSec parse it.
+export function encode(board: string, score: number, reachedAtSec: number): number {
+  const bits = TIME_BITS[kindOf(board)];
+  const range = 2 ** bits;
+  const start = kindOf(board) === "alltime" ? GAME_EPOCH_SEC : periodStartSec(board);
+  const elapsed = reachedAtSec - start;
+  if (elapsed < 0 || elapsed >= range) throw new Error(`reachedAt outside ${board}`);
+  if (!Number.isInteger(score) || score < 0 || score >= 2 ** (53 - bits)) throw new Error("score too large to pack");
+  return score * range + (range - 1 - elapsed);                       // equal scores: earlier time ranks higher
+}
+
+export const decode = (board: string, v: number) => ({ score: Math.floor(v / 2 ** TIME_BITS[kindOf(board)]) });
 ```
 
-Check the arithmetic stays within 2^53 for the game's maximum score; if it doesn't, store the tie-breaker separately and resolve ties among the few equal scores in application code.
+The tie-breaker is relative to the board's own period, not the Unix epoch: measured from 1970, every timestamp would be outside the range and the tie-breaker would carry no information. The limits are explicit: the all-time board can hold scores up to 2^22 (about 4.2 million), weekly up to 2^33, daily up to 2^36. If the game's scores can exceed that, store the tie-breaker separately and order the few tied players in application code.
 
 **Caching top N.** The top 100 is the same for everyone and changes slowly in absolute terms, so the API caches it for a second or two (and a CDN can cache it publicly). That removes the most common read from Redis entirely.
 
@@ -283,8 +296,8 @@ Redis can lose data: a failover can drop the last moments of writes, a misconfig
 The answer rests on keeping Redis as a **derived view**:
 
 - **The source of truth is durable:** `player_scores` in the database, with one row per player per board period, updated idempotently from match results. The Kafka log of `ScoreUpdated` events is a second copy, ordered and replayable.
-- **Rebuild job:** read `player_scores` for the board (a sequential scan, or partitioned by player range in parallel) and `ZADD` in large pipelined batches into a fresh key, then swap it in with `RENAME`. Pipelined `ZADD`s load hundreds of thousands to millions of entries per second, so a 200M-entry board rebuilds in minutes.
-- **Catching up:** record the Kafka offset (or a timestamp) before starting the scan; after the bulk load, replay events from that point. Because updates are absolute `ZADD`s, replaying events that the scan already included is harmless.
+- **Rebuild job:** read `player_scores` for the board (a sequential scan, or partitioned by player range in parallel) and `ZADD` in large pipelined batches into a fresh key, then swap it in with `RENAME`. `RENAME` onto an existing key deletes the old value implicitly; freeing a 20 GB sorted set synchronously would block the node for seconds, so leaderboard nodes run with lazy freeing enabled (`lazyfree-lazy-server-del yes`), which frees it in the background. Pipelined `ZADD`s load hundreds of thousands to millions of entries per second, so a 200M-entry board rebuilds in minutes.
+- **Catching up:** record the Kafka offset (or a timestamp) before starting the scan; after the bulk load, replay events from that point into the temporary key, swap it in, then replay the short gap since the catch-up. Because updates are absolute `ZADD`s applied in per-player order, replaying events that the scan already included is harmless: each player ends at their latest score.
 - **While rebuilding:** serve the cached top 100 (slightly stale), return "rank temporarily unavailable" for rank queries, or serve from a replica if one survived. Writes keep flowing to the durable store and Kafka, so nothing is lost.
 - **Periodic verification:** a job compares a sample of Redis scores with the database and alerts on drift.
 
@@ -295,17 +308,19 @@ export async function rebuildBoard(board: string): Promise<void> {
 
   for await (const page of db.scan("player_scores", { where: { board_period: board }, pageSize: 50_000 })) {
     const pipe = redis.pipeline();
-    for (const row of page) pipe.zadd(tmp, encode(row.score, row.reachedAt), row.playerId);
+    for (const row of page) pipe.zadd(tmp, encode(board, row.score, row.reachedAt), row.playerId);
     await pipe.exec();
   }
-  await redis.rename(tmp, `lb:${board}`);                               // atomic swap
-  await replayEvents("score-updated", fromOffset, { boards: [board] });   // idempotent: absolute ZADDs
+  // Catch up into the temporary key first, so the swapped-in board is already current.
+  const caughtUpTo = await replayEvents("score-updated", fromOffset, { boards: [board], into: tmp });
+  await redis.rename(tmp, `lb:${board}`);                               // atomic swap (lazy free on: see below)
+  await replayEvents("score-updated", caughtUpTo, { boards: [board] });  // the seconds between catch-up and swap
 }
 ```
 
 The trap is the opposite: scores that live **only** in Redis (the game increments scores there directly) with "we have persistence enabled" as the only plan. When a failover loses a minute of `ZINCRBY`s, there's nothing to reconcile against, and players' scores are simply wrong.
 
-### Trusting scores
+### Trusting scores (if asked)
 
 Leaderboards attract cheating. Scores must come from **game servers** that ran the match, over authenticated channels, with each result identified by a `match_id` so it's applied once. The score service validates plausibility (maximum points per match, matches per hour) and can hold suspicious results for review. Clients only read. Banned players are removed from boards with `ZREM`, and their snapshot entries are excluded from rewards.
 
@@ -350,6 +365,7 @@ Leaderboards attract cheating. Scores must come from **game servers** that ran t
 - **Sharding by user ID and then needing a global rank.** Each shard knows only its own players, so every rank query must count across all shards. Shard by score range, keep exact ranks only for the top, or show percentiles from a histogram.
 - **No plan to rebuild if Redis is lost.** Persistence and replicas reduce the risk, not remove it. Keep scores durably, update Redis from an event log with absolute values, and have a tested rebuild-and-replay job.
 - **`ZINCRBY` on at-least-once events,** double-counting points on replay.
+- **Absolute scores with no per-player ordering,** so a late, older event overwrites a newer score.
 - **Arbitrary tie order,** because equal scores sort by member name.
 - **Accepting scores from clients.**
 - **Assigning periods by processing time,** putting late events in the wrong day.
@@ -360,7 +376,7 @@ Leaderboards attract cheating. Scores must come from **game servers** that ran t
 
 Answer: The top 100 is fine: an index on score returns it cheaply, and it's cacheable. The problem is a player's rank: `COUNT(*) WHERE score > mine` has to walk every index entry above that score, up to 200 million, because B-tree indexes don't track positions. At 30,000 rank queries a second, that's impossible, and tens of thousands of score updates a second churn the index on the transactional primary. Keep Postgres as the durable record and serve ranks from a Redis sorted set, where `ZREVRANK` is O(log N).
 
-The trap: `ORDER BY score` on the primary database for every request, without noticing that rank, not top-N, is the expensive query.
+The trap: "An index on `score` makes it fast": it does for top 100, but `ORDER BY score` on the primary for every request hides that rank, not top-N, is the expensive query.
 
 **Q (High): How do you find a player's exact rank among 200 million?**
 
@@ -372,13 +388,13 @@ The trap: Computing rank by scanning or counting rows on every request.
 
 Answer: You have to ask every shard how many players score higher (`ZCOUNT` above the player's score) and add them up: a scatter-gather on every rank query, as slow as the slowest shard and multiplying load by the shard count. Top N still works by merging each shard's top N. If exact global rank matters at that scale, shard by score range instead, so rank is one call to the player's shard plus cached counts of the higher shards. Alternatively, keep an exact sorted set of the top K and show everyone else a percentile from a merged score histogram.
 
-The trap: Sharding by user ID and then needing a global rank, without having planned for it.
+The trap: "Shard by user ID, like any other key-value data": then every global rank is a scatter-gather across all shards, discovered only after the sharding is in place.
 
 **Q (High): The Redis node holding the leaderboard dies and its replica is gone too. What now?**
 
 Answer: Rebuild from the source of truth. Scores live durably in the database (one row per player per board period, updated idempotently by match ID), and every change is also in the Kafka event log. A rebuild job notes the current Kafka offset, scans the scores table and loads a fresh sorted set with pipelined `ZADD`s (minutes for 200 million entries), swaps it in with `RENAME`, then replays events from the noted offset. Because updates are absolute scores, replaying overlaps is harmless. Meanwhile, serve the cached top 100 and mark ranks temporarily unavailable.
 
-The trap: No plan to rebuild if Redis is lost, typically because scores were only ever stored in Redis.
+The trap: "We have AOF persistence and a replica": no plan to rebuild if Redis is lost, typically because scores were only ever stored there with `ZINCRBY`.
 
 **Q (High): How do daily and weekly boards work, and how do they reset?**
 
@@ -388,13 +404,13 @@ The trap: Resetting by deleting or zeroing one shared key at midnight, which rac
 
 **Q (Medium): Two players have the same score. Who ranks higher?**
 
-Answer: Usually whoever reached it first. Redis breaks score ties by member name, which is arbitrary, so encode a tie-breaker into the score: for example `score × 2^21 + (2^21 − 1 − seconds since period start)`, so equal scores rank by time. Check the combined value stays within the 53 bits a double holds exactly for the game's maximum score. If it doesn't, keep the tie-breaker separately and order the few tied players in application code.
+Answer: Usually whoever reached it first. Redis breaks score ties by member name, which is arbitrary, so encode a tie-breaker into the score: `score × 2^b + (2^b − 1 − seconds since the board's period began)`, with `b` large enough to cover the period (17 bits for a day, 20 for a week, 31 from a game epoch for all-time), so equal scores rank by time. The combined value must stay within the 53 bits a double holds exactly, which caps the score: about 4.2 million on the all-time board. If it doesn't, keep the tie-breaker separately and order the few tied players in application code.
 
-The trap: Ignoring ties, so prize positions are decided by alphabetical order of player IDs.
+The trap: "Add the timestamp as a fraction of the score": with Unix-epoch seconds or too few bits, the tie-breaker overflows or clamps and ties fall back to alphabetical order of player IDs, which then decides prize positions.
 
 **Q (Medium): The updater processes a score event twice. Does the player get double points?**
 
-Answer: Not if updates are idempotent. The score service computes the player's new absolute score in the database, keyed by match ID so a match is applied once, and the event carries that absolute score. The updater does `ZADD` with it, so processing the event twice sets the same value twice. With `ZINCRBY points`, a redelivery would add the points again.
+Answer: Not if updates are idempotent. The score service computes the player's new absolute score in the database, keyed by match ID so a match is applied once, and the event carries that absolute score. The updater does `ZADD` with it, so processing the event twice sets the same value twice. Events are keyed by player, so a redelivery can't land an older score after a newer one. With `ZINCRBY points`, a redelivery would add the points again.
 
 The trap: Using `ZINCRBY` on an at-least-once event stream.
 

@@ -101,22 +101,38 @@ A small loader that batches CDC events into the warehouse:
 // Consume order-change events and append them to the warehouse in micro-batches.
 // The warehouse table is append-only; a MERGE job (or a view) resolves the latest version per order.
 const batch: OrderChange[] = [];
+let flushing: Promise<void> = Promise.resolve();
 
-consumer.on("message", async (msg: OrderChange) => {
+consumer.on("message", (msg: OrderChange) => {
   batch.push(msg);
-  if (batch.length >= 5_000) await flush();
+  if (batch.length >= 5_000) scheduleFlush();
 });
-setInterval(flush, 30_000); // or every 30 s, whichever comes first
+setInterval(scheduleFlush, 30_000); // or every 30 s, whichever comes first
+
+// Flushes run one at a time, in order, so a later batch's offsets are never committed
+// while an earlier batch is still loading. A failed load stops the process; on restart
+// the consumer resumes from the last committed offsets and replays the lost batch.
+function scheduleFlush() {
+  flushing = flushing.then(flush).catch((err) => {
+    log.error({ err }, "warehouse load failed");
+    process.exit(1);
+  });
+}
 
 async function flush() {
   if (batch.length === 0) return;
   const rows = batch.splice(0, batch.length);
   await warehouse.insertParquet("raw.order_changes", rows);   // one large write, not 5,000 small ones
-  await consumer.commitOffsets(rows.at(-1)!.offset);           // commit only after the load succeeded
+
+  // Offsets are per partition: commit the next offset to read in each partition,
+  // and only after the load succeeded.
+  const next = new Map<number, number>();
+  for (const r of rows) next.set(r.partition, Math.max(next.get(r.partition) ?? 0, r.offset + 1));
+  await consumer.commitOffsets([...next].map(([partition, offset]) => ({ partition, offset })));
 }
 ```
 
-Loading in large batches matters: column stores handle a single 5,000-row write well and 5,000 single-row writes badly. Committing the offset after the load means a crash replays the batch, so the load step must tolerate duplicates (deduplicate by change ID in the MERGE).
+Loading in large batches matters: column stores handle a single 5,000-row write well and 5,000 single-row writes badly. Committing offsets only after the load, one batch at a time, means a crash replays uncommitted batches rather than skipping them, so the load step must tolerate duplicates (deduplicate by change ID in the MERGE).
 
 ### Star schemas
 
@@ -238,6 +254,12 @@ The trap: assuming ELT removes the need for modeling. The transformations into c
 Answer: A central fact table of events or transactions holding numeric measures and keys, surrounded by dimension tables of descriptive attributes used for filtering and grouping (date, customer, product, store). The grain is what one fact row represents: one order, one order line, one page view. It must be chosen deliberately and kept consistent, because joins and sums only make sense at the right grain; mixing order-level and line-level amounts in one table double-counts.
 
 The trap: designing the analytics tables as a copy of the normalized OLTP schema, which forces many joins for every report.
+
+**Q (Low): Your company has a warehouse and wants to add a data lake. What's the difference, and where does a lakehouse fit?**
+
+Answer: A warehouse is a managed SQL database for analytics: data loaded into defined tables, storage and optimization handled for you, good concurrency and governance, but you pay for its storage and only its engine reads the data. A lake is files (Parquet, JSON, Avro) in object storage: far cheaper, holds anything including raw events and logs, and many engines (Spark, Trino, Athena) can read it, but plain files have no transactions, so a half-written batch is visible, updates and deletes mean rewriting files, and schemas drift. A lakehouse adds an open table format (Iceberg, Delta Lake, Hudi) over the lake files, giving atomic commits, schema evolution, deletes and time travel, so the lake can serve warehouse-style SQL while staying open to several engines. A common setup lands raw data in the lake or lakehouse and serves curated star-schema tables from the warehouse or directly from the table format.
+
+The trap: "a lake is just a cheaper warehouse, so dump Parquet files in a bucket and point analysts at them". Without a table format, catalog and ownership, it becomes a swamp of files no one trusts, with no atomic commits.
 
 **Q (Low): When would you use a real-time OLAP store such as Pinot, Druid or ClickHouse instead of a warehouse?**
 

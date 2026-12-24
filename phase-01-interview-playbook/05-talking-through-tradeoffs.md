@@ -29,6 +29,8 @@ A trade-off is a complete statement when it has three parts:
 2. **The cost is W** — what you're giving up by not choosing Y.
 3. **Revisit if V** — the condition under which you'd reconsider.
 
+The reason Z should come from this problem: a requirement, a number from Estimation, an access pattern. "The team already knows Postgres" is a real-world reason, but it says nothing about the technical fit the interviewer is assessing, so give it second, after the problem-specific one.
+
 For example: "I'm using a write-behind cache instead of write-through, because write latency matters more than the risk of losing the last few writes on a crash for this feature. The cost is: a crash can lose unflushed writes. I'd revisit this if the data being cached were something we couldn't afford to lose at all, like a financial balance."
 
 ```mermaid
@@ -42,16 +44,16 @@ graph LR
 
 Most trade-offs in a system design interview land on one of a small number of recurring axes:
 
-- **Consistency vs availability** (2.8, 3.5) — a stronger consistency guarantee often costs availability or latency during a partition; most feature-level decisions ("does the like count need to be exact right now?") map onto this axis.
+- **Consistency vs availability** (2.8, 3.5) — during a network partition, a stronger consistency guarantee costs availability; even with no partition, it usually costs latency, because more replicas have to agree before a request returns (PACELC); most feature-level decisions ("does the like count need to be exact right now?") map onto this axis.
 - **Latency vs throughput** (3.4) — batching requests raises throughput but adds latency per request; processing immediately does the opposite.
 - **Cost vs performance** — more replicas, bigger caches, and multi-region deployments all buy performance or resilience at a real dollar cost, which matters more as the conversation reaches staff-level depth (1.7, 3.8).
 - **Simplicity vs flexibility** — a single database is simpler to run than a polyglot setup, but a more flexible multi-database approach can fit each access pattern better; the simpler option is often the right default until a specific need outgrows it.
 
-**Check yourself:** Which axis does "cache-aside vs write-through" mostly sit on?
+**Check yourself:** Which axis does "buffer writes and flush them to the database every 100 ms" sit on? (Latency vs throughput: fewer, larger writes raise throughput, and each write waits up to 100 ms longer.)
 
 ### Backing choices with estimates
 
-A trade-off is more convincing when it's backed by a number from Estimation rather than stated as a general preference: "at 4,000 reads/second, a cache is close to mandatory; without one, the database alone would need to sustain that read rate" ties the decision to a figure from earlier in the session instead of asserting "caching is good practice." This is also what keeps Estimation from being wasted work (1.2) — the numbers it produces are exactly what should be showing up again here.
+A trade-off is more convincing when it's backed by a number from Estimation rather than stated as a general preference: "at 40,000 reads/second, and with one Postgres instance handling a few thousand to tens of thousands of simple queries a second (4.1), the database alone would need several replicas; a cache with a 90% hit rate leaves it about 4,000 reads a second, which one primary and a replica handle easily" ties the decision to a figure from earlier in the session instead of asserting "caching is good practice." This is also what keeps Estimation from being wasted work (1.2) — the numbers it produces are exactly what should be showing up again here.
 
 ### Cost awareness
 
@@ -79,9 +81,15 @@ The trap: Saying "it's more scalable" without naming what synchronous calls spec
 
 **Q (High): How do you avoid a trade-off answer sounding like you're just listing pros and cons from memory?**
 
-Answer: Tie it to this problem's actual numbers or stated requirements rather than general knowledge — "given we estimated 4,000 reads/second and a 200ms latency target, a cache here isn't optional" is specific to this session; "caching generally helps with read-heavy workloads" is generic and could be said about any problem without having listened to a word of it.
+Answer: Tie it to this problem's actual numbers or stated requirements rather than general knowledge — "we estimated 40,000 reads/second, about 4-10x what one Postgres instance serves, so it's a cache or a fleet of replicas, and the cache is cheaper" is specific to this session; "caching generally helps with read-heavy workloads" is generic and could be said about any problem without having listened to a word of it.
 
 The trap: Giving the same trade-off explanation you'd give in any interview, regardless of the numbers or constraints this particular session established.
+
+**Q (High): You propose a cache in front of the database for the redirect path. The interviewer asks "what's the downside?" What should the answer contain?**
+
+Answer: At least one real cost, tied to this design. Here: stale reads (a link that was edited or deleted keeps redirecting until its TTL expires or it's invalidated), another component to run and monitor, and a database that must survive a cold or failed cache, since it was sized for 10% of the traffic. Then say why you accept that cost ("links rarely change, so a 5-minute TTL is fine") and when you'd revisit it ("if links could be revoked for abuse, add explicit invalidation"). A choice whose downside you can't name looks like a choice you didn't actually weigh.
+
+The trap: "Not really, a cache just makes it faster," presenting the choice as all upside.
 
 **Q (High): The interviewer pushes back on your choice of eventual consistency for a feature. How do you respond without just agreeing or just defending?**
 
@@ -100,12 +108,6 @@ The trap: Leaving the sentence at "it depends" as though naming the existence of
 Answer: Whenever a decision has an order-of-magnitude cost difference worth flagging — tripling infrastructure for multi-region active-active, or choosing a managed service with a very different pricing model than self-hosting. You don't need exact numbers; naming that a choice roughly triples cost, or that a managed service trades control for not having to run it yourself, is often enough and signals awareness beyond pure technical merit, which matters more at senior and staff level (1.7).
 
 The trap: Never mentioning cost at all, as if technical correctness were the only axis a real organization would evaluate a design on.
-
-**Q (Low): Is "we chose X because the team already knows it" a legitimate trade-off reason in an interview?**
-
-Answer: It's a legitimate real-world reason, but it's a weak one to lead with in an interview, since it says nothing about the technical merits the interviewer is trying to assess. It's fine to mention as a secondary, practical consideration after giving a reason grounded in this problem's actual requirements.
-
-The trap: Leading with familiarity or convention as the primary justification instead of a reason tied to the problem.
 
 ## Self-Assessment
 

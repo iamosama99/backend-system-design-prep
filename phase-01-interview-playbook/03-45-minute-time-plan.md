@@ -4,12 +4,11 @@
 
 | | |
 |---|---|
-| Requirements + estimation | ~5-10 min |
-| High-level design + storage + API | ~10-15 min |
-| Detailed design (the deep dive) | ~10-15 min |
-| Evaluation + wrap-up | ~5 min |
-| 35-minute variant | Compress requirements and estimation hardest; keep a deep dive and a wrap-up |
-| 60-minute variant | Add a second deep dive or more evaluation depth, not more requirements |
+| Working time | A 45-minute slot gives about 35-38 minutes of design after intros and your own questions |
+| Requirements + estimation | ~5-7 min |
+| Storage + high-level design + API | ~11-13 min |
+| Detailed design (the deep dive) | ~12-14 min, the largest block |
+| Evaluation + wrap-up / other lengths | ~5-6 min; for 35 or 60 minutes, change the deep dives, not the requirements |
 
 ## What Is This?
 
@@ -23,34 +22,36 @@ Every step in RESHADED could expand to fill the entire session if left unchecked
 
 ### Minutes per step, for a 45-minute session
 
+A "45-minute" interview rarely gives you 45 minutes of design. Introductions take a few minutes at the start and the interviewer usually leaves about five at the end for your questions, so plan for roughly 35-38 working minutes. The budget below fits that window; the minutes in the diagram count from the moment the prompt is given.
+
 | Step | Minutes | What you're producing |
 |---|---|---|
-| Requirements | 3-5 | 3-5 core features, key non-functional numbers, an out-of-scope list |
-| Estimation | 2-5 | Only the numbers that drive a decision later |
-| Storage schema + High-level design | 8-10 | Tables/records, the component diagram |
-| API design | 3-5 | The main endpoints, enough to make the architecture concrete |
-| Detailed design | 10-15 | The deep dive(s) — this is where senior signal mostly comes from |
-| Evaluation | 3-5 | Bottlenecks, failure modes, a check against the requirements |
-| Wrap-up | 2-3 | A short summary: what was built, known weak points, what you'd do with more time |
+| Requirements | 3-4 | 3-5 core features, key non-functional numbers, an out-of-scope list |
+| Estimation | 2-3 | Only the numbers that drive a decision later |
+| Storage schema + High-level design | 8-9 | Tables/records, the component diagram |
+| API design | 3-4 | The main endpoints, enough to make the architecture concrete |
+| Detailed design | 12-14 | The deep dive(s) — this is where senior signal mostly comes from |
+| Evaluation | 3-4 | Bottlenecks, failure modes, a check against the requirements |
+| Wrap-up | 2 | A short summary: what was built, known weak points, what you'd do with more time |
 
 ```mermaid
 graph LR
-  A[0-5 min: Requirements] --> B[5-10 min: Estimation]
-  B --> C[10-20 min: Storage + high-level design]
-  C --> D[20-25 min: API design]
-  D --> E[25-40 min: Detailed design]
-  E --> F[40-45 min: Evaluation + wrap-up]
+  A[0-4 min: Requirements] --> B[4-7 min: Estimation]
+  B --> C[7-16 min: Storage + high-level design]
+  C --> D[16-19 min: API design]
+  D --> E[19-32 min: Detailed design]
+  E --> F[32-38 min: Evaluation + wrap-up]
 ```
 
 ### Check-ins with the interviewer
 
 Rather than silently following your own clock, narrate checkpoints: "I want to spend the next ten minutes on how the feed is ranked — does that match what you want to see, or is there another area you'd rather I go deeper on?" This does two things — it keeps the interviewer's expectations aligned with where you're spending time, and it gives them a natural opening to redirect you if your instinct about what's "the point" of the problem is wrong.
 
-**Check yourself:** You're at minute 25 and still on the high-level design with no deep dive started. What should you do?
+**Check yourself:** At minute 18 the interviewer asks you to spend more time on the API's pagination. Which later step should shrink to pay for it?
 
 ### Recovering when behind
 
-If you notice you're behind schedule, the fix is to cut scope, not quality: pick one deep dive instead of two, shrink the API design to the one or two endpoints that matter, or explicitly defer a feature to the out-of-scope list you set in Requirements. Say what you're cutting and why ("I'll focus the deep dive on the ranking pipeline rather than also covering notifications, given the time left") rather than silently rushing every remaining step and producing a shallow version of all of them.
+If you notice you're behind schedule, the fix is to cut scope, not quality. Cut in this order: first shrink the API design to the one or two endpoints that matter, then drop the second deep dive, then defer a feature to the out-of-scope list you set in Requirements. Don't cut the evaluation or the wrap-up summary; they are short and they carry the signal that you can judge your own design. Say what you're cutting and why ("I'll focus the deep dive on the ranking pipeline rather than also covering notifications, given the time left") rather than silently rushing every remaining step and producing a shallow version of all of them.
 
 ### 35- and 60-minute variants
 
@@ -71,7 +72,7 @@ A 35-minute session compresses hardest on requirements and estimation — move f
 
 ## Interview Questions
 
-**Q (High): You're at minute 30 of 45 and just starting the high-level design. What do you do?**
+**Q (High): You're at minute 25 of 45 and just starting the high-level design. What do you do?**
 
 Answer: Cut scope deliberately and say so: commit to a simpler architecture than you might otherwise draw, pick exactly one deep dive instead of the two you'd planned, and say out loud that you're doing this because of time — "given where we are, I'll keep the architecture simple and spend the remaining time on the ranking pipeline, since that's the part most specific to this problem." That protects at least one real deep dive and a short evaluation, instead of rushing every remaining step shallowly.
 
@@ -100,6 +101,12 @@ The trap: Scaling every step proportionally to the extra time, instead of recogn
 Answer: A check-in ("I'd like to spend the next ten minutes on X — does that sound like the right area?") surfaces a mismatch between what you think the point of the problem is and what the interviewer wants to see, while there's still time to correct course. Finding out at minute 35 that you spent your deep dive on the wrong component is a much more expensive mistake than a five-second question would have prevented.
 
 The trap: Assuming your instinct about what's "the point" of the problem is automatically right and never checking it.
+
+**Q (Medium): You have two minutes left. What do you say?**
+
+Answer: A summary the interviewer can write down: one sentence on what the design does ("posts fan out to cached timelines, celebrities are merged at read time"), the two or three bottlenecks or risks you know about ("the fan-out workers lag during spikes; the timeline cache is the availability risk"), and what you'd do next with more time ("rate-limit fan-out per author, add a second region"). It shows you can judge your own design, which is a large part of the senior signal.
+
+The trap: Using the last two minutes to squeeze in one more detail of the deep dive, so the interview ends mid-sentence with no summary of bottlenecks or next steps.
 
 **Q (Low): Is it a bad sign to run slightly over on one step if you make it up later?**
 

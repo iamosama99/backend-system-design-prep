@@ -4,13 +4,11 @@
 
 | | |
 |---|---|
-| Latency | Time for one request to complete |
-| Throughput | Requests completed per unit time |
-| p50 | Median — half of requests are faster than this |
-| p99 | 99% of requests are faster than this; the slowest 1% are worse |
-| p999 | The slowest 0.1% — often where real user pain lives at scale |
-| Tail amplification | A request fanning out to many servers is only as fast as its slowest fan-out call |
-| Hedged request | Send a duplicate request after a delay; take whichever response comes back first |
+| Latency vs throughput | Time for one request to complete, vs requests completed per second |
+| p50 / p99 / p999 | Median; 1% of requests are slower than p99; 0.1% are slower than p999 |
+| Tail amplification | A request fanning out to N servers is as slow as the slowest; P(at least one hits its p99) = 1 − 0.99^N |
+| Utilization (M/M/1) | Response time ≈ service time ÷ (1 − utilization): 5x at 80%, 10x at 90% |
+| Hedged request | Send a duplicate after the p95 latency has passed; take whichever answers first (~5% extra load) |
 
 ## What Is This?
 
@@ -38,11 +36,15 @@ graph LR
 
 ### Why averages hide problems
 
-Imagine 1000 requests: 990 take 10ms, 10 take 2000ms. The average is (990×10 + 10×2000) / 1000 ≈ 29.9ms — looks fine. But p99 is around 2000ms: a full 1% of users had a genuinely bad experience the average completely conceals. Any system reporting only average latency is, by construction, hiding its worst user-facing behavior.
+Imagine 1000 requests: 980 take 10ms, 20 take 2000ms. The average is (980×10 + 20×2000) / 1000 ≈ 50ms — looks fine. But p99 is 2000ms: 2% of users waited two full seconds, which the average completely conceals. Any system reporting only average latency is, by construction, hiding its worst user-facing behavior.
 
 ### Tail latency amplification under fan-out
 
-If a single user-facing request fans out to many backend calls (e.g. a page assembling data from 50 microservices, or a search query hitting 100 shards) and must wait for *all* of them, the overall request is only as fast as its single slowest fan-out call. If each individual call has a 1% chance of being slow (hitting its own p99), the chance that *at least one* of 50 parallel calls is slow is much higher than 1% — roughly 1 − (0.99)^50 ≈ 39%. Fanning out amplifies tail latency into the common case, not the rare case.
+If a single user-facing request fans out to many backend calls (e.g. a page assembling data from 50 microservices, or a search query hitting 100 shards) and must wait for *all* of them, the overall request is only as fast as its single slowest fan-out call. If each individual call has a 1% chance of being slow (hitting its own p99), the chance that *at least one* of 50 parallel calls is slow is much higher than 1% — roughly 1 − (0.99)^50 ≈ 39%. Fanning out amplifies tail latency into the common case, not the rare case. (Like 3.2's parallel formula, this assumes the calls are slow independently. When slowness has a shared cause, such as an overloaded shared dependency, slow calls come in clusters: fewer page loads are hit, but those that are see many slow calls at once, and retrying or hedging onto the same overloaded dependency doesn't help.)
+
+Run it backwards to set backend targets: for the page's p99 to stay at X with 50-way fan-out, each backend must be at or under X for 0.99^(1/50) ≈ 99.98% of calls. In other words, the backend's p99.98 has to meet the page's p99 target. That's why large fan-out systems care about p999 and beyond on their leaf services.
+
+Percentiles also can't be averaged. The mean of ten servers' p99s is not the fleet's p99: one bad server with a 2-second p99 hardly moves the mean. Aggregate by merging the latency histograms (or raw samples) and computing the percentile from the merged distribution.
 
 ```mermaid
 graph TB
@@ -64,30 +66,40 @@ A worked budget for a 200 ms p99 page:
 | Stage | Budget | Notes |
 |---|---|---|
 | Edge, TLS and gateway | 20 ms | Connection already warm; mostly routing and auth checks |
-| Profile and settings (in parallel) | 40 ms | Only the slower of the two counts |
+| Profile and settings (in parallel) | 40 ms | The step waits for the slower of the two, so each needs a p99 well under 40 ms |
 | Feed service | 60 ms | Reads a precomputed feed from cache |
 | Ranking call from feed | 40 ms | Sequential after the feed fetch |
 | Rendering and serialization | 20 ms | |
-| Slack | 20 ms | Absorbs the fact that p99s don't add exactly |
+| Slack | 20 ms | Absorbs the parallel step being slower than either call's own p99 |
 
-Parallel calls consume the budget of their slowest member; sequential calls add up. The table makes the design choices visible: if ranking can't hit 40 ms at p99, either it moves off the request path (rank ahead of time) or the page shows an unranked feed when ranking runs late.
+Sequential calls add up, and adding their p99s is pessimistic: it's rare for every stage to hit its own p99 on the same request, so the real p99 of the chain is usually below the sum. Parallel calls are the opposite. The step waits for the slower of the two, and the chance that either one exceeds its p99 is about 2%, so the step's p99 is worse than the larger of the two p99s. Budget parallel steps with extra margin, or budget them at a higher percentile. The table makes the design choices visible: if ranking can't hit 40 ms at p99, either it moves off the request path (rank ahead of time) or the page shows an unranked feed when ranking runs late.
 
 ### Queueing and latency near full utilization
 
-As a system's utilization (fraction of capacity in use) approaches 100%, queueing theory says expected wait time doesn't rise linearly — it climbs steeply, approaching infinity as utilization approaches 1. Intuitively: at 50% utilization there's usually a free server ready for a new request; at 99% utilization, nearly every new request arrives to find everything busy and must wait for something else to finish first, and that wait compounds as more requests pile in behind it.
+As a system's utilization (fraction of capacity in use) approaches 100%, queueing theory says expected wait time doesn't rise linearly — it climbs steeply, approaching infinity as utilization approaches 1. The simplest model, M/M/1 (random arrivals, one server, random service times), gives average response time R = S ÷ (1 − ρ), where S is the service time with no queue and ρ is utilization:
+
+| Utilization ρ | Response time as a multiple of S |
+|---|---|
+| 50% | 2x |
+| 70% | 3.3x |
+| 80% | 5x |
+| 90% | 10x |
+| 99% | 100x |
+
+A pool of many servers sharing one queue (M/M/c) holds latency flatter for longer, then hits the same wall, which is why large pools can run hotter than a single server. Intuitively: at 50% utilization there's usually a free server ready for a new request; at 99% utilization, nearly every new request arrives to find everything busy and must wait for something else to finish first, and that wait compounds as more requests pile in behind it.
 
 ```mermaid
 graph LR
-  U1["Utilization 50%"] --> W1["Latency: low, stable"]
-  U2["Utilization 90%"] --> W2["Latency: noticeably higher"]
-  U3["Utilization 99%"] --> W3["Latency: climbing steeply, unstable"]
+  U1["Utilization 50%"] --> W1["Response time: 2x service time"]
+  U2["Utilization 90%"] --> W2["Response time: 10x service time"]
+  U3["Utilization 99%"] --> W3["Response time: 100x, unstable"]
 ```
 
 This is why running infrastructure "efficiently" at near-100% utilization is a direct trade against latency stability — headroom isn't waste, it's what keeps latency from exploding under normal variance in arrival rate.
 
 ### Hedged requests
 
-A technique for cutting tail latency specifically: send the same request to a second (or more) replica after a short delay (e.g. after the p50 latency has passed without a response from the first), and take whichever response arrives first, cancelling or discarding the other. This trades extra load (duplicate requests) for a meaningful cut in tail latency, since a hedge only fires when the first attempt is already running slower than typical — exactly the tail case it's meant to fix.
+A technique for cutting tail latency specifically: send the same request to a second replica once the first has been outstanding longer than the p95 latency for that kind of request, take whichever response arrives first, and cancel the other. Because only about 5% of requests ever reach the p95 mark, hedging adds only about 5% extra load, yet it cuts the tail sharply, since a hedge only fires when the first attempt is already in the slow tail. Hedging at p50 would duplicate half of all requests. Two conditions: the request must be safe to run twice (reads, or idempotent writes, 7.6), and the loser should be cancelled so it stops using the backend.
 
 **Check yourself:** Why does a request fanning out to 50 backend calls have a much higher chance of hitting a "slow" outcome than any single one of those calls does alone?
 
@@ -98,8 +110,9 @@ Chasing a better p999 costs real resources — more headroom (lower utilization)
 ## Numbers to Know
 
 - See 4.1 for base latency figures (memory, disk, network).
-- Queueing behavior: latency is roughly stable up to ~70–80% utilization for many systems, then climbs sharply approaching 100% — exact shape depends on the queueing model, but the qualitative "knee" near full utilization is the thing to know.
-- Fan-out math: chance at least one of N independent calls misses its own 99th percentile ≈ 1 − 0.99^N — worth deriving live for a given N rather than memorizing.
+- Queueing behavior: M/M/1 response time = S ÷ (1 − ρ), so 2x at 50%, 5x at 80%, 10x at 90%. Pools of many servers keep latency flatter until higher utilization, which is why 60–80% is a common target, but every model hits the wall near 100%.
+- Fan-out math: chance at least one of N independent calls misses its own 99th percentile ≈ 1 − 0.99^N — worth deriving live for a given N rather than memorizing. 50 calls: 39%; 100 calls: 63%.
+- Hedging at p95 adds about 5% load.
 
 ## Gotchas
 
@@ -125,7 +138,7 @@ The trap: assuming a request's latency distribution is simply "the same as" its 
 
 **Q (High): Product wants the home page to load with a p99 under 300 ms. It calls an auth service, a profile service and a feed service, and the feed calls a ranking service. How do you check whether that's achievable?**
 
-Answer: Build a latency budget along the critical path. Start with the fixed costs: network and TLS to the edge, the gateway, serialization. Then the calls: auth and profile can run in parallel with each other, so only the slower one counts; feed and ranking are sequential, so their times add. Assign each a p99 budget that sums to less than 300 ms with some slack, compare each against its measured p99, and look for the service that blows its share. Remember that p99s don't add exactly: the chance that some call on the path hits its p99 is higher than 1%, so the page's p99 is worse than the sum suggests. If the budget doesn't close, move work off the critical path (precompute the ranked feed), cache, or call in parallel.
+Answer: Build a latency budget along the critical path. Start with the fixed costs: network and TLS to the edge, the gateway, serialization. Then the calls: auth and profile can run in parallel with each other, so only the slower one counts; feed and ranking are sequential, so their times add. Assign each a p99 budget that sums to less than 300 ms with some slack, compare each against its measured p99, and look for the service that blows its share. Treat the two shapes differently. Summing the sequential stages' p99s is conservative, since every stage rarely hits its p99 on the same request. The parallel step is the risky one: waiting for the slower of auth and profile means the step exceeds the larger p99 about 2% of the time, so give it extra margin. Then confirm with a load test that measures the page's own p99. If the budget doesn't close, move work off the critical path (precompute the ranked feed), cache, or call in parallel.
 
 The trap: summing averages. A budget built from mean latencies can look comfortable while the p99 of the combined path is far above target.
 
@@ -143,9 +156,9 @@ The trap: treating latency and throughput as independent knobs. With a fixed con
 
 **Q (Low): What problem does a hedged request solve, and what does it cost?**
 
-Answer: It specifically targets tail latency: after a short delay (commonly around the typical/p50 latency), if the first attempt hasn't responded yet, a duplicate request is sent to another replica, and whichever response arrives first is used. Because the hedge only fires for requests already running slower than typical, it's a targeted fix for the tail rather than a blanket latency improvement. The cost is extra load — some fraction of requests now generate two (or more) backend calls instead of one, which has to be accounted for in capacity planning.
+Answer: It targets tail latency. If the first attempt hasn't answered by the p95 latency for that request type, a duplicate goes to another replica, the first response to arrive is used, and the other is cancelled. Only about 5% of requests reach that point, so the extra load is about 5%, while the slowest requests get a second, usually fast, chance. Requests must be safe to repeat: reads, or writes made idempotent with a request key (7.6). Without cancellation, the losing copies keep consuming backend capacity.
 
-The trap: hedging every request immediately rather than only after a delay — that doubles load for no latency benefit on requests that were already going to be fast.
+The trap: answering "send every request to two replicas and take the faster one". That does cut the tail, but it doubles backend load, and the higher utilization raises everyone's latency (see the queueing table), so it can end up slower than hedging at p95.
 
 **Q (Low): When is p999 worth tracking, rather than just p99?**
 

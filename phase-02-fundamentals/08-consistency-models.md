@@ -5,12 +5,10 @@
 | Model | Guarantee | Feels like |
 |---|---|---|
 | Linearizability | Every operation appears instantaneous; all clients see the same order, matching real time | A single machine, even though it's distributed |
-| Sequential | All clients see the same order of operations, but not necessarily matching real time | Everyone agrees on one history, just maybe a delayed one |
+| Sequential | All clients see one order that keeps each client's own operations in sequence, but not necessarily matching real time | Everyone agrees on one history, just maybe a delayed one |
 | Causal | Operations that are causally related are seen in order; unrelated ones can be seen in any order | Replies always come after the message they reply to |
 | Eventual | Replicas converge given enough time with no new writes | You'll see it... eventually, no promise when |
-| Read-your-writes | You always see your own prior writes | Your own posts never vanish from your own view |
-| Monotonic reads | Once you've seen a value, you never see an older one | Time doesn't run backward for you specifically |
-| Consistent prefix | If you see operations B after A, everyone who's seen B has also seen A | No one sees a reply before the message it replies to |
+| Session guarantees | Read-your-writes, monotonic reads, consistent prefix: promises to one user layered on eventual | Your own posts don't vanish, time doesn't run backward, replies don't come before questions |
 
 ## What Is This?
 
@@ -30,7 +28,7 @@ The strongest common model: every operation appears to take effect instantaneous
 
 ### Sequential consistency
 
-Weaker than linearizable: all clients still agree on one single order of operations, but that order doesn't have to match real wall-clock time. Two operations that didn't overlap in real time could be reordered in the agreed history, as long as every client sees the *same* history. This is cheaper to provide than linearizability because it doesn't require real-time coordination, only agreement.
+Weaker than linearizable: all clients still agree on one single order of operations, and that order keeps each client's own operations in the order the client issued them, but it doesn't have to match real wall-clock time. Two operations that didn't overlap in real time could be reordered in the agreed history, as long as every client sees the *same* history. This is cheaper to provide than linearizability because it doesn't require real-time coordination, only agreement.
 
 ### Causal consistency
 
@@ -56,7 +54,9 @@ These are practical, user-facing promises systems often layer on top of eventual
 
 - **Read-your-writes**: after you write something, you will always see it in your own subsequent reads — even if other users might not yet. Without this, a user who posts a comment and immediately refreshes might see it vanish, which looks like a bug even if it's "technically" eventual consistency working as designed.
 - **Monotonic reads**: once you've observed a value, you will never observe an *older* value afterward, even if a later read happens to hit a replica that's more stale. Without this, a user could refresh and see their comment count drop.
-- **Consistent prefix**: if you see write B, you also see every write that causally preceded B — you'll never see a reply before the message it replies to, even under eventual consistency generally allowing reordering.
+- **Consistent prefix**: writes become visible in the order they were made, so what you see is always some prefix of the real history, possibly an old one, but never one with gaps or reordering. You'll never see a reply before the message it replies to. It is narrower than causal consistency: it is about the order of one sequence of writes (usually a partition or a log), not about tracking every dependency across the system.
+
+Strictly, the session guarantees from the original research are read-your-writes, monotonic reads, monotonic writes (your writes are applied in the order you made them) and writes-follow-reads (a write you make after reading something is ordered after what you read). Consistent prefix comes from the same line of work and is usually taught alongside them.
 
 These guarantees are usually implemented by routing a given user's reads consistently (e.g. always to the same replica, or using a version/timestamp cursor that reads refuse to go backward past).
 
@@ -74,6 +74,8 @@ A useful way to decide is to describe, for each feature, what a user would see i
 | Username sign-up | Two people both told the name is free | Linearizable check on the uniqueness constraint |
 | Account balance, stock count | An overdraft or an oversold item | Linearizable (or serializable transactions) on the update |
 | Search results, recommendations | Results that are minutes old | Eventual, with no session guarantees needed |
+
+"Serializable transactions" in that last row is a different guarantee from linearizability, and interviewers often check that you know it. Serializability is about transactions over many rows: the result equals some one-at-a-time order of the transactions, but that order need not match real time. Linearizability is about single operations on single objects, in real-time order. Having both is called *strict serializability* (Spanner offers it). See 6.5 for isolation levels.
 
 Note that the strong choice is usually needed only for the operation that enforces the invariant (the debit, the reservation, the uniqueness check), not for every screen that displays the data. A balance shown on a dashboard can come from a replica; the withdrawal itself can't.
 
@@ -106,7 +108,7 @@ Stronger consistency models cost more coordination (and thus latency, and often 
 
 Answer: Linearizability requires every client to see every operation in the same order, and that order must match real wall-clock time — effectively, the system behaves like a single machine. Causal consistency only requires operations that are causally related (one depends on or responds to another) to be seen in that order; unrelated operations can be seen in different orders by different clients with no correctness issue. Eventual consistency is the weakest: given no new writes, replicas will converge eventually, but with no bound on when, and no ordering promise along the way. Each is progressively cheaper to provide because each requires progressively less coordination across replicas.
 
-The trap: treating "consistency" as binary (consistent or not) rather than a spectrum of specific, differently-costly guarantees.
+The trap: calling linearizability "the one where every replica has the data" and leaving out the real-time condition, or saying causal consistency gives everyone the same order. Linearizability's defining part is that a read started after a write finished must see it; causal lets different clients see unrelated writes in different orders.
 
 **Q (High): How would you decide which consistency model to use for a given feature?**
 
@@ -116,7 +118,7 @@ The trap: picking one consistency level for an entire system instead of per feat
 
 **Q (High): A user posts a comment, refreshes and it's gone; refreshes again and it's back. What's happening, and how do you fix it without making everything strongly consistent?**
 
-Answer: The write went to the primary, and reads are served by asynchronously replicated replicas that lag by different amounts. The first refresh hit a replica that hadn't received the comment; the second hit one that had. Two session guarantees are missing: read-your-writes (you always see your own writes) and monotonic reads (you never go back in time). Fixes, from simplest: read the user's own recent content from the primary for a short window after they write; or remember the log position of the user's last write and only read from a replica that has caught up to it; and pin each user's session to one replica so their reads don't jump between replicas with different lag. Other users can keep reading from any replica.
+Answer: The write went to the primary, and reads are served by asynchronously replicated replicas that lag by different amounts. The first refresh hit a replica that hadn't received the comment; the second hit one that had. Two session guarantees are missing: read-your-writes (you always see your own writes) and monotonic reads (you never go back in time). Fixes, from simplest: read the user's own recent content from the primary for a short window after they write; or remember the log position of the user's last write and only read from a replica that has caught up to it; and for monotonic reads, pin each user's session to one replica so their reads don't jump between replicas with different lag. Pinning breaks when the user switches devices or that replica fails, so the sturdier version stores the log position in the user's session or token, which follows them everywhere. Other users can keep reading from any replica.
 
 The trap: reaching for strong consistency everywhere "to be safe". The fix only needs to cover the writer's own session, and routing every read to the primary throws away the read scaling the replicas were added for.
 
@@ -128,7 +130,7 @@ The trap: treating "eventually consistent" as a complete description of user exp
 
 **Q (Medium): What's the practical difference between linearizability and sequential consistency? Give an example where they differ.**
 
-Answer: Both give every client the same single order of operations. Linearizability adds that the order must respect real time: if a write finishes before a read starts, the read must see it. Sequential consistency only requires that each client's own operations stay in order. Example: Alice sets a flag at 12:00:00 and gets an acknowledgement; Bob reads the flag at 12:00:05 from another replica and sees the old value. Under sequential consistency this is allowed, as long as everyone agrees Bob's read is ordered before Alice's write. Under linearizability it isn't, because Alice's write finished before Bob's read began. That real-time rule is what a lock service or a "has this username been taken?" check needs.
+Answer: Both give every client the same single order of operations. Linearizability adds that the order must respect real time: if a write finishes before a read starts, the read must see it. Sequential consistency keeps the single order and each client's own operations in sequence, but drops the real-time rule. Example: Alice sets a flag at 12:00:00 and gets an acknowledgement; Bob reads the flag at 12:00:05 from another replica and sees the old value. Under sequential consistency this is allowed, as long as everyone agrees Bob's read is ordered before Alice's write. Under linearizability it isn't, because Alice's write finished before Bob's read began. That real-time rule is what a lock service or a "has this username been taken?" check needs.
 
 The trap: treating the two as synonyms. The real-time condition is exactly what makes linearizability expensive across regions, and it's what correctness checks across clients rely on.
 
@@ -140,7 +142,7 @@ The trap: using an ACID-consistency argument to answer a CAP-consistency questio
 
 **Q (Low): What does consistent prefix protect against? Give a case where it's violated.**
 
-Answer: Consistent prefix means you see writes in an order that could have happened: if you see a later write, you also see everything it depended on. It's violated when a database is partitioned and different partitions replicate at different speeds. In a chat, Alice asks "Are you coming tonight?" (stored on partition 1) and Bob answers "Yes, see you at 8" (partition 2). A reader whose partition 2 replica is ahead sees the answer before the question. The fix is to keep causally related writes in the same partition (one partition per conversation) or to track dependencies so a write isn't shown before the writes it follows.
+Answer: Consistent prefix means you see writes in the order they happened: what you see is a prefix of the real sequence, never a later write without the earlier ones. It's violated when a database is partitioned and different partitions replicate at different speeds. In a chat, Alice asks "Are you coming tonight?" (stored on partition 1) and Bob answers "Yes, see you at 8" (partition 2). A reader whose partition 2 replica is ahead sees the answer before the question. The fix is to keep causally related writes in the same partition (one partition per conversation) or to track dependencies so a write isn't shown before the writes it follows.
 
 The trap: assuming one database gives you this for free. A single replicated log preserves order, but once data is split across partitions that replicate independently, order across them is lost unless you design for it.
 
@@ -150,6 +152,7 @@ The trap: assuming one database gives you this for free. A single replicated log
 - [ ] I can name the three common session guarantees and the specific user-visible bug each one prevents.
 - [ ] I can explain why CAP's C and ACID's C are different properties despite the shared name.
 - [ ] I can pick a consistency level for a specific feature and justify it by what's actually at stake if it's violated.
+- [ ] I can explain how serializability differs from linearizability, and what strict serializability combines.
 
 ## Links
 

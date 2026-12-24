@@ -70,7 +70,7 @@ Attempt this in 45 minutes before reading on: design a calendar service for 200 
 - About 5 reminders per active user per day: **500 million/day**, about 6,000/s on average.
 - They're spiky: meetings start on the hour and half hour, and reminders are usually 10 or 30 minutes before, so the minutes at :50, :20 and :00 carry many times the average: **60,000/s** or more for a minute at a time.
 
-**Materialising recurrences forever.** A daily stand-up with no end date is infinite. Even capped at 10 years, it's 3,650 rows, and an edit to the series ("move to 9:30") rewrites them all. With hundreds of millions of recurring series, eager expansion to 10 years would be tens of trillions of rows. A bounded 12-month derived index is about 1/10th of that, and is only an optimisation.
+**Materialising recurrences forever.** A daily stand-up with no end date is infinite. Even capped at 10 years, it's 3,650 rows, and an edit to the series ("move to 9:30") rewrites them all. Say 500 million recurring series, mostly weekly (520 rows in 10 years) with some daily: on average about 1,000 rows each, so eager expansion to 10 years is about **500 billion occurrence rows**, five times the 100 billion event rows themselves, rewritten on every series edit. A bounded 12-month derived index is a tenth of that, and is only an optimisation.
 
 **Free/busy.** A week for 10 people: 10 busy lists of a few dozen intervals each. Small, if each user's busy intervals are readily available.
 
@@ -80,6 +80,8 @@ Attempt this in 45 minutes before reading on: design a calendar service for 200 
 
 **ACL:** `calendar_acl(calendar_id, principal, role)`, where principal is a user, group or domain, and role is `owner`, `writer`, `reader` or `free_busy_reader`.
 
+**Database choice.** Events, attendees and ACLs go in a horizontally sharded relational store with strong consistency per shard: Spanner (or sharded Postgres, such as Citus) keyed by `calendar_id`. The reasons: range queries over indexed time columns, transactions for series splits and attendee updates, and conditional writes for `If-Match`. The derived indexes (`busy_index`, `reminder_jobs`) are simple key-range lookups at high write rates, so they go in a wide-column store such as Bigtable or Cassandra.
+
 **Events** (sharded by `calendar_id`):
 
 | Column | Notes |
@@ -88,14 +90,14 @@ Attempt this in 45 minutes before reading on: design a calendar service for 200 
 | `title`, `description`, `location`, `visibility` (default, public, private), `transparency` (busy, free) | |
 | `start_local`, `start_tz`, `end_local`, `end_tz` | wall time plus IANA zone; the source of truth for timed events |
 | `start_date`, `end_date` | for all-day events (dates, no zone) |
-| `start_utc`, `end_utc` | derived instants for indexing single events and the first occurrence of a series |
+| `start_utc`, `end_utc` | derived instants for indexing single events, and the first occurrence of a series (the series start) |
 | `rrule` | e.g. `FREQ=WEEKLY;BYDAY=MO,WE;UNTIL=20271231T000000Z`, null for single events |
 | `exdates` | cancelled occurrence start times (in the series' local time) |
 | `series_end_utc` | derived end of the series (`+∞` if no end), for range queries |
 | `series_id`, `original_start_local` | set on an **exception**: the series it modifies and which occurrence |
 | `version`, `updated_at`, `deleted` | for optimistic concurrency and sync |
 
-Indexes: `(calendar_id, start_utc)` for single events; `(calendar_id, series_start_utc, series_end_utc)` for series; `(series_id, original_start_local)` for exceptions.
+Indexes: `(calendar_id, start_utc)` for single events; `(calendar_id, start_utc, series_end_utc)` where `rrule` is not null, for series; `(series_id, original_start_local)` for exceptions.
 
 **Attendees:** `attendees(event_id, attendee_id, response, is_optional)`, plus an **attendee event index** `attendee_calendar_events(attendee_calendar_id, event_id, start_utc, series_end_utc, response, personal_reminders, color)` so each attendee's range query stays on their own calendar's shard.
 
@@ -112,8 +114,8 @@ Indexes: `(calendar_id, start_utc)` for single events; `(calendar_id, series_sta
 ```mermaid
 graph LR
   C[Web, mobile, CalDAV clients] --> API[Calendar API]
-  API --> ACL[ACL checks]
   API --> CS[Calendar service<br/>expand recurrences on read]
+  CS --> ACL[ACL checks<br/>on every read]
   CS --> EDB[(Events + attendees<br/>sharded by calendar)]
   EDB -->|outbox| K[[Kafka: event changes]]
   K --> FAN[Invitation fan-out<br/>attendee calendar index]
@@ -181,7 +183,7 @@ Plus **exception** rows: an edited single occurrence ("this week's standup moves
 
 **Expanding on read.** To show a week:
 
-1. Find single events whose `[start_utc, end_utc)` overlaps the window, and series whose `[series_start_utc, series_end_utc)` overlaps the window (with `+∞` for endless series).
+1. Find single events whose `[start_utc, end_utc)` overlaps the window, and series whose `[start_utc, series_end_utc)` overlaps the window (with `+∞` for endless series).
 2. For each series, generate its occurrences that fall in the window, **in the series' own time zone**.
 3. Remove EXDATEs; replace occurrences that have exception rows with those rows (which may have moved into or out of the window, so exceptions are also found by their own times).
 4. Merge with single events, filter by permissions, and convert to the viewer's zone.
@@ -223,7 +225,7 @@ Expansion is cheap: a few dozen occurrences per series per view, computed in mic
 - **Infinite series:** "every Monday, no end date" has no last row to write.
 - **Edits multiply:** moving a daily stand-up from 9:00 to 9:30 rewrites every future row, thousands per series, and all their attendees' copies.
 - **Time zone changes:** if a country changes its DST rules, every materialised UTC time in that zone may be wrong.
-- **Storage:** tens of trillions of rows across all users.
+- **Storage:** hundreds of billions of occurrence rows across all users, rewritten on every series edit.
 
 The rule is the truth; occurrences are computed. If some queries (free/busy, reminders) need occurrences ready-made, keep a **bounded, derived** expansion (the next 12 months), regenerated in the background as time advances and whenever the series changes. That's a cache, never the source.
 
@@ -357,8 +359,10 @@ export async function scheduleNextReminder(tx: Tx, ev: EventRecord, userId: stri
 }
 
 export async function dispatchMinute(bucket: string, shard: number): Promise<void> {
-  for (const job of await reminderJobs.read(bucket, shard)) {
-    const ev = await events.get(job.event_id);
+  const jobs = await reminderJobs.read(bucket, shard);
+  const byId = await events.getMany([...new Set(jobs.map(j => j.event_id))]);   // one batched read per shard, not one per job
+  for (const job of jobs) {
+    const ev = byId.get(job.event_id);
     if (!ev || ev.deleted || ev.version !== job.event_version) continue;   // stale job: the event changed
     if (!(await stillAttending(job.user_id, ev))) continue;               // declined or removed
     await notifications.send({ key: `${job.event_id}:${job.occurrence_start}:${job.offset_min}:${job.user_id}`,
@@ -371,13 +375,13 @@ export async function dispatchMinute(bucket: string, shard: number): Promise<voi
 
 **Handling change.** When an event moves, the scheduler writes new jobs with the new version; old jobs are left in place and skipped at dispatch because their version is stale (or deleted directly if cheap). That avoids having to find and remove jobs on every edit.
 
-**Spikes.** The buckets for :50, :20 and :55 hold far more jobs than others. Dispatchers prefetch upcoming buckets, more shards per bucket spread the load, and the notification service queues and sends at its own rate. A reminder delivered 20 seconds late is fine; one delivered 20 minutes late is skipped (it's no longer useful) and counted as a failure.
+**Spikes.** The buckets for :50, :20 and :00 hold far more jobs than others. Dispatchers prefetch upcoming buckets, more shards per bucket spread the load, and the notification service queues and sends at its own rate. A reminder delivered 20 seconds late is fine; one delivered 20 minutes late is skipped (it's no longer useful) and counted as a failure.
 
 **Idempotency.** Each reminder has a natural key (event, occurrence, offset, user). The notification service deduplicates on it, so a dispatcher that crashes and re-reads a bucket doesn't send the same reminder twice.
 
 ### Range queries and sync
 
-**Calendar views** read, for each visible calendar, single events by `(calendar_id, start_utc)` overlapping the window and series by `(calendar_id, series_start_utc, series_end_utc)` overlapping the window, plus the attendee index for invited events. Everything for one calendar is on one shard (sharded by `calendar_id`), so a view across 5 calendars is a handful of indexed reads. Recently viewed weeks are cached per user.
+**Calendar views** read, for each visible calendar, single events by `(calendar_id, start_utc)` overlapping the window and series by `(calendar_id, start_utc, series_end_utc)` overlapping the window, plus the attendee index for invited events. Everything for one calendar is on one shard (sharded by `calendar_id`), so a view across 5 calendars is a handful of indexed reads. Recently viewed weeks are cached per user.
 
 **Sync for mobile and third-party clients.** Every change to a calendar appends an entry to its change log with an increasing sequence. A client keeps a **sync token** (the last sequence it saw) and asks for changes since then: updated and deleted events (deletions are kept as tombstones for a while). Clients expand recurrences themselves for offline viewing, using the same rule and time zone semantics. If a token is too old (the log was compacted), the client performs a full resync.
 

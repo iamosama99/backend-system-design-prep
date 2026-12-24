@@ -5,11 +5,10 @@
 | | |
 |---|---|
 | Conflict | Two writes to the same data on different replicas, neither aware of the other. Happens in multi-leader and leaderless replication, and with offline clients |
-| Last-write-wins | Keep the write with the highest timestamp, discard the other. Simple and convergent, but silently loses data, and skewed clocks choose the loser |
 | Siblings and merges | Detect concurrency with version vectors, keep all concurrent versions, and merge them in application code or ask the user |
 | CRDTs | Data types whose concurrent updates always merge to the same result: counters, sets, maps, text. They converge, but not always to what users meant |
 | Repair | Read repair fixes keys that are read; Merkle-tree anti-entropy finds and fixes differences everywhere else. Without it, replicas drift apart for good |
-| Biggest trap | Last-write-wins on data where losing a write matters, such as a cart, a counter or a document |
+| Biggest trap | Last-write-wins (keep the highest timestamp) on data where losing a write matters, such as a cart, a counter or a document: it converges, but silently drops one of two concurrent writes, and skewed clocks choose which |
 
 ## What Is This?
 
@@ -100,7 +99,7 @@ sequenceDiagram
   Note over S: supersedes both siblings
 ```
 
-The client reads, receives all siblings plus a causal context, merges them, and writes back the result with that context, which replaces the siblings. Dynamo's shopping cart worked this way (5.6), and Riak exposes it as `allow_mult`.
+The client reads, receives all siblings plus a causal context, merges them, and writes back the result with that context, which replaces the siblings. Both writes here went through replica A, and a plain per-replica version vector would stamp the second one {A:3}, which dominates {A:2} and wrongly discards the first. Stores that keep siblings correctly use **dotted version vectors** (7.3), which tag each sibling with the write that created it, so the store can tell the second write never saw the first. Dynamo's shopping cart worked this way (5.6), and Riak exposes it as `allow_mult`.
 
 How to merge depends on the data, and it's application logic:
 
@@ -207,7 +206,7 @@ graph TB
 
 Here the roots differ, the left halves match (skip all of keys 0–49), and within the right half only 75–99 differs, so only that sub-range is streamed and reconciled.
 
-The cost: building the trees requires reading all the data in the range, which is heavy disk I/O, so repair is scheduled per range and throttled. Cassandra runs it as `nodetool repair` (full or incremental), usually driven by a scheduler such as Reaper; Dynamo-style systems run it continuously in the background.
+The cost: building the trees requires reading all the data in the range, which is heavy disk I/O, so repair is scheduled per range and throttled. Leaf size is also a trade-off: one differing key streams its whole leaf's sub-range, and deeper trees narrow that at the cost of memory and more comparison rounds. Cassandra caps the tree depth, so on large ranges each leaf covers many partitions and repair over-streams; repairing smaller subranges reduces it. Cassandra runs it as `nodetool repair` (full or incremental), usually driven by a scheduler such as Reaper; Dynamo-style systems run it continuously in the background.
 
 **Tombstones and repair deadlines.** Deletes in these systems are writes of a tombstone marker (5.6, 6.4). Tombstones are purged after a grace period (`gc_grace_seconds`, 10 days by default in Cassandra) so they don't accumulate. If a replica missed the delete and repair doesn't run within that period, the other replicas purge their tombstones, and the next repair sees live data on the stale replica and no tombstone anywhere, so it copies the deleted data **back** to all replicas. Deleted data resurrects. Hence the operational rule: run a full repair of every range more often than the tombstone grace period.
 
@@ -241,11 +240,11 @@ The cost: building the trees requires reading all the data in the range, which i
 
 ## Interview Questions
 
-**Q (Medium): Two regions accept writes to the same record and resolve conflicts with last-write-wins. What happens, and when is that acceptable?**
+**Q (Medium): Your multi-region store uses last-write-wins for every table. Which data would you move off it, and to what?**
 
-Answer: When two writes are concurrent, each region accepts its own, and when they replicate, both regions keep the one with the higher timestamp and discard the other. Both users were told their write succeeded, so one change silently vanishes. Timestamps come from different machines, so clock skew can make a write that came later in real time lose. Read-modify-write updates lose increments and additions. It's acceptable for data written once under a unique key, caches and derived data, and latest-value-only fields such as last known location, where losing a concurrent update is harmless. For carts, counters and documents, give each record a home region so writes don't conflict, or detect conflicts and merge.
+Answer: Sort the data by what a silently lost concurrent write costs. Keep LWW for records written once under a unique key (events, uploads), caches and derived data, and latest-value-only fields such as last known location or a profile photo URL. Move carts, tag sets and memberships to an OR-Set or to siblings with an application merge, because LWW drops one device's additions. Move counters to a G-Counter or PN-Counter, because concurrent read-modify-write increments under LWW lose all but one. For multi-field documents and forms, at least resolve per field, and preferably merge against the common ancestor or give each record a home region. Anything with an invariant (balances, stock, bookings) needs a single owner or consensus, since no after-the-fact merge restores an invariant.
 
-The trap: last-write-wins for data where losing a write matters.
+The trap: "LWW is fine because concurrent writes to the same record are rare." At scale they happen constantly, the loss is silent, and clock skew decides which write disappears.
 
 **Q (Medium): Design conflict handling for a shopping cart stored in a leaderless, multi-region store.**
 
@@ -259,17 +258,17 @@ Answer: They'd let the regions converge on a count, but not keep it correct. A P
 
 The trap: assuming CRDTs merge the way users meant, including preserving business invariants.
 
-**Q (Low): How do replicas converge for data that's never read?**
+**Q (Low): Full anti-entropy repair on your Cassandra cluster takes days and saturates disks and the network. How does Merkle-tree repair work, and where does that cost come from?**
 
-Answer: Through background anti-entropy. Read repair only fixes keys that are read, and hinted handoff only covers outages up to the hint window, so writes missed for longer stay missing on some replicas. Anti-entropy compares replicas range by range using Merkle trees: each replica hashes its data in small sub-ranges and builds a tree of hashes; replicas compare roots, descend only into subtrees that differ, and stream only the differing sub-ranges. Building trees means reading the data, so repair is scheduled and throttled. In Cassandra, every range must be repaired within the tombstone grace period, 10 days by default.
+Answer: For each token range, every replica builds a Merkle tree: leaves hash small sub-ranges of the data, and each parent hashes its children. Replicas compare roots, descend only into subtrees whose hashes differ, and stream only the differing leaves. Exchanging hashes is cheap, but building the trees reads every row in the range, so the disk cost is proportional to the data, not to the differences. Leaf granularity adds network cost: tree depth is capped, so on a large range each leaf covers many partitions, and a single differing row streams the whole leaf (over-streaming). To reduce both, repair smaller subranges in more sessions, use incremental repair so already-repaired data isn't validated again, and throttle and schedule it with a tool such as Reaper, while still covering every range within `gc_grace_seconds`.
 
-The trap: no anti-entropy, so replicas drift forever.
+The trap: "repair is cheap because replicas only compare hashes." Computing the hashes reads all the data, and coarse leaves stream far more than what actually differs.
 
 **Q (Low): In a Cassandra cluster, rows deleted weeks ago have reappeared. What happened?**
 
 Answer: A delete writes a tombstone, which is purged after `gc_grace_seconds` (10 days by default). One replica missed the delete: it was down longer than the hint window, or the hint was lost. Repair didn't run within the grace period, so the other replicas purged their tombstones while the stale replica still had the live row. The next repair or read repair found live data on one replica and nothing to contradict it on the others, and copied it back everywhere. The fix is operational: run full repairs of every range more often than the grace period, and bring back nodes that were down longer than the grace period only after wiping and rebuilding them.
 
-The trap: assuming a delete is permanent once acknowledged, without the repair schedule that makes it so.
+The trap: "read repair and hinted handoff handle it, so scheduled repair is optional." Without anti-entropy inside the grace period, replicas drift for good, and purged tombstones let deleted rows come back.
 
 **Q (Low): What's the difference between state-based and operation-based CRDTs?**
 

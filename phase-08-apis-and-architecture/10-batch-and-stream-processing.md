@@ -6,9 +6,8 @@
 |---|---|
 | Batch | Process a bounded dataset (yesterday's logs, a table snapshot) in one job: MapReduce, Spark. Hours of latency; simple to rerun and correct |
 | Stream | Process an unbounded flow of events continuously as they arrive: Flink, Kafka Streams, Spark Structured Streaming. Seconds of latency; must handle disorder, state and failures while running |
-| Event time vs processing time | When the event happened vs when the processor sees it. Aggregate by event time, or late and replayed events land in the wrong window |
-| Windows and watermarks | Group events into tumbling, sliding or session windows; a watermark says "events up to time T have probably all arrived", which decides when a window's result is emitted |
-| Exactly-once | Stream processors checkpoint state and input offsets together, so state is exactly-once; end-to-end needs transactional or idempotent sinks |
+| Event time, windows and watermarks | Aggregate by when the event happened, not when it's processed, into tumbling, sliding or session windows. A watermark ("events up to time T have probably all arrived") decides when a window's result is emitted |
+| Exactly-once | Effectively-once (7.6): processors checkpoint state and input offsets together, so each event affects state once; end to end needs transactional or idempotent sinks |
 | Biggest traps | Windowing by processing time when events arrive late; ignoring late data; claiming end-to-end exactly-once without idempotent sinks |
 
 ## What Is This?
@@ -179,9 +178,17 @@ If a machine dies, that state must not be lost or corrupted. Flink's approach:
 3. The checkpoint records each source's position (Kafka offsets) at the barrier.
 4. On failure, the job restarts from the last complete checkpoint: every operator restores its state, and every source rewinds to the recorded offsets.
 
-The state and the input position are captured together, so after recovery the state reflects exactly the events before the offsets, and the events after them are processed again. Internally, each event affects the state **exactly once**. Kafka Streams achieves the same with its changelog topics and Kafka transactions, committing state updates, output records and consumer offsets atomically (5.12).
+The state and the input position are captured together, so after recovery the state reflects exactly the events before the offsets, and the events after them are processed again. Internally, each event affects the state **exactly once**: events after the checkpoint are processed again, but their effect isn't repeated, which is what 7.6 calls effectively-once. Kafka Streams achieves the same with its changelog topics and Kafka transactions, committing state updates, output records and consumer offsets atomically (5.12).
 
 **Savepoints** are manually triggered checkpoints used to upgrade or rescale a job without losing state.
+
+### Joins
+
+Joins are the other common kind of state:
+
+- **Stream-table join:** enrich each event with the current value from a slowly changing dataset, such as clicks with campaign details. The table is itself built from a changelog (a compacted Kafka topic, or CDC from the database, 8.9) and held as local state: partitioned by the join key (a KTable in Kafka Streams), or copied to every instance when it's small (a GlobalKTable, or Flink broadcast state). A plain lookup uses the table's value when the event is processed, so a replay after the table has changed gives a different answer. Flink's temporal joins can look up the version that was valid at the event's timestamp instead.
+- **Stream-stream join:** match events from two streams within a time bound, such as an ad impression and its click within 30 minutes. Both sides are buffered in state, keyed by the join key, and the watermark decides when buffered events can be discarded. The time bound is what keeps the state finite.
+- **Co-partitioning:** both inputs must be partitioned by the join key with the same partition count, or one must be repartitioned first, which costs a shuffle.
 
 ### Exactly-once, and where it ends
 
@@ -238,7 +245,7 @@ With event-time processing, watermarks, checkpoints and idempotent sinks, a mode
 - Typical allowed out-of-orderness: seconds to minutes for server events; hours or more for mobile and IoT events that can be offline.
 - Checkpoint interval: commonly 10 seconds to a few minutes; on failure, roughly that much work is reprocessed, and transactional sinks expose output at that cadence.
 - Kafka default retention: 7 days; Kappa-style reprocessing needs retention (or tiered storage) as long as the history you want to recompute.
-- Replay speed: a job reprocessing at 10× its live rate catches up on a day of data in about 2.4 hours.
+- Replay speed: a job that can process 10× its live rate catches up on a day of backlog in about 2.7 hours (24 h ÷ 9, because live events keep arriving while it catches up).
 
 ## Gotchas
 
@@ -268,9 +275,9 @@ The trap: windowing by processing time when events arrive late.
 
 **Q (High): Can a stream processing pipeline be exactly-once?**
 
-Answer: Inside the processor, yes: Flink checkpoints operator state together with the source offsets, and on failure restores both and replays from those offsets, so each event affects the state exactly once; Kafka Streams does the same with Kafka transactions. End to end, only if the sink cooperates: either transactional output committed with each checkpoint (Kafka transactions, consumers reading `read_committed`), or idempotent writes keyed deterministically (upsert by window and key), so the output replayed after a restart overwrites rather than duplicates. Irreversible side effects like emails or external API calls need idempotency keys at the receiver.
+Answer: Inside the processor, effectively-once (7.6): Flink checkpoints operator state together with the source offsets, and on failure restores both and replays from those offsets, so each event affects the state exactly once; Kafka Streams does the same with Kafka transactions. End to end, only if the sink cooperates: either transactional output committed with each checkpoint (Kafka transactions, consumers reading `read_committed`), or idempotent writes keyed deterministically (upsert by window and key), so the output replayed after a restart overwrites rather than duplicates. Irreversible side effects like emails or external API calls need idempotency keys at the receiver.
 
-The trap: claiming end-to-end exactly-once without idempotent sinks.
+The trap: "Flink is exactly-once, so the pipeline is": claiming end-to-end exactly-once without idempotent or transactional sinks.
 
 **Q (Medium): How do you handle events that arrive after their window has closed?**
 
@@ -298,9 +305,9 @@ The trap: assuming a processor that commits Kafka offsets and writes state separ
 
 **Q (Low): How does MapReduce handle failures and slow machines?**
 
-Answer: Inputs are immutable and tasks are deterministic, so a failed map or reduce task is simply rerun on another machine, reading the same input; map outputs on a failed machine are recomputed if needed. Stragglers, tasks much slower than their peers because of a bad disk or a busy machine, are run speculatively as a second copy, and the first to finish is used. The cost is that intermediate results are written to disk between stages, which is why Spark, which keeps data in memory and recomputes lost partitions from lineage, is much faster for multi-stage jobs.
+Answer: Inputs are immutable and tasks are deterministic, so a failed map or reduce task is simply rerun on another machine, reading the same input; map outputs on a failed machine are recomputed if needed. Stragglers, tasks much slower than their peers because of a bad disk or a busy machine, are run speculatively as a second copy, and the first to finish is used. Reruns and duplicate copies are safe because each task writes to a temporary location that is committed (renamed into place) only when the task succeeds, so a retried task never leaves duplicate output. The cost is that intermediate results are written to disk between stages, which is why Spark, which keeps data in memory and recomputes lost partitions from lineage, is much faster for multi-stage jobs.
 
-The trap: thinking batch jobs need checkpoints or exactly-once machinery the way streaming jobs do; rerunning deterministic tasks is enough.
+The trap: "just rerun the job" without saying what makes that safe: a job that appends to its output, or calls external systems, writes everything twice when it's rerun.
 
 **Q (Low): A windowed job's output has stopped, but events are still arriving. What might be wrong?**
 
@@ -314,7 +321,7 @@ The trap: blaming throughput and scaling the job, when the problem is event time
 - [ ] Explain event time vs processing time with an example of each going wrong.
 - [ ] Choose tumbling, sliding or session windows for a given metric.
 - [ ] Explain watermarks, the latency-completeness trade-off, and three policies for late events.
-- [ ] Explain how checkpoints make state exactly-once, and what sinks need for end-to-end exactly-once.
+- [ ] Explain how checkpoints make state effectively-once, and what sinks need for end-to-end exactly-once.
 - [ ] Compare the Lambda and Kappa architectures.
 
 ## Links

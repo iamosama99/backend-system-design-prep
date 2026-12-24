@@ -4,13 +4,11 @@
 
 | | |
 |---|---|
-| Model | A topic is split into partitions; each partition is an ordered, append-only log; consumers track their position (offset) |
+| Model | A topic is split into partitions; each partition is an ordered, append-only log, retained by time or size whether or not it's been read; consumers track their position (offset) |
 | Consumer groups | Each group gets every message; within a group, each partition is read by exactly one consumer |
 | Ordering | Guaranteed within a partition only; the partition key decides which messages share an order |
 | Durability | Each partition replicated (typically 3); `acks=all` plus `min.insync.replicas=2` for no loss of acknowledged writes |
-| Retention | Time or size based, independent of consumption; compacted topics keep the latest value per key |
 | Exactly-once | Idempotent producers and transactions give exactly-once for read-process-write within Kafka, not for external side effects |
-| Biggest traps | Expecting ordering across partitions; more consumers than partitions; a hot partition key |
 
 ## What Is This?
 
@@ -32,7 +30,7 @@ A log solves both. The producer writes each event once. Each consumer reads inde
 graph LR
   P1[Producer] -->|key=user-7| T0
   P2[Producer] -->|key=user-3| T1
-  subgraph Topic: orders
+  subgraph orders["Topic: orders"]
     T0[Partition 0: offsets 0..1042]
     T1[Partition 1: offsets 0..988]
     T2[Partition 2: offsets 0..1101]
@@ -77,7 +75,7 @@ A **consumer group** is a set of consumers that share the work of reading a topi
 - With 6 partitions and 6 consumers, one each: the maximum parallelism.
 - With 6 partitions and 8 consumers, 2 consumers have nothing assigned and sit idle.
 
-So the partition count caps a group's parallelism. To process faster than one consumer per partition allows, add partitions (with the key-remapping caveat above) or process records concurrently inside a consumer while preserving per-key order.
+So the partition count caps a group's parallelism. To process faster than one consumer per partition allows, add partitions (with the key-remapping caveat above) or process records concurrently inside a consumer while preserving per-key order. Share groups (KIP-932, production-ready in Kafka 4.2) are the exception: members of a share group receive and acknowledge individual records, so they can outnumber partitions, but they give up per-partition ordering, which makes them a queue rather than an ordered log.
 
 ### Offsets and commits
 
@@ -88,11 +86,11 @@ When you commit decides the delivery guarantee:
 - **Commit after processing:** if the consumer crashes after processing but before committing, records are processed again: at-least-once. The default choice, with idempotent processing.
 - **Commit before processing:** a crash after committing but before processing skips records: at-most-once.
 
-Auto-commit commits periodically in the background regardless of whether processing has finished, which can give either behavior depending on timing; for anything important, commit explicitly after processing.
+Auto-commit (the Java client's default) commits, on each `poll()`, the offsets returned by the previous poll. If you finish processing each batch before polling again, that's at-least-once; if you hand records to other threads and poll again before they finish, it commits records that were never processed, and a crash loses them. For anything important, commit explicitly after processing.
 
 ### Replication and acks
 
-Each partition has a **leader** replica, which handles all reads and writes, and **followers** on other brokers, which copy it. Followers that are caught up form the **in-sync replica set (ISR)**. If the leader fails, a follower from the ISR becomes leader.
+Each partition has a **leader** replica, which handles all writes and, by default, all reads (consumers can be configured to fetch from a nearby follower), and **followers** on other brokers, which copy it. Followers that are caught up form the **in-sync replica set (ISR)**. If the leader fails, a follower from the ISR becomes leader.
 
 The producer's `acks` setting decides when a write counts as successful:
 
@@ -103,6 +101,8 @@ The producer's `acks` setting decides when a write counts as successful:
 | `all` | All in-sync replicas | Safe if at least `min.insync.replicas` replicas are in sync |
 
 The usual durable configuration is replication factor 3, `acks=all` and `min.insync.replicas=2`: a write is acknowledged only once two replicas have it, and if only one replica is in sync, writes are rejected rather than accepted with no redundancy. Also keep `unclean.leader.election.enable=false`, so an out-of-date replica is never made leader (which would silently discard acknowledged records).
+
+Which broker leads each partition, and which replicas are in sync, is cluster metadata kept by a small quorum of **controllers**. Since Kafka 4.0 (2025) that quorum is built into Kafka itself (**KRaft**, a Raft-based metadata log); older clusters used a separate ZooKeeper ensemble, which 4.0 removed. When a broker dies, the active controller picks new leaders from the ISR for its partitions and pushes the change to the other brokers.
 
 ```mermaid
 sequenceDiagram
@@ -142,18 +142,18 @@ When a consumer joins or leaves a group, or stops sending heartbeats, the group 
 - **Rebalance storms:** a consumer that takes longer than `max.poll.interval.ms` between polls (because processing a batch is slow) is considered dead, triggering a rebalance; it then rejoins, triggering another.
 - **Duplicates:** records processed but not yet committed by the old owner are processed again by the new owner.
 
-Mitigations: cooperative (incremental) rebalancing, which moves only the partitions that need to move; static group membership, so a consumer restarting with the same ID gets its partitions back without a rebalance; smaller batches or longer poll intervals for slow processing; committing offsets before partitions are revoked.
+Mitigations: the newer consumer group protocol (KIP-848, generally available in Kafka 4.0), in which the broker-side coordinator computes assignments and moves partitions incrementally without a group-wide pause; on older clients, cooperative (incremental) rebalancing, which moves only the partitions that need to move; static group membership, so a consumer restarting with the same ID gets its partitions back without a rebalance; smaller batches or longer poll intervals for slow processing; committing offsets before partitions are revoked.
 
 ### What Kafka's exactly-once does and doesn't cover
 
 Kafka offers exactly-once semantics (EOS) through two features:
 
 - **Idempotent producer:** each producer has an ID and numbers its records per partition, so the broker discards duplicates caused by producer retries. On by default in recent versions.
-- **Transactions:** a producer can write records to several partitions and commit consumer offsets atomically. A consumer with `isolation.level=read_committed` sees only committed transactions.
+- **Transactions:** a producer can write records to several partitions and commit consumer offsets atomically. A consumer with `isolation.level=read_committed` sees only committed transactions. Each transactional producer has a stable `transactional.id`; when a restarted instance registers with the same ID, the broker fences the old "zombie" instance, so a paused or partitioned old producer can't commit a duplicate transaction.
 
 Together they make a **read-process-write** loop exactly-once *within Kafka*: consume from topic A, produce results to topic B and commit the A offsets in one transaction. If the processor crashes, the transaction aborts and the whole step is redone, with no duplicates visible in B. Kafka Streams and Flink use this.
 
-What it doesn't cover: any side effect outside Kafka. If the consumer writes to Postgres, calls a payment API or sends an email, a crash after the side effect but before the transaction commits redoes the side effect. For those, you still need idempotent sinks: upserts keyed by a record ID, dedup tables updated in the same database transaction as the effect, or idempotency keys sent to external APIs (7.6).
+What it doesn't cover: any side effect outside Kafka, on either side. On the producing side, a service that commits to its database and then produces to Kafka has a dual write: a crash between the two loses the event, and Kafka transactions can't include the database commit. Use a transactional outbox or CDC (8.9). On the consuming side: if the consumer writes to Postgres, calls a payment API or sends an email, a crash after the side effect but before the transaction commits redoes the side effect. For those, you still need idempotent sinks: upserts keyed by a record ID, dedup tables updated in the same database transaction as the effect, or idempotency keys sent to external APIs (7.6).
 
 **Check yourself:** A topic has 12 partitions. Your consumer group has 4 consumers and is falling behind, so you scale to 20. What happens to throughput?
 
@@ -180,7 +180,8 @@ What it doesn't cover: any side effect outside Kafka. If the consumer writes to 
 - More consumers in a group than partitions: each partition goes to one consumer per group, so the extras sit idle and add nothing. Size the partition count for the parallelism you'll need.
 - A hot partition key: if one key, such as a large tenant or a celebrity, carries a big share of traffic, its partition and the single consumer reading it fall behind while others idle. Choose a key with many, evenly loaded values, or split the hot key explicitly.
 - "Kafka gives exactly-once end to end": its exactly-once covers producing to Kafka and read-process-write loops inside Kafka. Writes to databases and calls to external services still need idempotency.
-- Auto-commit with slow or asynchronous processing, which can commit offsets for records that were never processed.
+- Committing to the database and then producing to Kafka as two separate steps, so a crash between them loses the event. Use a transactional outbox or CDC (8.9).
+- Auto-commit with asynchronous processing, which can commit offsets for records that were never processed.
 - Adding partitions to a keyed topic, which moves keys to new partitions and breaks ordering during the transition.
 
 **Check yourself:** Your analytics consumer writes each event to Postgres and commits offsets every 5 seconds. It crashes. What will happen to the rows in Postgres when it restarts, and how do you make that safe?
@@ -240,6 +241,12 @@ The trap: assuming messages are gone once consumed. That's queue thinking; with 
 Answer: Enough for the peak throughput and consumer parallelism you expect over the topic's lifetime, with headroom, because adding partitions later remaps keys and breaks ordering during the change. Estimate: if peak is 100 MB/s and a partition sustains about 10 MB/s, at least 10 for throughput; if each consumer can process 2,000 records per second and peak is 50,000, at least 25 for consumer parallelism; take the larger and add room, for example 48. Don't go to thousands without reason: each partition costs broker memory, file handles, replication work and recovery time.
 
 The trap: starting with one or two partitions "to keep it simple" for a topic that will grow. Expanding later breaks key ordering while consumers catch up.
+
+**Q (Low): A broker hosting 2,000 partition leaders dies. What happens, and which component decides?**
+
+Answer: The controller quorum notices the broker's session has expired and, for each partition it led, picks a new leader from that partition's in-sync replicas, then publishes the new leadership to the other brokers through the metadata log. Producers and consumers get "not leader" errors, refresh metadata and reconnect to the new leaders, usually within seconds. Acknowledged writes survive if `acks=all` and unclean leader election is off, because every ISR member already has them. In Kafka 4.0 and later, the controllers are Kafka nodes running KRaft; older clusters stored this metadata in ZooKeeper, whose slower failover with very many partitions was one reason for the change. A partition with no in-sync replica left stays offline, rather than losing data, until one returns.
+
+The trap: "ZooKeeper elects the new leader". Since 4.0 there is no ZooKeeper, and even before, ZooKeeper only stored state while the Kafka controller made the choice.
 
 ## Self-Assessment
 

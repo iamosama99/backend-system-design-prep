@@ -91,12 +91,12 @@ The practical message: at the default level in either database, a read-modify-wr
 **Multi-version concurrency control (MVCC).** Each write creates a new version of the row, tagged with the ID of the transaction that wrote it; old versions are kept until no transaction can need them. A reader gets a **snapshot**: it sees only versions committed before its snapshot was taken. Readers never block writers and writers never block readers.
 
 - **Read Committed** takes a new snapshot for each statement, so each statement sees everything committed before it started.
-- **Snapshot isolation** (Postgres's Repeatable Read) takes one snapshot for the whole transaction, so every read in it sees the same consistent state. To prevent lost updates, if two transactions update the same row, the second to commit is aborted (first-updater-wins).
+- **Snapshot isolation** (Postgres's Repeatable Read) takes one snapshot for the whole transaction, so every read in it sees the same consistent state. To prevent lost updates, if two transactions update the same row, the second updater waits for the first's row lock; if the first commits, the second's `UPDATE` fails with a serialization error (first-updater-wins).
 - The cost: old versions accumulate. Postgres cleans them up with VACUUM; InnoDB keeps them in undo logs. A long-running transaction holds back cleanup for the whole database, causing bloat (6.6).
 
 **Two-phase locking (2PL).** The classic way to get serializability: a transaction takes a shared lock on everything it reads and an exclusive lock on everything it writes, and holds them all until it commits. Writers wait for readers and readers wait for writers. To stop phantoms, it also locks ranges of the index (predicate or next-key locks), so no one can insert a row matching a condition another transaction has read. It's correct but blocks heavily and causes deadlocks (6.6). MySQL's Serializable level and SQL Server's (without snapshot options) work this way.
 
-**Serializable snapshot isolation (SSI).** Postgres's Serializable level. Transactions run on snapshots as in snapshot isolation, with no extra blocking, but the database tracks which transactions read data that others then wrote. When it detects a pattern of dependencies that could only arise from a non-serializable interleaving, it aborts one of the transactions with a serialization failure (SQLSTATE `40001`). It's optimistic: it costs little when transactions don't conflict, and the application must retry the aborted ones.
+**Serializable snapshot isolation (SSI).** Postgres's Serializable level. Transactions run on snapshots as in snapshot isolation, with no extra blocking, but the database tracks which transactions read data that others then wrote. When it detects a pattern of dependencies that could only arise from a non-serializable interleaving, it aborts one of the transactions with a serialization failure (SQLSTATE `40001`). It's optimistic: it costs little when transactions don't conflict, and the application must retry the aborted ones. It tracks reads with predicate locks on the index ranges a query used, falling back to whole pages or tables when no index fits, so it can abort transactions that didn't truly conflict; indexes on the columns the transactions filter by keep those false aborts down.
 
 **Actual serial execution.** Run transactions one at a time on a single thread, which is trivially serializable. It works when transactions are short, all data is in memory, and the throughput of one core is enough, or the data is partitioned so each partition has its own thread. Redis (each command or Lua script runs alone) and VoltDB do this.
 
@@ -147,6 +147,9 @@ Serializable isn't the only fix, and often not the cheapest. For specific anomal
 | No row exists to lock | Materialize the conflict: pre-create a row per slot or seat and lock or conditionally update it |
 
 ```sql
+-- btree_gist lets a GiST index handle plain equality (room_id WITH =).
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
 -- The database itself rejects overlapping bookings for the same room, at any isolation level.
 ALTER TABLE bookings ADD CONSTRAINT no_overlap
   EXCLUDE USING gist (room_id WITH =, during WITH &&);
@@ -201,11 +204,11 @@ Answer: Atomicity: a transaction's writes all take effect or, if it fails at any
 
 The trap: confusing ACID's C with CAP's C. ACID consistency means invariants hold; CAP consistency means linearizable reads and writes across replicas.
 
-**Q (High): Two users buy the last item at the same moment. Your code reads the stock, checks it's above zero, and writes stock − 1, inside a transaction at the default level. What happens?**
+**Q (High): Checkout code reads the stock, checks it's above zero, and writes stock − 1, inside a transaction at the default level, and it oversells. A colleague says "raise the isolation level to Repeatable Read". Does that fix it in Postgres? In MySQL?**
 
-Answer: At Read Committed (Postgres's default), both transactions read 1, both pass the check, and both write 0: a lost update and an oversell. MySQL's default Repeatable Read behaves the same here, because its `UPDATE` writes over the latest committed row. Fixes: make it a single atomic conditional update (`UPDATE stock SET qty = qty - 1 WHERE item_id = ? AND qty > 0`, and check that one row was affected); or lock the row with `SELECT ... FOR UPDATE` before deciding; or use a version column; or run at Serializable (or Postgres Repeatable Read) and retry on serialization failure.
+Answer: First, why it oversells: at Read Committed (Postgres's default), both transactions read 1, both pass the check, and both write 0, a lost update. In Postgres, Repeatable Read does fix it, with a cost: it's snapshot isolation, so when the second transaction updates the row the first changed, it fails with a serialization error (`40001`), and the code must retry the whole transaction. In MySQL, the default already is Repeatable Read and it doesn't fix it: plain reads use the snapshot, but `UPDATE` acts on the latest committed row, so the second write silently overwrites the first. Either way, the cheaper fixes don't depend on the level: an atomic conditional update, or `SELECT ... FOR UPDATE` before deciding (6.6).
 
-The trap: assuming the default level prevents lost updates. Being inside a transaction doesn't stop two transactions from reading the same old value.
+The trap: assuming the default level prevents lost updates, or that "Repeatable Read" means the same thing in every database. Being inside a transaction doesn't stop two transactions reading the same old value.
 
 **Q (High): What is write skew, and how do you prevent it?**
 
@@ -219,11 +222,11 @@ Answer: It's correct, but it costs throughput and complexity. With SSI (Postgres
 
 The trap: serializable everywhere regardless of cost, without a retry loop, and with side effects inside the transaction that repeat on every retry.
 
-**Q (Medium): What are the default isolation levels in Postgres and MySQL, and how do their implementations differ?**
+**Q (Medium): A reconciliation job sums all account balances in several queries inside one transaction, while transfers keep running. The total is occasionally off by the amount of a transfer, though no money is ever lost. Why?**
 
-Answer: Postgres defaults to Read Committed: each statement sees a fresh snapshot of committed data. Its Repeatable Read is snapshot isolation, one snapshot per transaction, and it aborts a transaction that tries to update a row changed concurrently, so lost updates are prevented there. Its Serializable is SSI. MySQL InnoDB defaults to Repeatable Read: plain reads use a transaction-wide snapshot, but `UPDATE`, `DELETE` and locking reads act on the latest committed version and take gap locks, so lost updates are still possible from read-then-write code. Its Serializable uses locking.
+Answer: Read skew. At Read Committed (Postgres's default) each statement takes a fresh snapshot, so the job can read account A before a transfer commits and account B after it, and the money appears to vanish or double. No row is wrong; the job saw two different moments. Fix: run the job in one snapshot: Repeatable Read in Postgres (MySQL's default Repeatable Read already gives plain reads one snapshot), ideally on a replica so the long snapshot doesn't hold back cleanup on the primary. Backups and exports need the same: one snapshot for everything they read.
 
-The trap: assuming "Repeatable Read" means the same thing in every database.
+The trap: "it's all inside one transaction, so it sees one consistent state". At Read Committed, a transaction gives atomic writes, not a stable view for its reads.
 
 **Q (Medium): How does MVCC work, and what does it cost?**
 
@@ -233,7 +236,7 @@ The trap: thinking MVCC prevents all anomalies. It gives consistent snapshots, b
 
 **Q (Medium): How would you prevent double-booking a hotel room for overlapping dates?**
 
-Answer: The check ("no booking overlaps these dates") and the insert must not interleave with another booking's. Options: an exclusion constraint in Postgres (`EXCLUDE USING gist (room_id WITH =, during WITH &&)`), so the database rejects the second overlapping insert at any isolation level; or model inventory as one row per room per night and do a conditional update on each night's row (`... SET booked = true WHERE booked = false`), which turns the phantom into a row conflict; or run the check-and-insert at Serializable with retries. The constraint or per-night rows are usually the simplest and fastest.
+Answer: The check ("no booking overlaps these dates") and the insert must not interleave with another booking's. Options: an exclusion constraint in Postgres (`EXCLUDE USING gist (room_id WITH =, during WITH &&)`, which needs the `btree_gist` extension for the equality part), so the database rejects the second overlapping insert at any isolation level; or model inventory as one row per room per night and do a conditional update on each night's row (`... SET booked = true WHERE booked = false`), which turns the phantom into a row conflict; or run the check-and-insert at Serializable with retries. The constraint or per-night rows are usually the simplest and fastest.
 
 The trap: a check-then-insert at Read Committed, which double-books under concurrency because there's no existing row for the two transactions to conflict on.
 

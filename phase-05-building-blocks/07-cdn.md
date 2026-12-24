@@ -4,8 +4,7 @@
 
 | | |
 |---|---|
-| What it is | A network of caching servers (edges) close to users that serve content on behalf of your origin |
-| Pull vs push | Pull: the edge fetches from the origin on a miss (the common default). Push: you upload content to the CDN ahead of time |
+| What it is | Caching servers (edges) close to users that serve content for your origin; usually pull (the edge fetches from the origin on a miss), sometimes push (you upload content ahead of time) |
 | What decides caching | The cache key (URL plus chosen headers, cookies, query parameters) and the origin's `Cache-Control` headers |
 | Updating content | Versioned (fingerprinted) URLs for static assets; purges only for content whose URL can't change |
 | Protecting the origin | Origin shield (a mid-tier cache), request collapsing, serving stale content while revalidating |
@@ -47,10 +46,12 @@ In practice the distinction blurs: object storage (5.14) commonly acts as the or
 
 The cache key decides which requests share a cached response. By default it's roughly the host plus the URL path and query string. Everything not in the key is assumed not to change the response. Two mistakes follow from that:
 
-- **Key too broad (too much in it):** including every query parameter, a tracking parameter like `utm_source` or a random cache-buster, or a header with many values such as the full `User-Agent`, splits one object into thousands of cache entries, and the hit rate collapses. Normalize the key: drop parameters that don't affect content, sort the rest, and vary only on headers that matter (`Accept-Encoding`, perhaps a device class).
-- **Key too narrow (something missing):** if the response depends on a cookie, the `Authorization` header or the `Accept-Language` header, but that isn't in the key, the first user's version is served to everyone. For personalized content, this leaks one user's data to others.
+- **Key too fragmented (too much in it):** including every query parameter, a tracking parameter like `utm_source` or a random cache-buster, or a header with many values such as the full `User-Agent`, splits one object into thousands of cache entries, and the hit rate collapses. Normalize the key: drop parameters that don't affect content, sort the rest, and vary only on headers that matter (`Accept-Encoding`, perhaps a device class).
+- **Key too coarse (something missing):** if the response depends on a cookie, the `Authorization` header or the `Accept-Language` header, but that isn't in the key, the first user's version is served to everyone. For personalized content, this leaks one user's data to others.
 
 The `Vary` response header tells caches which request headers the response depends on (`Vary: Accept-Encoding`), so they include them in the key.
+
+Private content can still be served from the edge with **signed URLs** or signed cookies: the application issues a URL with an expiry and a signature, the edge checks the signature before serving, and the cached object itself is shared. This is how paid video and private downloads are usually delivered.
 
 ### Cache-Control
 
@@ -81,7 +82,7 @@ graph TB
   D[Deploy] --> B[Build assets with content hashes: app.3f9a1c.js]
   B --> U[Upload new assets to origin storage]
   U --> H[Publish HTML referencing new names, short TTL]
-  H --> C[Old assets stay cached and valid; new ones fill on first request]
+  H --> C["Old assets stay cached and valid; new ones fill on first request"]
 ```
 
 ### Origin shielding and request collapsing
@@ -156,7 +157,7 @@ The trap: purging the cache on every deploy instead of versioning asset URLs. Pu
 
 **Q (High): A user reports seeing someone else's account details. Your CDN caches API responses. What went wrong?**
 
-Answer: A personalized response was cached under a key that didn't include what made it personal. The first user's response, generated for their session cookie or token, was stored under the plain URL, and the next user requesting that URL got it. Fixes: personalized responses carry `Cache-Control: private` or `no-store`; the CDN is configured to bypass caching whenever an authentication cookie or `Authorization` header is present; and only responses that are identical for everyone sharing the cache key are cached. If a personalized page needs caching, cache the shared parts and fill in the personal parts in the browser or at the edge per request. Then purge the affected URLs and treat it as a data exposure incident.
+Answer: A personalized response was cached under a key that didn't include what made it personal. The first user's response, generated for their session cookie or token, was stored under the plain URL, and the next user requesting that URL got it. Fixes: personalized responses carry `Cache-Control: private` or `no-store`; the CDN is configured to bypass caching whenever an authentication cookie or `Authorization` header is present; and only responses that are identical for everyone sharing the cache key are cached. If a personalized page needs caching, cache the shared parts and fill in the personal parts in the browser or at the edge per request. Also check for web cache deception: a CDN rule that caches by file extension will cache `/account/settings.css` if the application ignores the suffix and returns the account page. Then purge the affected URLs and treat it as a data exposure incident.
 
 The trap: caching personalized responses, which leaks data between users. The CDN can't know a response was personal unless the headers or configuration say so.
 
@@ -170,7 +171,7 @@ The trap: forgetting the origin load when the cache is cold. A CDN makes the ori
 
 Answer: A pull CDN fetches each object from your origin the first time an edge needs it, then caches it according to its headers. It needs no upload step and fills with whatever users request, at the cost of a slow first request per location. A push CDN stores content you upload in advance and serves from there, so content is warm before anyone asks, but you manage what's stored and pay for storage. Use pull by default for websites and APIs. Use push, or pre-warming a pull CDN, for large, predictable releases (a game patch, a big video launch) where a miss storm at launch would hurt.
 
-The trap: treating push as needed for static files. Object storage as the origin behind a pull CDN covers most static hosting without managing pushes.
+The trap: answering "pull, because it's simpler" and stopping there. For a big launch, a pull CDN starts cold in every location at the same moment, so the origin takes a miss storm unless you pre-warm or push the key objects.
 
 **Q (Medium): Your CDN hit rate is 40% for product images, though the image set is small. What would you look at?**
 

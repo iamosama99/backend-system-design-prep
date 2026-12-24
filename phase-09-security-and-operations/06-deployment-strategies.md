@@ -5,10 +5,9 @@
 | | |
 |---|---|
 | Rolling | Replace instances a few at a time behind the load balancer; no extra fleet, but old and new versions run side by side and rollback is another rollout |
-| Blue-green | Run the new version as a full second environment, switch traffic at once, switch back to roll back; costs double capacity and both versions share the database |
+| Blue-green | Run the new version as a full second environment, switch traffic at once, switch back to roll back; costs double capacity, and because both versions share the database, schema changes must be expand and contract (6.11) |
 | Canary | Send a small slice of traffic to the new version, compare its metrics with a baseline automatically, then promote in stages or roll back |
 | Feature flags | Ship code dark and turn behaviour on separately, by percentage, user or tenant; deploy becomes routine and release becomes a switch |
-| Schema changes | Expand and contract (6.11): every deployed version must work with the schema before and after its migration, so rollback stays possible |
 | Biggest traps | Blue-green where the new version migrates the shared database in a way the old one can't read; canaries with no automated comparison; flags that are never removed |
 
 ## What Is This?
@@ -61,7 +60,8 @@ Properties:
 
 - **No extra fleet:** it uses about the same capacity, plus a small surge.
 - **Mixed versions:** for the whole rollout, some requests hit v1 and some v2, possibly within one user's session. Both versions must work with the same database, caches, message formats and API contracts. That's the **N/N−1 compatibility** rule: every version must work alongside the one before it.
-- **Health checks gate progress:** a readiness check that only returns 200 when the instance can actually serve (dependencies reachable, caches warmed) stops a broken version before it replaces everything. A liveness check that's too shallow lets a broken process join the pool.
+- **Health checks gate progress:** the **readiness** check decides whether an instance gets traffic, so it should return 200 only when this instance can serve: started, configuration loaded, caches warmed, not overloaded. A readiness check that passes too early lets a broken version join the pool and the rollout continue. Don't make it check shared dependencies such as the database: when the database blips, every instance goes unready at once, the load balancer has no backends, and a partial degradation becomes a full outage. Handle dependency failures with timeouts and circuit breakers (8.6). The **liveness** check is different: it decides whether to restart the process, so it should only detect a hung process, never dependency trouble, which would just restart healthy instances in a loop.
+- **Graceful shutdown:** on SIGTERM, an instance must finish in-flight requests and stop taking new ones. In Kubernetes, removal from the Service's endpoints reaches proxies and load balancers asynchronously, so a pod that exits immediately still receives requests for a few seconds and they fail. A short `preStop` delay, then draining, then exiting avoids a burst of 5xx errors on every deploy.
 - **Rollback is another rollout,** taking about as long as the deploy itself.
 - **Limited signal:** a rolling deploy doesn't compare versions; if nobody watches the metrics, it simply completes, bug included.
 
@@ -97,7 +97,7 @@ Renaming `users.name` to `users.full_name` safely:
 | Step | Schema | Code deployed | Safe to roll back? |
 |---|---|---|---|
 | 1. Expand | Add `full_name` (nullable) | v1, unchanged | Yes: v1 ignores the new column |
-| 2. Dual write | | v2 writes both columns, reads `name` | Yes: v1 still reads `name` |
+| 2. Dual write | | v2 writes both columns, reads `name` | Yes: v1 still reads `name` (but rows v1 writes leave `full_name` stale, so re-run the backfill before step 4) |
 | 3. Backfill | Copy `name` → `full_name` in batches | v2 | Yes |
 | 4. Switch reads | | v3 reads `full_name`, writes both | Yes: v2 still works |
 | 5. Stop old writes | | v4 writes only `full_name` | Only to v3 (which reads `full_name`) |
@@ -258,7 +258,8 @@ Further trade-offs:
 - **Blue-green where the new version migrates the shared database in a way the old one can't read.** Both environments use the same database, so a renamed or dropped column, or data written in a new format, breaks the "instant rollback" to blue. Run migrations as separate expand steps before the code, keep both versions compatible, and contract only after the rollback window.
 - **Canaries with no automated comparison.** Sending 5% of traffic to a new version helps only if something compares it with a baseline and acts. Without that, the canary just slows down a deploy that completes regardless. Define metrics and thresholds, compare against a concurrent baseline, and promote or roll back automatically.
 - **Flags that are never removed.** Stale flags pile up into untested combinations and dead code, and an old flag can be flipped by mistake. Give each release flag an owner and expiry date, track stale flags, and remove the flag as part of finishing the feature.
-- **Readiness checks that pass before the instance can really serve,** so broken instances join the pool.
+- **Readiness checks that pass before the instance can really serve,** so broken instances join the pool, or that check the shared database, so one database blip pulls every instance out at once.
+- **No graceful shutdown,** so every deploy drops the requests still in flight on the instances being replaced.
 - **Migrations run automatically by every instance at startup,** racing each other and coupling schema to code.
 - **Shadow traffic with side effects** (writes, payments, emails sent twice).
 - **Configuration and flag changes pushed globally at once,** skipping the staging applied to code.
@@ -278,19 +279,19 @@ The trap: picking blue-green for its instant rollback without considering the sh
 
 Answer: Expand and contract. First add the new shape (new column, new table) in a migration that the current code ignores. Then deploy code that writes both shapes and still reads the old, backfill existing rows in throttled batches, deploy code that reads the new shape, then stop writing the old one. Only after every version that used the old shape is past its rollback window, drop it. Run migrations as their own pipeline step, not on instance startup. At every step, the running version and the one before it both work, so rolling, canary and blue-green rollbacks stay safe.
 
-The trap: blue-green where the new version migrates the shared database in a way the old one can't read, so the rollback environment breaks.
+The trap: "use blue-green, and green runs the migration when it starts; if anything breaks we switch back to blue". The new version has migrated the shared database in a way the old one can't read, so the rollback environment is already broken.
 
 **Q (High): What makes a canary deployment actually catch problems?**
 
 Answer: Automated comparison against a concurrent baseline. Choose metrics that reflect user impact (error rate, latency percentiles, crash and restart rate, and business signals like checkout success), compare the canary with instances running the old version at the same time, ideally a fresh baseline of the same size, and decide promote or roll back with statistical tests and thresholds, without waiting for a human. Make each stage large and long enough to have signal, with bake time for slow problems like memory leaks, and roll out in waves across zones, regions or cells.
 
-The trap: canaries with no automated comparison, where a person glances at a dashboard and the rollout proceeds anyway.
+The trap: "send 5% of traffic to it and watch the dashboards". A canary with no automated comparison depends on someone noticing a small difference in time, and the rollout proceeds anyway.
 
 **Q (Medium): What are feature flags for, and what are their costs?**
 
 Answer: They separate deploy from release: code ships dark and behaviour is enabled per user, tenant or percentage, rolled out gradually and turned off in seconds without a redeploy. They also serve as kill switches during incidents, for A/B experiments and for entitlements. Costs: more code paths and flag combinations to test, a runtime dependency (mitigated by local evaluation with safe defaults), and flag debt, where old flags hide dead code and can be flipped by accident. Each release flag needs an owner and an expiry, and removal is part of finishing the feature.
 
-The trap: flags that are never removed, accumulating untested combinations and dead code.
+The trap: "flags are free, wrap everything and clean up later". Later never comes: flags that are never removed pile up into untested combinations and dead code.
 
 **Q (Medium): What's the difference between a dark launch and shadow traffic, and what can go wrong with shadowing?**
 

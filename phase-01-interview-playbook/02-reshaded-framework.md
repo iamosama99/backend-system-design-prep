@@ -51,11 +51,11 @@ graph TD
 
 The order is a default, not a law. Estimation is sometimes more useful once the high-level design exists, because then the numbers can target a specific decision ("is one Redis instance enough, or do we need to shard it?") instead of being abstract. A storage schema step can shrink to a sentence for a problem with no real persistence story. What should never be skipped is Evaluation — it's the step that catches a design that looks complete but doesn't actually satisfy the requirements agreed on in step one, and skipping it is one of the most common reasons a design falls apart under a follow-up question.
 
-**Check yourself:** For a design problem with almost no storage (say, a URL redirector that's entirely in-memory and ephemeral), what happens to the Storage schema step?
+**Check yourself:** For a design problem with almost no persistence (say, a stateless gateway that only authenticates and routes requests), what happens to the Storage schema step?
 
 ### How it compares with other frameworks
 
-Some guides present a simpler four-step flow (requirements, high-level design, deep dive, wrap-up) or a different acronym; the content is largely the same — RESHADED just names more of the intermediate steps explicitly, which makes it easier to notice when one has been skipped. The step that most other frameworks compress away is Evaluation, which is also the step candidates skip most often under time pressure — a good reason to keep it named separately.
+The other common shape is four steps: understand the problem and agree scope, propose a high-level design and get buy-in, deep-dive into a few components, then wrap up with bottlenecks and improvements. The content is largely the same. RESHADED splits the first two steps into Requirements, Estimation, Storage schema, High-level design and API design, and splits the wrap-up into Evaluation and Distinctive component. Naming more steps makes it easier to notice when one has been skipped. Folding the self-check into a general wrap-up makes it easy to drop when time runs short, so RESHADED keeps Evaluation as its own step.
 
 ## Trade-offs
 
@@ -90,7 +90,7 @@ The trap: Giving an infrastructure prompt the same broad, shallow treatment as a
 
 **Q (Medium): A candidate spends the first 15 minutes of a 45-minute session on Requirements and Estimation. Is that a problem?**
 
-Answer: Likely yes — those two steps together should usually take under a third of the time, leaving the rest for the architecture, detailed design, and evaluation where most of the scoring signal lives. Fifteen minutes there is a sign of either over-asking questions that don't change the design, or over-polishing estimates with no decision riding on them.
+Answer: Likely yes — those two steps together should usually take about 5–7 minutes (1.3), leaving the rest for the architecture, detailed design, and evaluation where most of the scoring signal lives. Fifteen minutes there is a sign of either over-asking questions that don't change the design, or over-polishing estimates with no decision riding on them.
 
 The trap: Treating thoroughness in the early steps as inherently good, without noticing it's crowding out the later steps that matter more.
 
@@ -100,11 +100,11 @@ Answer: Detailed design walks through the deep dives a problem calls for; Distin
 
 The trap: Describing the mechanism in Detailed design without ever stepping back to say what makes this particular problem need it.
 
-**Q (Low): Does RESHADED's order matter more for some design problems than others?**
+**Q (Medium): You're designing a rate limiter. Do you still walk through Storage schema and API design as separate steps?**
 
-Answer: Yes — problems with a strong storage or data-modeling angle (a booking system, a social graph) benefit from Storage schema landing early and shaping the rest; problems that are mostly about one mechanism (a rate limiter, an LRU cache) can compress the early steps and spend almost the whole session in Detailed design and Evaluation.
+Answer: Not as full steps. The "schema" is one line (a counter or token bucket per key, with a TTL, in Redis) and the "API" is one internal check the gateway calls (allow or reject, plus the headers to return). Say both in a sentence each, say why you're moving on ("there's no real data model here; the interesting part is the algorithm"), and spend the time on Detailed design and Evaluation, where this problem is actually tested.
 
-The trap: Applying the exact same time budget per step to every problem regardless of what that problem is actually testing.
+The trap: Drawing a table for the counters and listing REST endpoints for a rate limiter because "RESHADED says S comes next", spending five minutes on steps that add nothing for this problem.
 
 ## Self-Assessment
 

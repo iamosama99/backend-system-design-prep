@@ -92,7 +92,8 @@ CREATE TABLE pastes (
   delete_token_hash BYTEA,                     -- for anonymous deletion
   created_at     TIMESTAMPTZ NOT NULL,
   expires_at     TIMESTAMPTZ,                  -- null = never
-  deleted_at     TIMESTAMPTZ                   -- soft delete; takedowns too
+  deleted_at     TIMESTAMPTZ,                  -- soft delete; takedowns too
+  reclaim_claimed_at TIMESTAMPTZ               -- set by the cleanup worker that claimed the row
 );
 
 CREATE INDEX pastes_expiry ON pastes (expires_at) WHERE expires_at IS NOT NULL;
@@ -114,20 +115,22 @@ Notes on the schema:
 graph LR
   C[Client] -->|create| LB[Load balancer<br/>size limit, rate limit]
   LB --> API[Paste API]
-  API -->|1. key| KG[Random key generator]
-  API -->|2. put compressed content| BS[(Blob store)]
-  API -->|3. insert metadata| DB[(Metadata DB)]
+  API -->|Step 1: key| KG[Random key generator]
+  API -->|Step 2: put compressed content| BS[(Blob store)]
+  API -->|Step 3: insert metadata| DB[(Metadata DB)]
   C -->|view page| CDN[CDN]
   CDN -. miss .-> API
   API -->|metadata| R[(Redis cache)]
   R -. miss .-> DB
-  CDN -->|raw content miss| BS
+  CDN -->|raw content miss| RO[Raw origin<br/>checks expiry and visibility]
+  RO --> R
+  RO --> BS
   J[Expiry and cleanup job] --> DB
   J --> BS
 ```
 
 - **Create** goes through the load balancer, which rejects oversized bodies and rate-limits by IP before anything reaches the API. The API generates a key, writes the content to the blob store, then inserts the metadata row, in that order.
-- **View** goes through the CDN. The page (`/{key}`) is a small HTML shell plus metadata from the API, cached briefly at the CDN. The raw content (`/raw/{key}`) is served by the CDN from the blob store, or through a thin origin service that checks metadata first.
+- **View** goes through the CDN. The page (`/{key}`) is a small HTML shell plus metadata from the API, cached briefly at the CDN. The raw content (`/raw/{key}`) is served by the CDN from a thin raw origin that checks metadata (expiry, deletion, visibility) before streaming the blob.
 - **Cleanup** runs in the background: it finds expired rows using the expiry index, deletes or tombstones them in batches, and deletes their blobs. Blob lifecycle rules act as a safety net.
 
 ## API Design
@@ -202,6 +205,7 @@ If step 2 fails, there's an orphan blob that nothing points to. It's wasted stor
 const MAX_INLINE_BYTES = 1 * 1024 * 1024;
 const EXPIRY_PREFIX: Record<ExpiresIn, { prefix: string; ms: number | null }> = {
   "10m": { prefix: "exp-10m", ms: 10 * 60_000 },
+  "1h": { prefix: "exp-1h", ms: 60 * 60_000 },
   "1d": { prefix: "exp-1d", ms: 86_400_000 },
   "7d": { prefix: "exp-7d", ms: 7 * 86_400_000 },
   "30d": { prefix: "exp-30d", ms: 30 * 86_400_000 },
@@ -226,7 +230,7 @@ export async function createPaste(req: CreatePasteRequest, caller: Caller): Prom
     // 1. Bytes first: a failure after this leaves only an orphan blob.
     await blobStore.put(blobKey, compressed, {
       contentType: "text/plain; charset=utf-8",
-      contentEncoding: "zstd",
+      contentEncoding: "zstd", // the raw origin negotiates this with each client (below)
     });
 
     // 2. Metadata second; the primary key constraint catches the rare collision.
@@ -253,7 +257,7 @@ export async function createPaste(req: CreatePasteRequest, caller: Caller): Prom
 
 ### Choosing the key: random, not sequential
 
-TinyURL (11.1) can use a counter with base62 encoding, because a short link is meant to be shared and nobody minds if `/aZ3dKq1` is followed by `/aZ3dKq2`. Pastebin can't: **unlisted pastes are private only because their URL is unguessable**. People paste config files, stack traces with internal hostnames, and sometimes credentials. With sequential keys, anyone can walk the key space and read every unlisted paste: the classic enumeration attack.
+TinyURL (11.1) uses a counter scrambled by a keyed permutation in a 7-character space. That stops anyone walking links in order, but after 5 years that space is about 5% full, so one random guess in 20 finds a real link, and rate limits are the only defence. That's acceptable for links that are meant to be shared. Pastebin's difference is **key density and secrecy: unlisted pastes are private only because their URL is unguessable**, so the key space must be nearly empty and the keys secret, not just out of order. People paste config files, stack traces with internal hostnames, and sometimes credentials. With sequential keys, anyone can walk the key space and read every unlisted paste: the classic enumeration attack. With scrambled keys in a dense space, they can sample it almost as easily.
 
 So keys come from a cryptographically secure random source (5.8 covers why `Math.random` and UUIDv4-from-a-weak-source aren't enough):
 
@@ -281,7 +285,7 @@ export function cacheHeaders(p: PasteMeta, now = Date.now()): Record<string, str
   if (p.visibility === "private") return { "Cache-Control": "private, no-store" };
 
   const secondsLeft = p.expiresAt === null
-    ? 7 * 86_400                                     // "never": cache a week, revalidate after
+    ? 86_400                                         // "never": cache up to a day, like the rest
     : Math.floor((p.expiresAt.getTime() - now) / 1000);
   if (secondsLeft <= 0) throw new HttpError(404, "not found");
 
@@ -297,6 +301,7 @@ export function cacheHeaders(p: PasteMeta, now = Date.now()): Record<string, str
 - `s-maxage` is the CDN's lifetime, set to the time left before expiry (capped at a day). `max-age` for browsers is kept short, because a browser cache can't be purged.
 - **Deletion and takedowns** need a purge. Because the object is tagged with a surrogate key (or its URL is known), the delete path issues a targeted purge for exactly that paste (5.7). Purging is the exception here; expiry is handled by TTLs alone.
 - **Unlisted pastes** can be cached at the CDN like public ones: anyone with the URL can read them anyway. They must carry `X-Robots-Tag: noindex` and never appear in public listings or sitemaps.
+- **Compression is negotiated, not assumed.** Blobs are stored zstd-compressed, but plenty of clients that fetch raw URLs (command-line tools, older browsers) don't send `Accept-Encoding: zstd`. The raw origin passes the zstd bytes through only when the request accepts them, and otherwise decompresses (or re-encodes as gzip). It sets `Vary: Accept-Encoding` so the CDN keeps the variants apart. Serving zstd bytes to everyone would hand some clients unreadable output.
 - **Private pastes** are never cached at shared caches. They're served from the origin after an authorization check, or through short-lived signed URLs.
 - **Viral spikes on a brand-new paste:** the first few hundred concurrent requests all miss. CDN request collapsing (one origin fetch per object per edge, others wait) and an origin shield (5.7) keep that to a handful of origin requests.
 
@@ -319,12 +324,19 @@ Separating the two is the key insight. Candidates who try to make cleanup "fast 
   export async function reclaimExpired(batchSize = 2_000): Promise<number> {
     let total = 0;
     for (;;) {
-      // Range scan on the expiry index; SKIP LOCKED lets several workers run safely.
+      // Claim a batch in one committed statement. Row locks from SKIP LOCKED last only for this
+      // statement, so the claim itself (reclaim_claimed_at) is what keeps other workers off these
+      // rows while the blobs are deleted. A crashed worker's claim lapses after 15 minutes.
       const rows = await db.query<{ paste_key: string; blob_key: string }>(
-        `SELECT paste_key, blob_key FROM pastes
-          WHERE expires_at < now() - interval '1 hour'   -- grace period past expiry
-          ORDER BY expires_at
-          LIMIT $1 FOR UPDATE SKIP LOCKED`, [batchSize]);
+        `UPDATE pastes SET reclaim_claimed_at = now()
+          WHERE paste_key IN (
+            SELECT paste_key FROM pastes
+             WHERE expires_at < now() - interval '1 hour'          -- grace period past expiry
+               AND (reclaim_claimed_at IS NULL
+                    OR reclaim_claimed_at < now() - interval '15 minutes')
+             ORDER BY expires_at
+             LIMIT $1 FOR UPDATE SKIP LOCKED)
+          RETURNING paste_key, blob_key`, [batchSize]);
       if (rows.length === 0) return total;
 
       await blobStore.deleteMany(rows.map((r) => r.blob_key)); // bytes first
@@ -335,12 +347,14 @@ Separating the two is the key insight. Candidates who try to make cleanup "fast 
   }
   ```
 
+  A plain `SELECT ... FOR UPDATE SKIP LOCKED` outside a transaction would not do this: the locks are released when the statement ends, before the blobs are deleted, so a second worker could pick the same rows. Committing a claim marker avoids holding a transaction open across blob store calls.
+
   Deleting the blob before the row means a crash between the two leaves a row pointing at a missing blob. That's harmless here, because the row is already expired and reads already return 404, and the next run deletes it.
 
 - **Time-partitioned tables.** Partition `pastes` by expiry day (or by creation month for "never"). Reclaiming a whole day of expired pastes becomes `DROP PARTITION`: instant, no row-by-row deletes, no bloat. The cost is that the primary key lookup must hit the right partition. Either encode the partition in the key, or keep a small global index. This is the approach for very large tables.
 - **A store with native TTL.** DynamoDB TTL and Cassandra TTL delete expired items in the background. Reads must still check `expires_at`, because native TTL deletion can lag by hours or days.
 
-**Expiring blobs.** Blob stores have lifecycle rules: "delete objects under prefix `exp-7d/` older than 8 days" (5.14). Because the blob key starts with the expiry option, one rule per option deletes every blob shortly after its paste expires, without the cleanup job doing anything. Lifecycle rules are evaluated on object age, and object age matches paste age because the blob is written at creation, so the prefix-per-expiry layout lines up exactly. The cleanup job's explicit blob deletes then matter only for deletions and takedowns, and the lifecycle rules double as the orphan collector.
+**Expiring blobs.** Blob stores have lifecycle rules: "delete objects under prefix `exp-7d/` older than 8 days" (5.14). Because the blob key starts with the expiry option, one rule per option deletes every blob shortly after its paste expires, without the cleanup job doing anything. Lifecycle rules are evaluated on object age, and object age matches paste age because the blob is written at creation, so the prefix-per-expiry layout lines up exactly. The cleanup job's explicit blob deletes then matter only for deletions and takedowns, and the lifecycle rules double as the orphan collector for every prefix except `keep/`. Orphans there need a periodic sweep that lists old objects with no matching row. Lifecycle rules work in whole days, so `exp-10m` and `exp-1h` blobs linger for about a day. Reads are already 404 by then, so only storage is lost.
 
 **Deletion by the owner** is a soft delete (`deleted_at`), a cache invalidation in Redis, a CDN purge by surrogate key and a blob delete, done in that order of urgency. The row can be removed later by the cleanup job.
 
@@ -418,19 +432,19 @@ The trap: Storing large pastes in the database because "Postgres handles big tex
 
 Answer: Two separate mechanisms. Correctness: every read checks `expires_at` in the metadata and returns 404 if it's passed, and CDN lifetimes are capped at the time remaining, so expiry is exact regardless of cleanup. Reclamation: a background job uses an index on `expires_at` to find due rows (a range scan over only those rows), deletes their blobs and rows in small batches with short transactions, and paces itself to keep replica lag down. At larger scale, partition the table by expiry day and drop whole partitions. Blob lifecycle rules on per-expiry prefixes (`exp-7d/` deleted after 8 days) reclaim bytes independently and also clean up orphans.
 
-The trap: Scanning the whole table to find expired pastes, or relying on a cleanup job being fast enough that expired pastes are never served.
+The trap: "A nightly `DELETE FROM pastes WHERE expires_at < now()` handles it." That is an unindexed scan and one giant transaction, and expired pastes stay readable until it runs.
 
 **Q (High): What happens if someone uploads a 4 GB file as a paste?**
 
 Answer: It should never reach the application. The load balancer or gateway rejects bodies over the inline limit with 413 before buffering them; the API rechecks after decoding; and presigned upload URLs carry a content-length range, so the blob store rejects anything over 10 MB itself. Creation is also rate-limited per IP and account, with an optional daily byte quota, so many maximum-size pastes can't be used for the same abuse. Without limits, one client can fill storage, run up egress costs and use the service as anonymous file hosting.
 
-The trap: Having no size limit, or enforcing one only in application code after the whole body has already been read into memory.
+The trap: "Users won't paste anything huge." Or a check in the handler after the framework has already buffered the 4 GB body into memory.
 
 **Q (High): How would you generate keys, and how is this different from TinyURL?**
 
-Answer: Random keys from a cryptographically secure source, 8–10 base62 characters, with the primary key constraint catching collisions and a retry. The difference is that unlisted pastes rely on the URL being secret. A counter with base62 encoding (fine for TinyURL) makes keys sequential, so anyone can enumerate every paste. With 9 billion pastes and 62^8 possible keys, collisions are about 1 in 24,000 writes, which is cheap to retry, and random guessing is impractical, especially with rate limits on repeated 404s.
+Answer: Random keys from a cryptographically secure source, 8–10 base62 characters, with the primary key constraint catching collisions and a retry. The difference is density and secrecy. TinyURL's scrambled counter fills about 5% of a 7-character space, so a random guess finds a link 1 time in 20. That's tolerable for public links, but not for unlisted pastes whose only protection is the URL. With 9 billion pastes and 62^8 possible keys, about 1 key in 24,000 is taken. Collisions are rare enough to retry, and guessing is impractical, especially with rate limits on repeated 404s.
 
-The trap: Reusing the TinyURL counter scheme without noticing that predictable keys expose every unlisted paste.
+The trap: "Reuse TinyURL's key generator: the keys already look random." Scrambling hides order, not density, so a mostly-full key space exposes unlisted pastes to plain guessing.
 
 **Q (Medium): A paste gets linked from a huge forum and receives 10,000 reads per second. Walk through what happens.**
 

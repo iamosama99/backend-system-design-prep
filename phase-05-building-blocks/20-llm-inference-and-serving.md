@@ -4,13 +4,11 @@
 
 | | |
 |---|---|
-| Two phases | Prefill processes the whole prompt in parallel (compute-bound, sets time to first token); decode generates one token at a time (memory-bandwidth-bound, sets tokens per second) |
-| Latency metrics | Time to first token (TTFT), time per output token (TPOT) or tokens per second, end-to-end time |
+| Two phases | Prefill processes the whole prompt in parallel (compute-bound, sets time to first token, TTFT); decode generates one token at a time (memory-bandwidth-bound at typical batch sizes, sets time per output token, TPOT) |
 | Throughput lever | Continuous batching: many requests share each decode step, joining and leaving the batch every step |
 | Memory limit | Model weights plus the KV cache, which grows with context length × concurrent requests |
-| Capacity unit | Tokens per second (input and output separately), not requests per second |
+| Capacity unit | Tokens per second (input and output separately); sizing GPUs and quotas by requests per second is the biggest trap |
 | Cost and quotas | Priced and limited per token; route easy requests to small models; reuse cached prompt prefixes |
-| Biggest trap | Sizing GPUs and quotas by requests per second when cost and capacity are driven by tokens |
 
 ## What Is This?
 
@@ -31,7 +29,7 @@ A typical API request takes milliseconds of CPU; an LLM request can occupy a sli
 Generating text happens in two phases:
 
 1. **Prefill:** the model processes all the prompt's tokens at once, in parallel, computing for each layer the attention keys and values (the **KV cache**) for every prompt token, and produces the first output token. Lots of parallel computation: it's **compute-bound**, and its duration grows with prompt length. It determines **time to first token (TTFT)**.
-2. **Decode:** the model then generates output tokens one at a time. Each step processes only the newest token, attending to the cached keys and values of all previous tokens, and appends its own to the cache. Each step must read all of the model's weights from GPU memory to compute very little, so decode is **memory-bandwidth-bound**. It determines **time per output token (TPOT)**, or equivalently tokens per second per request.
+2. **Decode:** the model then generates output tokens one at a time. Each step processes only the newest token, attending to the cached keys and values of all previous tokens, and appends its own to the cache. Each step must read all of the model's weights from GPU memory to compute very little, so at small and moderate batch sizes decode is **memory-bandwidth-bound** (very large batches eventually make it compute-bound). It determines **time per output token (TPOT)**, or equivalently tokens per second per request.
 
 ```mermaid
 sequenceDiagram
@@ -61,6 +59,15 @@ Naive (static) batching groups requests, runs them together until all finish, th
 
 Batching trades per-request speed for throughput: bigger batches mean each decode step takes slightly longer, so TPOT rises. Engines cap batch size or target a TPOT to keep interactive latency acceptable, and a long prefill inserted into the batch can stall everyone's decode briefly, which is why engines split long prefills into chunks.
 
+### Making decode faster
+
+Batching raises throughput but not one request's speed. Techniques that do:
+
+- **Tensor parallelism:** split each layer's weight matrices across the GPUs of one replica (2, 4 or 8, linked by a fast interconnect such as NVLink), so each GPU reads only its slice per step; the replica gets more memory bandwidth and memory, at the cost of communication between GPUs every layer. This is what "a replica of 4 GPUs" means.
+- **Quantization:** 8-bit or 4-bit weights halve or quarter the bytes read per decode step, so steps get faster and more memory is left for the KV cache, usually with a small quality loss that must be measured.
+- **Speculative decoding:** a small draft model (or extra prediction heads) proposes several next tokens cheaply, and the large model checks all of them in one forward pass, which costs about the same as generating one token because decode is bandwidth-bound. Accepted tokens are kept and the first wrong one is replaced, so output is the same as the large model alone; when most guesses are accepted, TPOT drops by roughly 2–3x.
+- **Disaggregated prefill and decode:** run the two phases on separate GPU pools, moving the KV cache between them, so long prefills don't stall other requests' decode and each pool can be sized and tuned for its phase.
+
 ### KV cache memory
 
 For each token in a request's context (prompt plus output so far), the model stores keys and values for every layer. Per token:
@@ -81,7 +88,7 @@ GPU memory therefore caps **concurrency**: free memory after weights ÷ KV cache
 
 Many requests share a long prefix: the same system prompt, tool definitions, a document a user asks several questions about, or the earlier turns of a chat. Recomputing the prefill for that prefix every time wastes compute and adds TTFT. **Prefix (prompt) caching** keeps the KV cache for common prefixes and reuses it when a new request starts with the same tokens, so only the new suffix needs prefill. Engines do it automatically (vLLM's automatic prefix caching, SGLang's radix tree), and hosted APIs offer it with a large discount on cached input tokens and lower latency.
 
-To benefit: put stable content first (instructions, tool definitions, reference documents) and variable content last (the user's question); keep the prefix byte-for-byte identical across requests; and, when self-hosting, route requests with the same prefix to the same replica so its cache is warm (prefix-aware routing).
+To benefit: put stable content first (instructions, tool definitions, reference documents) and variable content last (the user's question); keep the prefix byte-for-byte identical across requests (a context window that slides one turn at a time changes the start of the prompt on every request, so trim old content in large blocks instead); and, when self-hosting, route requests with the same prefix to the same replica so its cache is warm (prefix-aware routing).
 
 ### Streaming responses
 
@@ -105,9 +112,9 @@ Plan in tokens:
 1. **Demand:** peak requests per second × average input tokens and output tokens per request. Treat input (prefill) and output (decode) tokens separately, since they cost differently.
 2. **Supply per replica:** benchmark your model on your hardware and serving engine at your context lengths and latency targets: how many output tokens per second can one replica produce across its batch while keeping p99 TPOT and TTFT within target, and how many prompt tokens per second can it prefill?
 3. **Memory check:** weights + KV cache for the target concurrency at your typical context lengths must fit (with headroom); if not, concurrency (and throughput) is lower than compute alone suggests.
-4. **Replicas:** demand ÷ supply per replica, plus headroom for peaks and failures. Weights for a 70B model in 16-bit precision (~140 GB) need at least two 80 GB GPUs per replica; 8-bit or 4-bit quantization halves or quarters that.
+4. **Replicas:** demand ÷ supply per replica, plus headroom for peaks and failures. Weights for a 70B model in 16-bit precision (~140 GB) don't fit on one 80 GB GPU, and two leave only about 20 GB for KV cache, so a 16-bit replica is usually 4 GPUs; 8-bit or 4-bit quantization halves or quarters the weights.
 
-Example: 50 requests per second at peak, averaging 2,000 input and 500 output tokens: 100,000 input tokens per second and 25,000 output tokens per second. If one replica sustains 2,500 output tokens per second across its batch within latency targets and keeps up with the corresponding prefill, you need about 10 replicas at peak, plus headroom: perhaps 13, each of 2–4 GPUs. The same 50 requests per second with 200-token outputs would need less than half that.
+Example: 50 requests per second at peak, averaging 2,000 input and 500 output tokens: 100,000 input tokens per second and 25,000 output tokens per second. If one replica sustains 2,500 output tokens per second across its batch within latency targets and keeps up with the corresponding prefill, you need about 10 replicas at peak, plus headroom: perhaps 13. Check memory: 2,500 tokens per second at about 30 ms per token is about 75 concurrent streams, each holding about 2,250 tokens of context on average, so 75 × 2,250 × 320 KB ≈ 55 GB of KV cache. With 140 GB of 16-bit weights that's about 195 GB, so each replica needs 4 × 80 GB GPUs (or 2 with 8-bit weights). The same 50 requests per second with 200-token outputs would need less than half the decode capacity, but the same 100,000 prompt tokens per second of prefill, so the saving is smaller than the output ratio suggests.
 
 GPUs take minutes to start and load weights, and are often scarce, so autoscaling reacts slowly: keep warm headroom, queue briefly with admission control rather than failing (8.7), and scale on token throughput or queue depth, not CPU.
 
@@ -142,7 +149,8 @@ On self-hosted GPUs: cost per token = GPU cost per hour ÷ tokens per hour actua
 ## Numbers to Know
 
 - KV cache for a 70B model with grouped-query attention: about 320 KB per token in 16-bit; about 42 GB for a 128K-token context.
-- Weights: about 2 bytes per parameter in 16-bit (70B ≈ 140 GB), about 1 byte in 8-bit, about 0.5 bytes in 4-bit.
+- Weights: about 2 bytes per parameter in 16-bit (70B ≈ 140 GB), about 1 byte in 8-bit, about 0.5 bytes in 4-bit; a 16-bit 70B replica is typically 4 × 80 GB GPUs.
+- Speculative decoding: commonly 2–3x lower time per output token when the draft model's guesses are mostly accepted.
 - Typical interactive targets: TTFT under about 0.5–1 s; 20–100 output tokens per second per request.
 - Continuous batching: often several times the throughput of static batching on the same hardware.
 - Hosted pricing patterns: output tokens commonly cost several times input tokens; cached input tokens are heavily discounted.

@@ -6,7 +6,6 @@
 |---|---|
 | What it does | Holds messages from producers until consumers process them, so the two don't have to be up, fast or scaled together |
 | Why use one | Decoupling, absorbing spikes, moving slow work off the request path, retrying failures |
-| Point-to-point vs pub-sub | Each message to one consumer (a work queue) vs each message to every subscriber |
 | Delivery in practice | At-least-once: consumers must be idempotent. "Exactly-once" is really at-least-once plus deduplication |
 | Failure handling | Acknowledgements, visibility timeouts, retries with backoff and jitter, a dead-letter queue for poison messages |
 | Common choices | SQS (managed, simple), RabbitMQ (routing, low latency), Kafka (log, replay, high throughput, 5.12) |
@@ -121,6 +120,10 @@ async function handleOrderPlaced(msg: { messageId: string; orderId: string; user
 
 The dedup record has to be written atomically with the effect. If it's recorded after the work, a crash in between causes a duplicate; if before, a crash loses the work. For side effects outside the database (calling a payment API, sending an email), pass an idempotency key to the external service, or record intent and outcome in your database so a retry can check what already happened.
 
+### Publishing reliably: the dual write
+
+The producer has the mirror-image problem. A service that commits an order to its database and then publishes "order placed" makes two separate writes. If it crashes between them, or the publish fails after the commit, the order exists and no consumer ever hears about it. Publishing first is worse: consumers act on an order that may then fail to commit. Retrying in a `try/catch` doesn't help when the process itself dies. The fix is a **transactional outbox**: write the event to an `outbox` table in the same transaction as the order, and have a relay publish outbox rows to the queue afterwards, retrying until it succeeds. Change data capture from the database log is the alternative (8.9). Both give at-least-once publishing, which is one more reason consumers must deduplicate.
+
 ### Retries with backoff, and dead-letter queues
 
 A failed message is retried. Retrying immediately and indefinitely is harmful: if the failure is a downstream outage, every consumer hammers the struggling dependency in lockstep; if the message itself is bad, it fails forever.
@@ -153,7 +156,7 @@ A queue is for work whose result the caller doesn't need right away. If the user
 |---|---|---|---|
 | Model | Managed queue; messages deleted when processed | Broker with exchanges and routing to queues; messages deleted when acked | Distributed, partitioned, append-only log; messages retained for a period regardless of consumption (5.12) |
 | Ordering | None (standard) or per message group (FIFO) | Per queue, with caveats on redelivery | Per partition |
-| Replay | No | No | Yes: consumers can rewind to any retained offset |
+| Replay | No | Not for classic or quorum queues; yes with RabbitMQ Streams | Yes: consumers can rewind to any retained offset |
 | Throughput | Very high (standard); FIFO limited per group | Tens of thousands of msgs/s per node | Millions of msgs/s per cluster |
 | Routing | Simple; fan-out via SNS | Rich: topic, header, direct and fanout exchanges | By topic and partition key; filtering in consumers |
 | Operations | None (managed) | Run a cluster or use a managed service | Heavier to run; managed options available |
@@ -167,13 +170,13 @@ The design question is usually "design a distributed message queue" (like SQS), 
 
 ### Requirements
 
-- **Functional:** create queues; `send` a message (up to 256 KB); `receive` a batch, which hides the messages for a visibility timeout; `delete` (ack) a message; extend visibility; dead-letter after N receives; optional delay on send.
+- **Functional:** create queues; `send` a message (up to 1 MiB); `receive` a batch, which hides the messages for a visibility timeout; `delete` (ack) a message; extend visibility; dead-letter after N receives; optional delay on send.
 - **Non-functional:** durable once `send` returns (no acknowledged message is lost); at-least-once delivery; highly available; scales to hundreds of thousands of messages per second across many queues; best-effort ordering, with an optional FIFO mode per message group.
 - **Out of scope:** replay of consumed messages (that's a log, 5.12), cross-region replication.
 
 ### Estimation
 
-Say 500,000 messages per second at peak, 2 KB average: 1 GB/s of incoming data, written to three replicas, so 3 GB/s of disk writes across the cluster. With most messages consumed within minutes, the stored backlog is small in normal operation, but plan for a consumer outage: four hours of backlog at peak is 500,000 × 14,400 × 2 KB ≈ 14 TB, times three replicas. Storage capacity for backlog, not steady-state throughput, sets the node count.
+Say 500,000 messages per second at peak, 2 KB average: 1 GB/s of incoming data, written to three replicas, so 3 GB/s of disk writes across the cluster. Each message also changes state twice more (on receive and on delete), so plan for several state writes per message, not one append. With most messages consumed within minutes, the stored backlog is small in normal operation, but plan for a consumer outage: four hours of backlog at peak is 500,000 × 14,400 × 2 KB ≈ 14 TB, times three replicas ≈ 43 TB. At roughly 500 MB/s of sustained writes and about 8 TB of usable disk per node, both the write rate and the outage backlog call for at least 6–8 nodes before headroom; size for whichever is larger.
 
 ### Storage schema
 
@@ -235,7 +238,7 @@ The visibility timeout and receipt handle machinery, which is how the queue give
 
 ## Numbers to Know
 
-- SQS: messages up to 256 KB; retention 1 minute to 14 days (default 4 days); visibility timeout up to 12 hours (default 30 s); long-poll wait up to 20 s.
+- SQS: messages up to 1 MiB (larger payloads go in S3 with a pointer in the message, the claim-check pattern); retention 1 minute to 14 days (default 4 days); visibility timeout up to 12 hours (default 30 s); long-poll wait up to 20 s.
 - SQS FIFO: 300 messages per second per API action without batching, 3,000 with batching, and much higher with high-throughput mode, with order kept per message group.
 - RabbitMQ: tens of thousands of messages per second per node, sub-millisecond to millisecond latency.
 - Kafka: millions of messages per second per cluster (5.12).
@@ -247,6 +250,7 @@ The visibility timeout and receipt handle machinery, which is how the queue give
 - Consumers that aren't idempotent under at-least-once delivery: duplicates are normal (timeouts, crashes, redeliveries, rebalances), so a consumer that charges a card or increments a counter on every delivery will do it twice. Deduplicate by message or business ID in the same transaction as the effect.
 - A poison message blocking the queue with no dead-letter queue: a message that always fails is retried forever, wasting consumers, and in ordered queues it blocks everything behind it. Cap attempts, dead-letter, alert, and redrive after fixing.
 - A queue where the caller needs an answer right away: putting a synchronous question behind a queue adds latency and a polling or reply mechanism for no benefit. Call synchronously; queue the follow-up work.
+- Committing to the database and then publishing as two separate steps, so a crash between them loses the event. Use a transactional outbox or CDC (8.9).
 - Visibility timeouts shorter than processing time, so slow jobs run twice in parallel.
 - Retrying without backoff and jitter, so a struggling dependency gets synchronized waves of retries.
 
@@ -254,11 +258,11 @@ The visibility timeout and receipt handle machinery, which is how the queue give
 
 ## Interview Questions
 
-**Q (High): Can your queue guarantee each message is delivered exactly once?**
+**Q (High): The order service commits each order to Postgres and then publishes "order placed" to the queue. Occasionally the warehouse never ships an order. What's wrong?**
 
-Answer: Not as delivery. If a consumer processes a message and its acknowledgement is lost (crash, timeout, network blip), the queue can't tell whether the work was done, so it must redeliver (a duplicate) or not (a possible loss). What you can guarantee is exactly-once *effect*: at-least-once delivery plus consumers that make repeats harmless, by deduplicating on a message or business ID in the same transaction as the work, or by using naturally idempotent operations. Features labeled exactly-once, like SQS FIFO's deduplication window or Kafka transactions, apply within a specific scope and don't cover external side effects such as payments or emails.
+Answer: It's a dual write: two separate steps with no atomicity between them. If the service crashes, is redeployed or loses its connection to the queue after the commit but before the publish succeeds, the order exists and the event doesn't. Reversing the order is worse, since consumers may act on an order whose transaction then rolls back. Fix: a transactional outbox. Insert the event into an `outbox` table in the same transaction as the order; a relay reads unpublished outbox rows in commit order, publishes them, and marks them sent, retrying until the queue accepts. Alternatively, capture changes from the database's log with CDC (8.9). Both publish at least once, so the warehouse consumer must deduplicate by order ID.
 
-The trap: promising exactly-once delivery. Interviewers expect you to explain why it's impossible end to end and what you do instead.
+The trap: "wrap the publish in a retry loop". Retries cover a failed call, not a process that dies between the commit and the publish.
 
 **Q (High): A consumer adds loyalty points when it receives an "order placed" message. Customers sometimes get double points. Why, and how do you fix it?**
 
@@ -278,6 +282,12 @@ Answer: Not for the authorization itself: the user is waiting to learn whether t
 
 The trap: using a queue where the caller needs an answer right away. Queues are for work the caller doesn't wait on.
 
+**Q (Medium): SQS FIFO queues advertise exactly-once processing. Does that mean a FIFO consumer that charges cards will charge each order exactly once?**
+
+Answer: No. FIFO deduplication drops a second *send* with the same deduplication ID within a 5-minute window, which stops producer retries from enqueueing duplicates. It doesn't control what happens after delivery: if the consumer charges the card and then crashes, or its visibility timeout expires, or its delete call is lost, the message is delivered again and the charge runs again. No queue can tell "processed but not acknowledged" apart from "never processed", so delivery to the consumer is still at least once. Make the effect idempotent: pass the order ID as the payment provider's idempotency key, and record the charge in the same transaction as the dedup record.
+
+The trap: "FIFO gives exactly-once, so the consumer doesn't need to be idempotent". The feature deduplicates enqueues within a window, not side effects.
+
 **Q (Medium): How do visibility timeouts work, and how do you choose one?**
 
 Answer: When a consumer receives a message, the queue hides it from other consumers for the timeout. If the consumer deletes it in time, it's done; if not (the consumer crashed or is too slow), the message becomes visible again and is redelivered. Choose a timeout comfortably above normal processing time, such as the p99 plus a margin, so healthy-but-slow consumers don't have their messages handed to a second consumer mid-work. For jobs of unpredictable length, use a moderate timeout and have the consumer extend it periodically while it works, like a heartbeat. Too long a timeout delays retries after a real crash.
@@ -290,17 +300,17 @@ Answer: Don't retry immediately and indefinitely. Use exponential backoff with j
 
 The trap: retries without backoff and jitter. Every consumer retrying in lockstep turns a recovering dependency's first minute into another overload.
 
-**Q (Medium): How do you keep messages for the same order in sequence while still processing in parallel?**
+**Q (Medium): An account's "deposit" message fails once and is retried a minute later, after the "withdraw" sent behind it has already been processed. The withdrawal was rejected for insufficient funds. How do you prevent this?**
 
-Answer: Order per key, not globally. Use a FIFO queue's message group ID, or a Kafka partition key, set to the order ID: messages for one order go to one group or partition and are processed in sequence, while different orders proceed in parallel across consumers. Two caveats: a failing message blocks its group until it succeeds or is dead-lettered, and retries in unordered queues reorder messages. Where possible, also make consumers tolerant: include a version number and ignore messages older than the state already applied.
+Answer: Two things went wrong: the queue doesn't keep one account's messages in order, and the retry moved a message behind later ones. Keep per-key order: use a FIFO queue with the account ID as the message group ID (or a Kafka partition keyed by account ID), so messages for one account are handed out one at a time and the next isn't delivered until the current one is deleted or dead-lettered; different accounts still proceed in parallel. Retry in place, by letting the visibility timeout expire on the same group, rather than re-sending the message to the back of the queue. Then make the consumer tolerant anyway: carry a per-account sequence number and hold or reject a message whose predecessor hasn't been applied. The cost is that a stuck message stalls its whole group, so the retry limit and DLQ matter even more.
 
-The trap: asking for global ordering. It forces a single consumer for the whole queue, and it's rarely what the business actually needs.
+The trap: "retry by re-enqueueing the failed message", or a separate retry queue for an ordered stream. Both put the message behind ones that depend on it.
 
 **Q (Medium): SQS, RabbitMQ or Kafka for a new system?**
 
 Answer: Depends on the job. SQS for task queues on AWS when you want no operations work and don't need replay or complex routing. RabbitMQ for rich routing (topic and header exchanges), per-message acknowledgements, low latency, priorities, or request/reply patterns. Kafka when messages are events that several independent consumers need, when you want to replay history (rebuild a search index, reprocess after a bug), or at very high throughput; consumers track their own offsets and messages are retained regardless of consumption. Kafka is also the heaviest to operate unless managed.
 
-The trap: picking Kafka for a simple task queue. Kafka's per-partition model makes per-message retries, delays and dead-lettering more work than in a queue designed for tasks.
+The trap: picking Kafka for a simple task queue. Kafka's per-partition model makes per-message retries, delays and dead-lettering more work than in a queue designed for tasks. Share groups (production-ready in Kafka 4.2) add per-record acknowledgement, but delays and dead-letter handling are still more work than in SQS or RabbitMQ.
 
 **Q (Low): The queue's backlog has been growing for six hours. How do you diagnose and fix it?**
 
@@ -319,6 +329,6 @@ The trap: scaling consumers without checking the downstream. If consumers are sl
 
 ## Links
 
-- **Deeper in:** [7.6 Idempotency and delivery guarantees](../phase-07-distributed-systems/06-idempotency-and-delivery-guarantees.md), [8.7 Backpressure and load shedding](../phase-08-apis-and-architecture/07-backpressure-and-load-shedding.md), [8.6 Resilience patterns](../phase-08-apis-and-architecture/06-resilience-patterns.md)
+- **Deeper in:** [7.6 Idempotency and delivery guarantees](../phase-07-distributed-systems/06-idempotency-and-delivery-guarantees.md), [8.7 Backpressure and load shedding](../phase-08-apis-and-architecture/07-backpressure-and-load-shedding.md), [8.6 Resilience patterns](../phase-08-apis-and-architecture/06-resilience-patterns.md), [8.9 Outbox and change data capture](../phase-08-apis-and-architecture/09-outbox-and-cdc.md)
 - **Used in:** [11.6 WhatsApp](../phase-11-design-problems/06-whatsapp.md), [11.8 Web crawler](../phase-11-design-problems/08-web-crawler.md), [11.11 Notification system](../phase-11-design-problems/11-notification-system.md), [11.17 Flash sale](../phase-11-design-problems/17-flash-sale.md), [11.29 LeetCode](../phase-11-design-problems/29-leetcode.md)
 - **Next:** [5.12 Pub-sub and Kafka](12-pub-sub-and-kafka.md)

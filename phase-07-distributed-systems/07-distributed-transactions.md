@@ -74,7 +74,7 @@ sequenceDiagram
   B-->>C: yes
   Note over C: fsync decision: COMMIT
   C--xA: commit (coordinator crashes before sending)
-  Note over A,B: Both voted yes. Neither may commit or abort alone.<br/>Locks held until the coordinator recovers.
+  Note over A,B: Both voted yes. Neither may commit or abort alone. Locks held until the coordinator recovers.
 ```
 
 The key property is the promise in step 2: once a participant votes yes, it has given up the right to decide on its own. It must wait for the coordinator. That's what makes 2PC atomic, and it's also its central weakness.
@@ -90,6 +90,8 @@ Other costs:
 
 **Three-phase commit** adds a phase to avoid blocking when nodes only crash, but it assumes bounded network delays and can produce inconsistent outcomes under a partition, so it isn't used in practice.
 
+2PC is not consensus. It needs a yes from **every** participant, because each holds a different part of the data, while consensus needs only a majority, because every node holds the same log. That's why the two are combined in practice rather than one replacing the other.
+
 **Where 2PC works well:** inside a single distributed database. Spanner, CockroachDB and YugabyteDB use 2PC across their shards, but each participant and the coordinator are themselves replicated by consensus (7.4). A "crashed coordinator" becomes a leader failover within its replica group, which takes seconds, and the decision record survives in the replicated log, so participants are never stuck indefinitely. Kafka's transactions also use a 2PC-style protocol with a replicated transaction coordinator. The engineering team that owns the database owns both sides of the protocol.
 
 ### Sagas
@@ -98,10 +100,10 @@ A **saga** (Garcia-Molina and Salem, 1987) splits the action into a sequence of 
 
 ```mermaid
 flowchart LR
-  T1[1. Create order: PENDING] --> T2[2. Reserve inventory]
-  T2 --> T3[3. Authorize payment]
-  T3 --> T4[4. Confirm order]
-  T4 --> T5[5. Capture payment, schedule shipping]
+  T1[Step 1: create order as PENDING] --> T2[Step 2: reserve inventory]
+  T2 --> T3[Step 3: authorize payment]
+  T3 --> T4[Step 4: confirm order, the pivot]
+  T4 --> T5[Step 5: capture payment, schedule shipping]
   T3 -.->|payment declined| C2[Release inventory]
   C2 -.-> C1[Mark order CANCELLED]
 ```
@@ -127,11 +129,12 @@ Choreography suits short sagas with few participants; orchestration suits anythi
 type Step = {
   name: string;
   run: (ctx: OrderCtx) => Promise<void>;         // idempotent: keyed by orderId + step name
-  compensate?: (ctx: OrderCtx) => Promise<void>; // idempotent, and must eventually succeed
+  compensate?: (ctx: OrderCtx) => Promise<void>; // idempotent, a no-op if the step never took effect, must eventually succeed
 };
 
-const PIVOT = 2; // index of confirmOrder: after it succeeds, the saga only moves forward
+const PIVOT = 3; // index of confirmOrder: after it succeeds, the saga only moves forward
 const placeOrder: Step[] = [
+  { name: "createOrder", run: (c) => orders.createPending(c.orderId, c.items), compensate: (c) => orders.markCancelled(c.orderId) },
   { name: "reserveInventory", run: (c) => inventory.reserve(c.orderId, c.items), compensate: (c) => inventory.release(c.orderId) },
   { name: "authorizePayment", run: (c) => payments.authorize(c.orderId, c.total), compensate: (c) => payments.voidAuth(c.orderId) },
   { name: "confirmOrder", run: (c) => orders.markConfirmed(c.orderId) },
@@ -151,9 +154,11 @@ async function runSaga(sagaId: string, steps: Step[], ctx: OrderCtx) {
         return;
       }
       await sagaStore.markCompensating(sagaId);
-      for (let j = i - 1; j >= 0; j--) {
+      // Start at the failed step itself: a timeout is an unknown outcome, so it may have taken effect.
+      for (let j = i; j >= 0; j--) {
+        const undo = steps[j].compensate;
         // Compensations are retried with backoff until they succeed; after N attempts, page someone.
-        await retryUntilSuccess(() => steps[j].compensate!(ctx), { alertAfter: 10 });
+        if (undo) await retryUntilSuccess(() => undo(ctx), { alertAfter: 10 });
       }
       await sagaStore.markFailed(sagaId);
       return;

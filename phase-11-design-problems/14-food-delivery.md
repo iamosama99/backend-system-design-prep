@@ -59,7 +59,7 @@ Attempt this in 45 minutes before reading on: design a food delivery platform li
 
 **Browsing.** 50M daily users × about 20 menu and listing views ≈ 1 billion reads a day ≈ 12,000/s on average and 60,000/s at peak, against menus that change a few times a day. A caching problem (5.10).
 
-**Tracking reads.** At peak, about 1 million orders are in progress (600/s × about 30 minutes ≈ 1M), each with a customer watching it. Pushing courier updates every 5 seconds to each is about 200,000 messages per second over persistent connections. Polling the database for each would be about the same number of database queries per second, for data that isn't in the database at all.
+**Tracking reads.** At peak, about 1 million orders are in progress (600/s × about 30 minutes ≈ 1M). That's an upper bound for live tracking: only orders with an assigned courier have a position to show, and not every customer keeps the app open. If all of them did, pushing courier updates every 5 seconds would be about 200,000 messages per second over persistent connections. Polling the database for each would be about the same number of database queries per second, for data that isn't in the database at all.
 
 **Storage.** Orders and events: 10M × about 10 KB (items, state history, events) ≈ 100 GB/day. Menus: 1M restaurants × about 50 KB ≈ 50 GB. Small; correctness and latency matter more than volume.
 
@@ -75,7 +75,7 @@ Attempt this in 45 minutes before reading on: design a food delivery platform li
 | `items` | snapshot of item IDs, names, options and prices **at order time** |
 | `subtotal`, `fees`, `tip`, `total`, `currency` | |
 | `delivery_address`, `dropoff_location` | |
-| `state` | overall: `placed`, `confirmed`, `in_delivery`, `delivered`, `cancelled`, `failed` |
+| `state` | overall: `payment_pending`, `placed`, `awaiting_customer`, `confirmed`, `in_delivery`, `delivered`, `cancelled`, `failed` |
 | `restaurant_status` | `sent`, `accepted`, `rejected`, `preparing`, `ready`, `timed_out` |
 | `delivery_status` | `unassigned`, `assigned`, `at_restaurant`, `picked_up`, `at_dropoff`, `delivered`, `failed` |
 | `estimated_ready_at`, `estimated_delivery_at` | |
@@ -191,7 +191,13 @@ The order has an overall state and two parallel tracks that progress independent
 
 ```mermaid
 stateDiagram-v2
-  [*] --> placed
+  [*] --> placed: authorized at checkout
+  [*] --> payment_pending: authorization timed out
+  payment_pending --> placed: authorized
+  payment_pending --> cancelled: declined
+  placed --> awaiting_customer: an item is unavailable
+  awaiting_customer --> placed: customer removes or substitutes
+  awaiting_customer --> cancelled: customer cancels
   placed --> confirmed: restaurant accepts
   placed --> cancelled: restaurant rejects / times out / customer cancels
   confirmed --> in_delivery: courier picks up
@@ -236,25 +242,40 @@ The authorize-then-capture pattern is the payment version of try-confirm-cancel:
 export async function orderSaga(ctx: Workflow, orderId: string): Promise<void> {
   const order = await ctx.activity(orders.get, orderId);
 
-  // Step 3: restaurant acceptance, with a deadline.
+  // Step 2 normally finished inside the request; if authorization timed out there, finish it first.
+  if (order.state === "payment_pending") {
+    const auth = await ctx.waitForSignal(["payment.authorized", "payment.declined"], { timeout: "2m" });
+    if (auth.kind !== "payment.authorized") return cancelOrder(ctx, orderId, "payment_not_authorized");
+  }
+
+  // Step 3: restaurant acceptance, with a deadline. A customer cancel is also a possible answer.
   await ctx.activity(restaurants.sendOrder, orderId);
-  const answer = await ctx.waitForSignal(["restaurant.accepted", "restaurant.rejected"], { timeout: "5m" });
+  const answer = await ctx.waitForSignal(
+    ["restaurant.accepted", "restaurant.rejected", "customer.cancelled"], { timeout: "5m" });
   if (answer.kind !== "restaurant.accepted") {
     return cancelOrder(ctx, orderId, answer.kind === "timeout" ? "restaurant_timeout" : answer.reason);
   }
   await ctx.activity(orders.transition, orderId, { restaurant: ["sent", "accepted"], readyAt: answer.readyAt });
 
-  // Step 4: dispatch so the courier arrives about when the food is ready.
+  // Step 4: dispatch so the courier arrives about when the food is ready, or at once if it's ready early.
   const dispatchAt = answer.readyAt - estimateCourierLeadTime(order);
-  await ctx.sleepUntil(Math.max(ctx.now(), dispatchAt));
-  const assigned = await assignWithEscalation(ctx, orderId);      // decline -> next courier -> higher pay -> ops
-  if (!assigned) return cancelAfterPrep(ctx, orderId);             // restaurant still paid for the food
+  await ctx.waitForSignal(["restaurant.ready"], { until: dispatchAt });   // wakes on the signal or at dispatchAt
 
-  // Step 5: capture when the food is picked up (or on delivery, by policy).
-  await ctx.waitForSignal(["delivery.picked_up"], { timeout: "90m" });
+  for (;;) {                                                           // re-dispatch if a courier drops the order
+    const assigned = await assignWithEscalation(ctx, orderId);        // decline -> next courier -> higher pay -> ops
+    if (!assigned) return cancelAfterPrep(ctx, orderId);               // full refund; restaurant still paid
+    const ev = await ctx.waitForSignal(["delivery.picked_up", "delivery.dropped"], { timeout: "60m" });
+    if (ev.kind === "delivery.picked_up") break;
+    if (ev.kind === "timeout") return escalateToSupport(ctx, orderId, "no_pickup"); // never capture without pickup
+    // delivery.dropped: the delivery track is back to unassigned; loop and dispatch again with priority
+  }
+
+  // Step 5: capture only after pickup, with its own idempotency key.
   await ctx.activity(payments.capture, order.paymentId, { idempotencyKey: `cap:${orderId}` });
 
+  // Step 6: payouts once the outcome is known.
   const done = await ctx.waitForSignal(["delivery.delivered", "delivery.failed"], { timeout: "3h" });
+  if (done.kind === "timeout") return escalateToSupport(ctx, orderId, "delivery_unconfirmed");
   await ctx.activity(payouts.record, orderId, done.kind);           // restaurant + courier owed
 }
 
@@ -264,6 +285,8 @@ async function cancelOrder(ctx: Workflow, orderId: string, reason: string) {
   await ctx.activity(notify.customer, orderId, "cancelled", reason);
 }
 ```
+
+Every wait checks *which* signal arrived, including `timeout`: money moves only on the event that justifies it, so a pickup that never happens never leads to a capture. A customer cancellation can arrive during any wait, not just the first; a real workflow registers it as a signal handler that applies the current stage's cancellation rules (shown only at the restaurant wait above, to keep the code short).
 
 Every activity is **idempotent** (keyed by the order ID and step), because the workflow engine retries activities that time out (7.6). Compensations are idempotent too: voiding an already-voided authorization is a no-op.
 
@@ -315,7 +338,7 @@ For tracking, the location service publishes each update from a courier on an ac
 
 When the customer's app reconnects (switching networks, coming back from background), it fetches the order's current state and latest courier position, then resubscribes (10.6).
 
-### Menus, prices and caching
+### Menus, prices and caching (if asked)
 
 Menus are read tens of thousands of times a second and change a few times a day. Cache them by restaurant with a **version** (5.10). When a restaurant edits the menu, a new version is written and the cache entry replaced. The customer's cart remembers the menu version it was built from. At checkout, the order service re-prices the cart against the current version; if anything changed (a price, an item now unavailable), it returns 409 and the app shows the change. The order stores a **snapshot** of item names and prices, so later menu edits never change what a past order cost.
 
@@ -367,6 +390,7 @@ Item availability changes more often (sold out at 8 p.m.), so it's kept separate
 - **Dispatching couriers at order time,** so they wait at the restaurant.
 - **Re-reading current menu prices for a past order** instead of storing a snapshot.
 - **Non-idempotent saga steps,** so a retried capture charges twice.
+- **Ignoring a wait's outcome,** so a timeout or cancellation still flows into the capture step.
 
 ## Interview Questions
 
@@ -374,13 +398,13 @@ Item availability changes more often (sold out at 8 p.m.), so it's kept separate
 
 Answer: Because the chain includes a human: restaurant acceptance takes minutes, so the request can't wait for it. A chain of five services also multiplies their unavailability, makes the request as slow as the slowest, and leaves partial states (card charged, restaurant notified, no courier) to undo from inside a request that might time out, while retries could create duplicates. Instead, the request validates the cart, creates the order and authorizes payment with idempotency keys, then returns. An orchestrator runs the rest as a saga driven by events and timers, and the customer gets status updates by push.
 
-The trap: One synchronous chain across every service to place an order.
+The trap: "The order service calls payment, then the restaurant, then dispatch, and returns when all succeed": one synchronous chain across every service, waiting minutes on a human inside an HTTP request.
 
 **Q (High): The restaurant rejects the order, or doesn't respond. What happens?**
 
 Answer: The orchestrator is waiting for acceptance with a deadline. On rejection, it cancels the order (a conditional transition), voids the payment authorization, and notifies the customer with the reason and alternatives. If only one item is unavailable, it asks the customer to remove or substitute it instead of cancelling everything. On no response, the restaurant service retries the tablet and falls back to an automated phone call; at the deadline, the order times out with the same void and cancel. Restaurants that keep timing out are paused automatically. A late acceptance after the timeout is rejected by the conditional update.
 
-The trap: No path for a restaurant that declines or goes silent, leaving orders stuck in "waiting" with the customer's money held.
+The trap: "The restaurant accepts, then we dispatch": no path for a restaurant that declines or goes silent, leaving orders stuck in "waiting" with the customer's money held.
 
 **Q (High): The first courier declines. Then the next three do too. Then what?**
 
@@ -392,7 +416,7 @@ The trap: Assuming the first courier always accepts, with no retry, escalation o
 
 Answer: Couriers send positions every 5 seconds to an in-memory location service, not the database. For couriers on an active delivery, each update is published to a channel for the order; the customer's gateway subscribes to it and pushes updates over SSE, along with status changes from the order's event stream and refreshed ETAs. On reconnect, the app fetches the current state and resubscribes. The positions never touch a disk on the way to the customer.
 
-The trap: Polling courier locations from the database every few seconds for every active order.
+The trap: "The courier app writes its position to the orders table, and the customer app polls `GET /orders/{id}`": polling courier locations from the database for a million active orders.
 
 **Q (High): Draw the order's state machine.**
 

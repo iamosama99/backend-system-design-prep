@@ -71,9 +71,9 @@ Attempt this in 45 minutes before reading on: design the core of Twitter. Users 
 | Tweet row (text, IDs, metadata, indexes) | ≈1 KB | 500 GB | ≈180 TB |
 | Media | separate, in a blob store behind a CDN | tens of TB | petabytes |
 | Follow graph | ≈ 250M active × 400 edges × 2 directions × 16 bytes | – | ≈3 TB |
-| Home timeline cache | 250M users × 800 entries × ≈24 bytes | – | ≈5 TB RAM, ≈15 TB with 3 replicas |
+| Home timeline cache | 250M users × 800 entries × ≈100 bytes in a Redis sorted set | – | ≈20 TB RAM, ≈60 TB with 3 replicas |
 
-The timeline cache is the expensive part, and it's why timelines are capped at a few hundred entries, store only IDs, and exist only for active users.
+The timeline cache is the expensive part. Each entry's payload is only about 24 bytes (tweet ID, author ID, flags), but a Redis sorted set with more than a hundred or so members switches from its compact encoding to a skiplist plus a hash table, which costs roughly 80–100 bytes per entry. Counting only the payload would understate memory by about four times. This is why timelines are capped at a few hundred entries, store only IDs and exist only for active users. It's also why a large deployment may store them as compactly encoded capped lists, or in a purpose-built store, to get back toward the payload size.
 
 **Bandwidth.** 100,000 loads/s × 20 tweets × ≈1 KB of JSON ≈ 2 GB/s of API responses at peak, before media. Media dominates bandwidth by far and is served from a CDN.
 
@@ -311,6 +311,7 @@ export async function onTweetCreated(ev: TweetCreated): Promise<void> {
     const pipe = redis.pipeline();
     for (const followerId of active) {
       // Only extend timelines that exist; a missing one is rebuilt on the user's next visit.
+      // Score = the tweet's millisecond timestamp: a Redis score is a double and can't hold a 64-bit ID exactly.
       pipe.zaddIfKeyExists(`tl:${followerId}`, Number(ev.tweetId >> 22n), entry);
       pipe.zremrangebyrank(`tl:${followerId}`, 0, -(TIMELINE_CAP + 1));
     }
@@ -324,14 +325,20 @@ Details that matter:
 - **Fan-out is asynchronous and idempotent.** The author's request returns as soon as the tweet is stored. Workers can crash and retry a page, and a sorted-set add of the same entry is a no-op, so Kafka's at-least-once delivery doesn't create duplicates (7.6).
 - **Separate queues by fan-out size.** Partition fan-out work so a 400,000-follower account's job doesn't sit in front of a thousand 50-follower jobs. Large jobs are split into many page-sized tasks processed in parallel.
 - **Skip inactive followers.** A large share of accounts haven't logged in for a month. Fanning out only to timelines that already exist in Redis (or to users active recently) can cut fan-out work and memory by half or more. Returning users get their timeline rebuilt.
-- **Store IDs, not tweets.** Entries are about 24 bytes; content is hydrated from the tweet cache, so edits, deletions and count changes need no fan-out.
+- **The author's own timeline is a target too.** The fan-out writes the entry to the author's home timeline as well, and the client shows the new tweet locally straight away, so the author never sees their tweet missing (read-your-writes for the author).
+- **Store IDs, not tweets.** Entries carry about 24 bytes of payload; content is hydrated from the tweet cache, so edits, deletions and count changes need no fan-out.
 
 The read path:
 
 ```typescript
 export async function homeTimeline(userId: bigint, limit = 20, maxId?: bigint): Promise<Page> {
-  let pushed = await redis.zrevrangeByScore(`tl:${userId}`, maxId ?? "+inf", limit * 2);
-  if (pushed === null) pushed = await rebuildTimeline(userId); // cold or evicted
+  // Scores are millisecond timestamps (tweetId >> 22), so the cursor must be converted the same way.
+  // The score bound is inclusive: tweets from the same millisecond as maxId come back, and the exact
+  // ID filter drops the ones already shown, so pages never repeat or skip.
+  const maxScore = maxId === undefined ? "+inf" : Number(maxId >> 22n);
+  let pushed = await redis.zrevrangeByScore(`tl:${userId}`, maxScore, limit * 2);
+  if (pushed === null) pushed = await rebuildTimeline(userId); // key missing: cold or evicted
+  pushed = pushed.filter((e) => maxId === undefined || e.tweetId < maxId);
 
   const celebs = await socialGraph.celebritiesFollowedBy(userId); // cached, usually < 50
   const celebTweets = (await Promise.all(
@@ -441,19 +448,19 @@ The key availability property is that **the read path depends only on caches and
 
 Answer: The tweet service assigns a Snowflake ID, writes the tweet and the author's user-timeline entry, publishes an event through an outbox to Kafka and returns. If the author is below the celebrity threshold, fan-out workers page through their followers, skip inactive ones, and push a small entry (tweet ID, author ID) into each follower's capped sorted set in Redis with pipelined, idempotent writes. If the author is a celebrity, there's no fan-out: when I load my timeline, the timeline service reads my precomputed list, fetches recent tweets from the few celebrities I follow from a hot cache, merges by ID and hydrates the page.
 
-The trap: Fan-out on write for every account, including ones with tens of millions of followers.
+The trap: "On every tweet, workers push it into all followers' timelines." That works until a 100-million-follower account tweets and its fan-out backs up the queue for everyone.
 
 **Q (High): How would you shard the tweets table?**
 
 Answer: By a hash of tweet ID, which spreads writes and the bulk of the data evenly and makes hydration a multi-get by ID. "A user's tweets" is served by a separate index sharded by author ID that stores only tweet IDs, so it's one partition read. Sharding tweets by author ID puts a celebrity's tweets, and the burst of reads when they tweet, on one shard, and makes shard sizes uneven. Sharding by time sends every new write to the same shard. Read-hot tweets are handled above the store with replicated cache keys and in-process caches, and write-hot counters with sharded counters.
 
-The trap: Sharding by user ID because it makes the profile page a single-shard query, without discussing the celebrity hot shard.
+The trap: "Shard by user ID so a profile is one shard." That puts a celebrity's tweets, and the flood of reads when they post, on one hot shard.
 
 **Q (High): Why precompute timelines at all? Why not query when the user opens the app?**
 
 Answer: Because the query is expensive and repeated. With tweets sharded, a timeline query is a lookup per followee across many shards, hundreds for an average user and thousands for heavy ones, plus a merge, at 100,000 loads a second at peak. The result is unique per user and changes whenever anyone they follow tweets, so caching it gets a poor hit rate. Precomputing pays the cost once per tweet, asynchronously, and makes each read one Redis lookup plus a cached hydration. Pull is still used where it's cheap: celebrity tweets and rebuilding timelines for returning users.
 
-The trap: Building each timeline from scratch on every request and hoping a cache in front of it will make it cheap.
+The trap: "Query the followees' tweets on each load and put a cache in front." Each timeline is unique and changes constantly, so the cache misses, and every load pays hundreds of cross-shard lookups.
 
 **Q (High): Why Snowflake IDs rather than auto-increment or UUIDs?**
 

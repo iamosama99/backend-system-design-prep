@@ -4,8 +4,7 @@
 
 | | |
 |---|---|
-| What it does | Caps how many requests a client (user, API key, IP, tenant) can make in a period, rejecting or delaying the rest |
-| Where | At the edge or API gateway for per-client limits; inside services to protect specific resources |
+| What it does | Caps how many requests a client (user, API key, IP, tenant) can make in a period, rejecting or delaying the rest; enforced at the edge or API gateway, and inside services for specific resources |
 | Algorithms | Token bucket (default: allows bursts up to a cap), leaky bucket (smooth output), fixed window, sliding window log, sliding window counter |
 | Shared state | Counters in Redis, updated atomically with a script or atomic commands |
 | Response | `429 Too Many Requests` with `Retry-After` and remaining-quota headers |
@@ -64,7 +63,7 @@ Real systems combine several: per-IP at the edge, per-key at the gateway, per-ac
 
 **Token bucket.** Each client has a bucket holding up to `capacity` tokens, refilled at `rate` tokens per second. Each request takes one token (or more for costly requests); if the bucket is empty, the request is rejected. It allows bursts up to the bucket size while enforcing the average rate. Only two numbers are stored per client: tokens remaining and the last refill time. This is the most common choice (used by AWS API Gateway and Stripe, among others).
 
-**Leaky bucket.** Requests enter a fixed-size queue that drains at a constant rate; if the queue is full, new requests are dropped. Output is perfectly smooth, which suits protecting a downstream that can't handle bursts (a legacy system, a strict third-party rate). The cost is added latency while requests wait in the queue. As a pure limiter (no queue), it's equivalent to a token bucket with no burst.
+**Leaky bucket.** Requests enter a fixed-size queue that drains at a constant rate; if the queue is full, new requests are dropped. Output is perfectly smooth, which suits protecting a downstream that can't handle bursts (a legacy system, a strict third-party rate). The cost is added latency while requests wait in the queue. Used as a meter instead of a queue (each request "pours" into a bucket that drains at the rate, and is rejected if it would overflow), it makes the same decisions as a token bucket whose capacity equals the leaky bucket's size; the difference is only whether excess requests wait or are rejected.
 
 **Fixed window counter.** Count requests per client in fixed windows (`12:00:00–12:00:59`); reject once the count exceeds the limit; reset when the window changes. Very cheap: one counter with an expiry. Its flaw: a client can send the full limit at the end of one window and again at the start of the next. With a limit of 100 per minute, 100 requests at 12:00:59 and 100 at 12:01:00 means 200 requests in two seconds, double the intended rate.
 
@@ -100,7 +99,7 @@ With many gateway instances, counters must be shared, usually in Redis. The naiv
 
 Fixes, from simplest:
 
-- **Atomic increment:** for a fixed window, `INCR key` returns the new count atomically; set the expiry when the count is 1 (`INCR` then `EXPIRE`, ideally in a `MULTI` block or script, so a crash can't leave a counter without an expiry). Compare the returned value with the limit.
+- **Atomic increment:** for a fixed window, `INCR key` returns the new count atomically; compare it with the limit. The key also needs an expiry, set only once per window. A `MULTI` block can't do "expire only if the count is 1", because commands inside it can't see each other's results. Instead, send `INCR` and `EXPIRE key 60 NX` together in a `MULTI` (the `NX` option, Redis 7+, sets the expiry only if there isn't one), or do both in a Lua script, so a crash between them can't leave a counter that never expires.
 - **A Lua script:** Redis runs a script atomically, so read-check-update logic for a token bucket or sliding window runs without interleaving.
 
 ```typescript
@@ -109,14 +108,18 @@ const TOKEN_BUCKET = `
 local key = KEYS[1]
 local capacity = tonumber(ARGV[1])
 local refill_per_ms = tonumber(ARGV[2])
-local now = tonumber(ARGV[3])
-local cost = tonumber(ARGV[4])
+local cost = tonumber(ARGV[3])
+
+-- Redis's own clock, so every gateway instance sees the same time
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 
 local state = redis.call('HMGET', key, 'tokens', 'ts')
 local tokens = tonumber(state[1]) or capacity
 local ts = tonumber(state[2]) or now
+now = math.max(now, ts) -- never move the refill clock backwards
 
-tokens = math.min(capacity, tokens + math.max(0, now - ts) * refill_per_ms)
+tokens = math.min(capacity, tokens + (now - ts) * refill_per_ms)
 local allowed = tokens >= cost
 if allowed then tokens = tokens - cost end
 
@@ -128,20 +131,20 @@ return { allowed and 1 or 0, math.floor(tokens) }
 async function allow(clientId: string, capacity: number, perSecond: number, cost = 1) {
   const [allowed, remaining] = (await redis.eval(TOKEN_BUCKET, {
     keys: [`rl:${clientId}`],
-    arguments: [String(capacity), String(perSecond / 1000), String(Date.now()), String(cost)],
+    arguments: [String(capacity), String(perSecond / 1000), String(cost)],
   })) as [number, number];
   return { allowed: allowed === 1, remaining };
 }
 ```
 
-Using the gateway's clock (`Date.now()`) means clock skew between gateway instances slightly affects refill; passing Redis's own time (`TIME` inside the script) avoids that. In a Redis Cluster, all keys a script touches must be in the same hash slot, which is natural here since each client has one key.
+The script reads the time with `TIME` on the Redis node rather than taking it from the caller: with each gateway passing its own clock, skew between instances would make refill run fast or slow, and a gateway whose clock lags could move the stored timestamp backwards so the same interval is credited twice. Redis 7 replicates a script's effects rather than re-running it, so calling `TIME` inside a script is safe. In a Redis Cluster, all keys a script touches must be in the same hash slot, which is natural here since each client has one key.
 
 ### Responding to limited requests
 
 Reject with **`429 Too Many Requests`**, and tell the client what to do:
 
 - `Retry-After: 30` (seconds until it's worth retrying).
-- Quota headers on every response, so clients can pace themselves: `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (from the IETF draft; many APIs use `X-RateLimit-*` variants).
+- Quota headers on every response, so clients can pace themselves. Many APIs send `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; the IETF draft being standardized replaces them with two structured fields, `RateLimit-Policy` (the quota) and `RateLimit` (what's left and when it resets).
 - A body explaining which limit was hit.
 
 Use `503 Service Unavailable` with `Retry-After` for load shedding (8.7), when the server is overloaded rather than the client over its quota. Alternatives to outright rejection: delaying requests (leaky bucket), degrading the response (cached or reduced results), or, for abuse, silently dropping or challenging (CAPTCHA).
@@ -198,7 +201,7 @@ graph LR
 
 ### API design
 
-Internal: `allow(clientId, ruleId, cost) → { allowed, remaining, resetAt }`. External: response headers `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, and `429` with `Retry-After` when limited. Admin: `PUT /rules/{id}` to change limits.
+Internal: `allow(clientId, ruleId, cost) → { allowed, remaining, resetAt }`. External: quota headers (`RateLimit-Policy` and `RateLimit`, or the older `X-RateLimit-*` trio), and `429` with `Retry-After` when limited. Admin: `PUT /rules/{id}` to change limits.
 
 ### Detailed design
 
@@ -244,7 +247,7 @@ The atomic check-and-update in the shared store, and the explicit fail-open/fail
 
 **Q (High): Design a rate limiter for a public API handling 1 million requests per second across many gateway instances.**
 
-Answer: Put the limiter in the API gateway as a filter. Identify the client by API key (or user), match rules from a locally cached config (per plan, per endpoint), and check a token bucket per client and rule stored in a sharded Redis cluster, using an atomic Lua script so concurrent checks can't both pass. Return 429 with `Retry-After` and `RateLimit-*` headers when limited. At 1 million checks per second, use 10–20 Redis primaries with replicas, and reduce load from the heaviest clients by reserving batches of tokens locally. Short Redis timeouts and a circuit breaker; general limits fail open with local per-instance fallbacks, sensitive ones fail closed. Across regions, per-region shares of each limit.
+Answer: Put the limiter in the API gateway as a filter. Identify the client by API key (or user), match rules from a locally cached config (per plan, per endpoint), and check a token bucket per client and rule stored in a sharded Redis cluster, using an atomic Lua script so concurrent checks can't both pass. Return 429 with `Retry-After` and quota headers when limited. At 1 million checks per second, use 10–20 Redis primaries with replicas, and reduce load from the heaviest clients by reserving batches of tokens locally. Short Redis timeouts and a circuit breaker; general limits fail open with local per-instance fallbacks, sensitive ones fail closed. Across regions, per-region shares of each limit.
 
 The trap: no plan for when the limiter's store is down. The interviewer will ask, and "it won't go down" isn't an answer.
 
@@ -268,7 +271,7 @@ The trap: having no plan for when the limiter's store is down, which in practice
 
 **Q (Medium): Token bucket or leaky bucket?**
 
-Answer: Token bucket when you want to allow short bursts while enforcing an average: a client can save up to `capacity` tokens and spend them at once, then is held to the refill rate. That fits interactive APIs, where users naturally make bursts of requests. Leaky bucket when the downstream must receive a smooth, constant rate, such as a legacy system or a partner API with a strict per-second limit: requests are queued and released at a fixed rate, at the cost of added latency and a queue that can fill. As a pure limiter without a queue, a leaky bucket is a token bucket with a capacity of one.
+Answer: Token bucket when you want to allow short bursts while enforcing an average: a client can save up to `capacity` tokens and spend them at once, then is held to the refill rate. That fits interactive APIs, where users naturally make bursts of requests. Leaky bucket when the downstream must receive a smooth, constant rate, such as a legacy system or a partner API with a strict per-second limit: requests are queued and released at a fixed rate, at the cost of added latency and a queue that can fill. Used as a meter without a queue, a leaky bucket makes the same accept-or-reject decisions as a token bucket of the same size.
 
 The trap: choosing a leaky bucket for user-facing traffic, which delays requests that would have been fine, and fills its queue during spikes.
 
@@ -286,15 +289,15 @@ The trap: a single global counter store, which adds a 50–150 ms cross-region r
 
 **Q (Medium): What should a client see when it's rate-limited?**
 
-Answer: A `429 Too Many Requests` response with a `Retry-After` header saying when to try again, and on every response, quota headers (`RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`) so well-behaved clients can slow down before hitting the limit. The body should say which limit was hit (per minute, per day, which endpoint). Clients should retry with backoff and jitter after the indicated time. Use 503 for server overload rather than a client exceeding its quota, so clients can tell "you're sending too much" from "we're struggling".
+Answer: A `429 Too Many Requests` response with a `Retry-After` header saying when to try again, and on every response, quota headers (`RateLimit-Policy` and `RateLimit`, or the common `X-RateLimit-Limit`, `-Remaining` and `-Reset`) so well-behaved clients can slow down before hitting the limit. The body should say which limit was hit (per minute, per day, which endpoint). Clients should retry with backoff and jitter after the indicated time. Use 503 for server overload rather than a client exceeding its quota, so clients can tell "you're sending too much" from "we're struggling".
 
 The trap: returning a 429 without `Retry-After`. Clients then retry immediately in a tight loop, which increases the load the limiter is trying to reduce.
 
-**Q (Low): How do you rate-limit an LLM API where requests vary hugely in cost?**
+**Q (Low): One API key sends 50,000 requests per second, and the Redis shard holding its bucket is at 100% CPU while the others are idle. What do you do?**
 
-Answer: Limit on cost, not request count. Use a token bucket whose tokens represent the expensive resource, such as LLM tokens processed or compute seconds: a request reserves its estimated cost up front (prompt tokens plus the maximum output tokens), is rejected if the bucket can't cover it, and refunds the difference once the actual cost is known. Keep a separate limit on concurrent requests, since long generations hold resources for their whole duration, and a requests-per-minute limit as a guard against floods of tiny calls. 5.20 covers this.
+Answer: It's a hot key: every check for that client runs the script on the one shard that owns its key, and resharding or adding nodes doesn't split a single key. Take most of the checks off Redis. Each gateway instance keeps a local token bucket for the hot client and reserves tokens from the shared bucket in batches (say 100 at a time with one script call), serving requests locally until its batch runs out; Redis calls for that client drop by about 100x. The cost is accuracy: tokens reserved by an instance that then sees little traffic are briefly unavailable to others, so keep batches small relative to the limit and let reservations expire. Detect hot clients automatically from call rates, so only they pay that cost.
 
-The trap: limiting by request count alone when one request can cost 1,000 times another. A client within its request limit can still use most of the capacity.
+The trap: "add read replicas" or "give it its own Redis cluster". Every check is a write, so replicas don't help, and one key still lives on one node.
 
 ## Self-Assessment
 

@@ -33,7 +33,7 @@ Different formats trade human-readability and tooling simplicity against size an
 | Typical use | Public REST APIs, config, logs | Internal RPC (gRPC), high-throughput services | Data pipelines, Kafka messages, Hadoop/data lake storage |
 | Tooling | Universal, no codegen needed | Strong codegen (typed client/server stubs) | Schema registry-centric, strong in streaming/batch pipelines |
 
-Protobuf and Avro both need a schema to make sense of the binary bytes — Protobuf typically bakes field numbers into the message so a `.proto` file is needed at decode time; Avro often embeds or references the writer's schema so a reader can reconcile it with its own.
+Protobuf and Avro both need a schema to make sense of the binary bytes, but in different ways. Protobuf tags each value with its field number and a wire type (varint, fixed-width, or length-delimited), so a reader can at least skip fields it doesn't know. Avro writes no tags at all, just the values in schema order, so the bytes can only be decoded with the exact schema they were written with (the *writer's schema*); that is why Avro files embed the schema and Kafka messages carry a schema ID.
 
 ### Field numbers and defaults (Protobuf)
 
@@ -47,12 +47,24 @@ message User {
 }
 ```
 
-The wire format encodes `1`, `2`, `3` plus the value — not the strings "id", "name", "email" — which is most of where the size savings come from. Fields have defaults (zero, empty string) rather than requiring every field to be present, which is what makes forward/backward compatibility tractable: an old reader that doesn't know about field 4 simply skips it; a new reader reading an old message that's missing field 4 gets its default value.
+The wire format encodes `1`, `2`, `3` plus the value — not the strings "id", "name", "email" — which is most of where the size savings come from. Fields have defaults (zero, empty string) rather than requiring every field to be present, which is what makes forward/backward compatibility tractable: an old reader that doesn't know about field 4 simply skips it (and keeps it as an unknown field); a new reader reading an old message that's missing field 4 gets its default value.
+
+Two consequences catch people out. First, in proto3 a plain field that is unset reads exactly like one set to its zero value: a `balance` of 0 and a missing `balance` look the same. When the difference matters, mark the field `optional` (or use a wrapper type) so the reader can ask whether it was set. Second, renaming a field is safe in the binary format, which never sends names, but breaks anything that uses Protobuf's JSON form, where the name is the key.
 
 ### Backward and forward compatibility
 
-- **Backward compatible** change: new code can still read data written by old code. Adding a new optional field is backward compatible — new code just sees the default if an old message doesn't have it.
-- **Forward compatible** change: old code can still read data written by new code. Adding a new field is also forward compatible in Protobuf/Avro, because unrecognized fields are simply skipped by the old reader.
+- **Backward compatible** change: new code can still read data written by old code. Adding a new optional field is backward compatible — new code just sees the default if an old message doesn't have it (in Avro, only if the schema declares that default).
+- **Forward compatible** change: old code can still read data written by new code. Adding a new field is also forward compatible: an old Protobuf reader skips the unknown field number, and an old Avro reader ignores a field its own schema doesn't have.
+
+### Avro: writer's schema vs reader's schema
+
+Avro decodes with two schemas: the writer's schema (what the bytes were written with, looked up by ID) and the reader's schema (what this consumer's code expects). It matches fields by name and resolves the differences:
+
+- A field in the writer's schema but not the reader's is skipped.
+- A field in the reader's schema but not the writer's takes the reader's **default**. If there is no default, decoding fails.
+- Renaming a field needs an alias in the reader's schema, or it counts as one field removed and another added.
+
+So in Avro, defaults decide compatibility: adding a field is backward compatible only if it has a default, and removing a field is forward compatible only if the removed field had one. A schema registry checks exactly these rules when a new version is registered.
 
 Both directions matter during a rolling deploy: for a window, old and new code run side by side, both producing and consuming messages.
 
@@ -72,7 +84,11 @@ In streaming systems (Kafka with Avro, commonly), a **schema registry** stores e
 
 ### Versioning events on a queue
 
-For event-driven systems, the same compatibility rules apply to events on a queue (5.11) or topic (5.12): a consumer deployed before a producer's schema change must not break. The safe pattern is additive change plus a registry or contract test that rejects breaking schema changes before they ship.
+For event-driven systems, the same compatibility rules apply to events on a queue (5.11) or topic (5.12), with one extra twist: old events stay on the topic for as long as retention lasts, so even fully upgraded consumers may read old versions when they replay. The options, from cheapest:
+
+- **Additive change** (new field with a default), checked by the registry. Registries offer modes that fix the deploy order: *backward* (new consumers can read old events, so upgrade consumers first), *forward* (old consumers can read new events, so upgrade producers first), and *full* (both). The *transitive* variants check against every earlier version, not just the last one, which matters when consumers replay old events.
+- **A version field in the event envelope**, so consumers can branch on it, or convert old events to the current shape as they read them (upcasting).
+- **A new topic for a breaking change**: the producer publishes to both the old and the new topic during the migration, consumers move over one by one, and the old topic is retired once nothing reads it.
 
 **Check yourself:** Why does Protobuf encode field numbers instead of field names on the wire, and what compatibility property does that enable?
 
@@ -82,11 +98,11 @@ JSON costs bandwidth and parsing CPU at scale but needs zero shared tooling and 
 
 ## Numbers to Know
 
-No fixed figures — the relevant comparison is relative: Protobuf messages are commonly several times smaller than the equivalent JSON, and encode/decode is correspondingly faster, which matters at high request volumes but is often not worth the complexity below that scale.
+No fixed figures — the relevant comparison is relative: uncompressed Protobuf messages are commonly a few times smaller than the equivalent JSON (gzip narrows the gap a lot, since repeated field names compress well), and encode/decode is faster, which matters at high request volumes but is often not worth the complexity below that scale.
 
 ## Gotchas
 
-- Reusing or renumbering a Protobuf field: if field 3 (`email`) is deleted and a new field is later given number 3 again, old messages encoded with the original field 3 get misinterpreted as the new field's type — Protobuf convention is to reserve retired field numbers, never reuse them.
+- Reusing or renumbering a Protobuf field: if field 3 (`email`, a string) is deleted and number 3 is later given to `phone` (also a string), old messages that still carry an email get read as a phone number, with no error. Protobuf convention is to mark retired field numbers (and names) `reserved`, so the compiler refuses to reuse them.
 - Assuming every consumer upgrades at the same time as the producer — in any system with independent deploys, there's always a window where old and new versions coexist, and a non-additive schema change breaks whichever side hasn't upgraded yet.
 
 **Check yourself:** If you delete field 3 from a Protobuf message and don't reserve its number, what can go wrong months later?
@@ -107,13 +123,13 @@ The trap: checking compatibility in only one direction and assuming that's suffi
 
 **Q (Medium): Why is reusing a retired Protobuf field number dangerous?**
 
-Answer: The wire format identifies fields by number, not name. If field 3 was `email: string` and is later deleted, then reassigned to a new field `verified: bool`, any message still encoded by an old producer that wrote `email` into field 3 will be misinterpreted by a new consumer as a boolean `verified` value — silent data corruption, not a decode error. The convention is to mark retired field numbers as reserved so they're never reassigned.
+Answer: The wire format identifies fields by number, not name. If field 3 was `string email` and is later deleted, then reassigned to `string phone`, any message still encoded by an old producer will be read by a new consumer with the email address in `phone`: silent data corruption, not a decode error, because both are length-delimited and the parser has no way to tell them apart. (If the wire types differ, say a string reused as an integer, the main runtimes treat the mismatched value as an unknown field, so the new field just looks unset, which is a quieter bug.) The convention is to mark retired field numbers as `reserved` so they're never reassigned.
 
 The trap: deleting a field and immediately reusing its number for something new, assuming the old field is simply "gone" rather than still potentially present in old, unread, or replayed messages.
 
 **Q (Medium): A producer adds a new required field to an event on a Kafka topic and deploys. What breaks, and how should the change have been made?**
 
-Answer: Consumers that haven't redeployed still run the old schema. With Avro, a new field without a default makes the new schema unable to read old events still on the topic, and some consumers will reject the new events; with Protobuf there's no "required" in proto3, but a consumer that treats the field's absence as an error fails the same way. Worse, events stay on the topic for days, so even upgraded consumers replaying old data must handle the field being missing. The safe sequence is to add the field as optional with a default, deploy consumers that can handle both versions, then start producing it, and let a schema registry reject changes that break compatibility.
+Answer: Consumers that haven't redeployed still run the old schema. With Avro, a new field without a default makes the new schema unable to read old events still on the topic: any upgraded consumer, or one replaying history, fails on them (old consumers are fine, since they just ignore the extra field). With Protobuf there's no "required" in proto3, but a consumer that treats the field's absence as an error fails the same way. Worse, events stay on the topic for days, so even upgraded consumers replaying old data must handle the field being missing. The safe sequence is to add the field as optional with a default, deploy consumers that can handle both versions, then start producing it, and let a schema registry reject changes that break compatibility.
 
 The trap: assuming every consumer upgrades at the same time as the producer. On a queue, old and new versions of both producers and consumers, and old events, coexist for as long as retention lasts.
 
@@ -128,6 +144,8 @@ The trap: assuming a registry is only a lookup convenience — it's also the enf
 - [ ] I can explain why Protobuf's field numbers (not names) matter for compatibility.
 - [ ] I can distinguish backward and forward compatibility and say why a rolling deploy needs both.
 - [ ] I can explain why field-number reuse is a real production hazard, not a style nitpick.
+- [ ] I can explain how Avro resolves a writer's schema against a reader's schema, and why defaults decide compatibility.
+- [ ] I can list the ways to roll out a breaking change to events on a topic.
 
 ## Links
 

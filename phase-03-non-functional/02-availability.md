@@ -2,19 +2,12 @@
 
 ## Quick Reference
 
-| Nines | Downtime per year |
-|---|---|
-| 99% (two nines) | ~3.65 days |
-| 99.9% (three nines) | ~8.76 hours |
-| 99.99% (four nines) | ~52.6 minutes |
-| 99.999% (five nines) | ~5.26 minutes |
-
 | | |
 |---|---|
-| Series | Availabilities multiply — a chain is only as available as its weakest link, times every other link |
-| Parallel | 1 − (product of each component's unavailability) — redundancy raises availability |
-| Active-active | All redundant instances serve traffic now |
-| Active-passive | A standby takes over only on failure — failover time matters |
+| The nines | 99.9% ≈ 8.76 h/year (43.2 min per 30-day month); 99.99% ≈ 52.6 min/year (4.32 min/month); 99.999% ≈ 5.26 min/year (26 s/month) |
+| Series | Availabilities multiply, so a chain is always less available than its weakest link |
+| Parallel | 1 − (product of each component's unavailability), but only if failures are independent |
+| Active-active vs active-passive | All instances serve traffic now, vs a standby that takes over only on failure (failover time counts as downtime) |
 
 ## What Is This?
 
@@ -30,12 +23,14 @@ Users and businesses need to know how much downtime to expect and plan around �
 
 ### The nines as downtime per year
 
-| Nines | Availability | Downtime/year | Downtime/month |
+| Nines | Availability | Downtime/year | Downtime per 30-day month |
 |---|---|---|---|
-| Two | 99% | ~3.65 days | ~7.3 hours |
-| Three | 99.9% | ~8.76 hours | ~43.8 minutes |
-| Four | 99.99% | ~52.6 minutes | ~4.4 minutes |
+| Two | 99% | ~3.65 days | ~7.2 hours |
+| Three | 99.9% | ~8.76 hours | ~43.2 minutes |
+| Four | 99.99% | ~52.6 minutes | ~4.32 minutes |
 | Five | 99.999% | ~5.26 minutes | ~26 seconds |
+
+These pages use a 30-day month (43,200 minutes) for monthly figures, so 99.9% is 43.2 minutes per month everywhere, including error budgets in 3.7.
 
 Each additional nine is roughly an order-of-magnitude reduction in allowed downtime — getting from three nines to four nines is a much bigger engineering lift than the percentages alone suggest.
 
@@ -61,11 +56,13 @@ graph LR
 
 This is the whole mathematical case for redundancy: parallel paths raise availability; serial dependencies lower it. A system's overall availability is the product of all its serial stages, each of which may internally be a parallel (redundant) group.
 
+**The parallel formula assumes independent failures.** Multiplying unavailabilities is only valid if one replica being down tells you nothing about the other. In practice failures are often correlated: both replicas sit in the same zone, run the same buggy release, read the same bad config push, or fail over to each other and overload. Two 99% replicas that share a zone are, at best, as available as that zone. The formula also assumes that switching to the surviving replica works and takes no time. Treat the parallel result as a ceiling, and spend the engineering effort on making failures independent: separate zones, staggered deploys, separate failure domains. The same assumption sits under durability through replication (3.3), fan-out latency math (3.4) and redundancy by scope (3.6).
+
 ### Redundancy, active-active vs active-passive
 
 **Redundancy** means having more than one instance capable of serving a given role, so one failing doesn't fail the role.
 
-- **Active-active**: all redundant instances serve real traffic simultaneously. A failure just means the load balancer stops sending traffic to the failed instance — no failover delay, and the remaining instances already have warm caches/connections.
+- **Active-active**: all redundant instances serve real traffic simultaneously. A failure just means the load balancer stops sending traffic to the failed instance — no standby to promote, and the remaining instances already have warm caches/connections. Two costs remain. Requests sent to the dead instance fail until health checks eject it, typically a few seconds. And the survivors must absorb its share of the load: with N instances you need N+1 worth of capacity (or N+2 across zones), or the survivors overload and fail one after another.
 - **Active-passive**: one instance (or set) serves traffic; the other stands by, ready to take over if the active one fails. Simpler to reason about (no concurrent-write conflicts to resolve), but failover isn't instantaneous — detecting the failure and promoting the standby takes real time, during which the system is down.
 
 ### Failover time
@@ -89,12 +86,14 @@ Active-active gives better availability (no failover gap) and better resource ut
 ## Numbers to Know
 
 - 99.9% ≈ 8.76 hours/year downtime; 99.99% ≈ 52.6 minutes/year; 99.999% ≈ 5.26 minutes/year — worth deriving live: 525,600 minutes/year × (1 − availability).
-- Series: multiply availabilities. Parallel: 1 − (product of unavailabilities).
+- Per 30-day month: 43,200 minutes × (1 − availability), so 43.2 minutes at 99.9% and 4.32 minutes at 99.99%.
+- Series: multiply availabilities. Parallel: 1 − (product of unavailabilities), for independent failures only.
 
 ## Gotchas
 
 - Adding a dependency without noticing that availabilities multiply in series — every new hard dependency in the request path *lowers* the ceiling on overall availability, even if that dependency itself is highly available.
-- Promising five nines without counting failover time — if failover genuinely takes two minutes and happens even once a year, that alone is most or all of a five-nines budget (5.26 minutes/year).
+- Promising five nines without counting failover time — if failover genuinely takes two minutes, one failover a year uses about 40% of a five-nines budget (5.26 minutes/year), and three use all of it.
+- Using the parallel formula for replicas that share a failure domain — two replicas in one zone, or running one release, fail together, so their combined availability is far below 1 − (product of unavailabilities).
 - Assuming failover works when it's never been tested — an untested failover path is a hypothesis, not a capability; it commonly fails in ways that are only discovered during a real incident.
 
 **Check yourself:** A service adds a call to a third-party fraud-check API (99.9% available) on every request, with no fallback. What happens to the service's own maximum possible availability?
@@ -121,13 +120,13 @@ The trap: assuming failover works because it's configured. A failover path that 
 
 **Q (Medium): How do you compute the combined availability of two redundant (parallel) components, each 99% available?**
 
-Answer: Combined unavailability is the product of each component's unavailability (since both must fail simultaneously for the combined system to fail): 0.01 × 0.01 = 0.0001, i.e. combined availability of 99.99%. This is better than either component alone, which is the mathematical justification for redundancy — in contrast to series, where combining components makes availability worse, not better.
+Answer: Combined unavailability is the product of each component's unavailability (since both must fail simultaneously for the combined system to fail): 0.01 × 0.01 = 0.0001, i.e. combined availability of 99.99%. This is better than either component alone, which is the mathematical justification for redundancy — in contrast to series, where combining components makes availability worse, not better. The figure holds only if the two fail independently and failover between them works; if they share a zone, a release or a config source, the real number is much closer to 99%.
 
 The trap: averaging the two availabilities (getting 99%) instead of correctly combining unavailabilities multiplicatively — averaging badly understates how much redundancy actually helps.
 
 **Q (Medium): How much downtime per year and per month do 99.9%, 99.99% and 99.999% allow?**
 
-Answer: Multiply the period by the unavailability. A year has about 525,600 minutes: 99.9% allows about 526 minutes (8.8 hours), 99.99% about 53 minutes, 99.999% about 5 minutes. A 30-day month has 43,200 minutes: 99.9% allows about 43 minutes, 99.99% about 4.3 minutes, 99.999% about 26 seconds. The useful comparison is with how long your recovery steps take: if one database failover takes 2 minutes and a bad deploy takes 10 minutes to roll back, 99.99% per month allows roughly one failover and nothing else.
+Answer: Multiply the period by the unavailability. A year has about 525,600 minutes: 99.9% allows about 526 minutes (8.8 hours), 99.99% about 53 minutes, 99.999% about 5 minutes. A 30-day month has 43,200 minutes: 99.9% allows about 43.2 minutes, 99.99% about 4.32 minutes, 99.999% about 26 seconds. The useful comparison is with how long your recovery steps take: if one database failover takes 2 minutes and a bad deploy takes 10 minutes to roll back, 99.99% per month allows about two failovers, and not even one rollback.
 
 The trap: quoting the nines without converting them to minutes. The conversion is what shows whether the target is compatible with how fast you can detect and recover from a failure.
 
